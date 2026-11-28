@@ -26,7 +26,7 @@ internal sealed partial class MainForm
             OpenPrimaryMailboxDeliveryAsync,false,"check","primary-mailbox-delivery");
         AddAction(page,T("Диагностика SELinux (без изменений)","SELinux readiness (read-only)","בדיקת מוכנות SELinux (קריאה בלבד)"),
             InspectPrimaryMailboxSelinuxAsync,false,"check","primary-mailbox-selinux");
-        AddAction(page,T("Состояние TPM Broker (только чтение)","TPM Broker status (read-only)","מצב TPM Broker (קריאה בלבד)"),
+        AddAction(page,T("Мастер TPM Broker (установка / восстановление)","TPM Broker wizard (install / recovery)","אשף TPM Broker (התקנה / שחזור)"),
             InspectPrimaryTpmBrokerAsync,false,"check","primary-tpm-broker-status");
         AddLine(page,MailFlowText(T(
             "Требуется остановленный Postfix, пустая очередь, активная PEM- или управляемая TPM2-идентичность и отдельное подтверждение. Служба не запускается автоматически.",
@@ -34,7 +34,7 @@ internal sealed partial class MainForm
             "נדרש Postfix כבוי, תורים ריקים וזהות PEM או TPM2 פעילה. אין הפעלה אוטומטית."),width,warning:true));
     }
 
-    private async Task InspectPrimaryTpmBrokerAsync()
+    private Task InspectPrimaryTpmBrokerAsync()
     {
         string context=TryCurrentIdentity() ?? throw new InvalidOperationException("Discover Linux first.");
         var endpoint=Endpoint();
@@ -47,16 +47,28 @@ internal sealed partial class MainForm
                 throw new InvalidOperationException("Primary Postfix XOAUTH2 selection or Linux host changed.");
         }
         Guard();
-        string nonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
-        string script=EmbeddedAssets.BuildPrimaryTpmBrokerStatus(nonce);
-        var result=endpoint.Username=="root"
-            ? await SshRemote.ExecuteAsync(endpoint,"bash -s",script,TimeSpan.FromMinutes(3))
-            : await SshRemote.RunRootScriptAsync(endpoint,script,TimeSpan.FromMinutes(3));
-        Guard();
-        if(result.ExitCode!=0) throw new InvalidOperationException("TPM Broker inventory unavailable or changed.");
-        string report=PrimaryTpmBrokerStatusClient.Describe(result.StdOut,nonce);
-        WriteLine("Primary TPM Broker inventory observed; no changes or delivery requested.");
-        MessageBox.Show(this,report,"Primary Postfix | TPM Broker",MessageBoxButtons.OK,MessageBoxIcon.Information);
+        async Task<PrimaryTpmBrokerInventory> Discover()
+        {
+            Guard();
+            string nonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+            string script=EmbeddedAssets.BuildPrimaryTpmBrokerStatus(nonce);
+            var result=endpoint.Username=="root"
+                ? await SshRemote.ExecuteAsync(endpoint,"bash -s",script,TimeSpan.FromMinutes(3))
+                : await SshRemote.RunRootScriptAsync(endpoint,script,TimeSpan.FromMinutes(3));
+            Guard();
+            if(result.ExitCode!=0) throw new InvalidOperationException("TPM Broker inventory unavailable or changed.");
+            var inventory=PrimaryTpmBrokerStatusClient.Parse(result.StdOut,nonce);
+            WriteLine("Primary TPM Broker inventory observed; no changes or delivery requested.");
+            return inventory;
+        }
+        var area=Screen.FromControl(this).WorkingArea.Size;
+        using var dialog=new PrimaryTpmBrokerWizardDialog(
+            endpoint.Username+"@"+endpoint.Host+":"+endpoint.Port,
+            PreferredDialogSize(area,DeviceDpi,760,600),
+            PreferredDialogSize(area,DeviceDpi,440,360),
+            Discover,Guard,(ru,en,he)=>T(ru,en,he));
+        dialog.ShowDialog(this);
+        return Task.CompletedTask;
     }
 
     private async Task InspectPrimaryMailboxSelinuxAsync()

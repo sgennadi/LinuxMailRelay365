@@ -2,6 +2,11 @@ using System.Text.Json;
 
 namespace LinuxMailRelay365;
 
+internal sealed record PrimaryTpmBrokerInventory(
+    string Mode, string Service, string Route, string BrokerFiles, string ClientFiles,
+    string UnitFile, string UdevRule, string TpmDevice, string Install, string BootRelation,
+    string Recovery, int? Remaining, string Report);
+
 internal static class PrimaryTpmBrokerStatusClient
 {
     private static readonly string[] Files = ["broker_files","client_files","unit_file","udev_rule","tpm_device"];
@@ -12,7 +17,9 @@ internal static class PrimaryTpmBrokerStatusClient
         if (!condition) throw new InvalidDataException("Unverified TPM Broker inventory.");
     }
 
-    internal static string Describe(string raw, string nonce)
+    internal static string Describe(string raw, string nonce) => Parse(raw,nonce).Report;
+
+    internal static PrimaryTpmBrokerInventory Parse(string raw, string nonce)
     {
         using var doc=PrimaryMailboxDeliveryClient.Document(raw);
         var root=doc.RootElement;
@@ -70,7 +77,14 @@ internal static class PrimaryTpmBrokerStatusClient
         lines.Add("");
         lines.Add("Presence or active state does not prove key ownership, signing, IPC or mail delivery.");
         lines.Add("No changes requested. Install / Apply / Restore remain unavailable here.");
-        return string.Join(Environment.NewLine,lines);
+        return new PrimaryTpmBrokerInventory(mode,service,route,
+            PrimaryMailboxDeliveryClient.Read(files,"broker_files"),
+            PrimaryMailboxDeliveryClient.Read(files,"client_files"),
+            PrimaryMailboxDeliveryClient.Read(files,"unit_file"),
+            PrimaryMailboxDeliveryClient.Read(files,"udev_rule"),
+            PrimaryMailboxDeliveryClient.Read(files,"tpm_device"),
+            install,relation,recorded,remaining.ValueKind==JsonValueKind.Null ? null : remaining.GetInt32(),
+            string.Join(Environment.NewLine,lines));
     }
 
     internal static bool SelfTest()
@@ -81,7 +95,9 @@ internal static class PrimaryTpmBrokerStatusClient
             recovery=new {install="installed",boot_relation="different_boot",recovery="recorded_complete",remaining=0},
             runtime_verified=false,write_allowed=false,changes_applied=false,
             mail_sent=false,network_attempted=false});
-        string report=Describe(good,nonce);
+        var parsed=Parse(good,nonce);
+        if(parsed.Remaining!=0 || parsed.Recovery!="recorded_complete" || parsed.Route!="broker") return false;
+        string report=parsed.Report;
         if(!report.Contains("does not prove",StringComparison.Ordinal) ||
            !report.Contains("recorded complete",StringComparison.Ordinal)) return false;
         foreach(string bad in new[]{
