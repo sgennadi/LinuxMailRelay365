@@ -27,6 +27,8 @@ spec.loader.exec_module(T)
 
 REVIEW = "route-review.json"
 PHASE = "route-phase.json"
+CUTOVER_REVIEW = "cutover-review.json"
+CUTOVER_PHASE = "cutover-phase.json"
 MAX_REVIEW = 2 * 1024 * 1024
 MAX_PHASE = 4096
 APPLY = "APPLY_STOPPED_PRIMARY_TPM_BROKER_ROUTE"
@@ -43,7 +45,7 @@ def plain(obj):
 
 def private_read(journal, name, maximum):
     journal.check()
-    need(name in (REVIEW, PHASE), "broker_route_recovery_name")
+    need(name in (REVIEW, PHASE, CUTOVER_REVIEW, CUTOVER_PHASE), "broker_route_recovery_name")
     return files.read_regular(journal.fd, name, journal.owner,
                               os.fstat(journal.fd).st_gid, 0o600, maximum)
 
@@ -61,13 +63,13 @@ def private_json(journal, name, maximum):
 
 def publish(journal, name, value, maximum, previous=None):
     journal.check()
-    need(name in (REVIEW, PHASE), "broker_route_recovery_name")
+    need(name in (REVIEW, PHASE, CUTOVER_REVIEW, CUTOVER_PHASE), "broker_route_recovery_name")
     raw = tx.canonical(value)
     need(0 < len(raw) <= maximum, "broker_route_recovery_size")
     if previous is None:
         need(not files.exists(journal.fd, name), "broker_route_recovery_exists")
     else:
-        need(name == PHASE and private_json(journal, name, maximum) == previous,
+        need(name in (PHASE, CUTOVER_PHASE) and private_json(journal, name, maximum) == previous,
              "broker_route_recovery_phase_changed")
     temp = ".route-" + uuid.uuid4().hex
     fd = os.open(temp, files.WRITE_FLAGS, 0o600, dir_fd=journal.fd)
@@ -198,7 +200,8 @@ class RouteTransaction:
         publish(self.journal, PHASE, value, MAX_PHASE, previous)
         return value
 
-    def prepare(self):
+    def prepare(self, planned_runtime=None):
+        # Projected client proof is review-only; apply checks actual runtime.
         self.journal.check()
         need(not files.exists(self.journal.fd, REVIEW) and
              not files.exists(self.journal.fd, PHASE), "broker_route_recovery_exists")
@@ -214,7 +217,8 @@ class RouteTransaction:
         validate_evidence(evidence, raw, candidate)
         need(route.digest(self.native()) == evidence["native_before"],
              "broker_route_native_before_changed")
-        broker = runtime_proof(self.runtime(), evidence)
+        broker = runtime_proof(self.runtime() if planned_runtime is None
+                               else planned_runtime, evidence)
         need(self.snapshot() == (anchor, rows), "broker_route_config_changed")
         bundle = plain({"schema": 1, "anchor": anchor,
                         "before": [base64.b64encode(x).decode("ascii") for x in raw],

@@ -128,6 +128,7 @@ class ClientFiles:
         self._parent_fd = parent
         self._owner, self._group = owner, group
         self._anchor = F.directory_id(parent, owner, group)
+        self.transaction_id = transaction_id
         self._scratch = ".lmr365-postfix-client-" + transaction_id
         self.guard, self.verify_parent = guard, verify_parent
         self.verify_labels, self.normalize_labels = verify_labels, normalize_labels
