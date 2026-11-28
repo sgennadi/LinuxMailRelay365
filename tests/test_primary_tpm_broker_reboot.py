@@ -33,7 +33,7 @@ class RebootReviewTests(unittest.TestCase):
             sources["runtime/python3"])
         self.device = D.Spec(D.Evidence(self.old_boot, 12, 33, 253,
             "/sys/devices/platform/tpm/tpmrm/tpmrm0", "system_u:object_r:tpm_device_t:s0",
-            0, 810, 0o600), 812, 813)
+            0, 816, 0o600), 812, 813)
         activation = C.activation.Spec(sources["systemd/" + C.files.UNIT],
                                      policy.python_sha, 812, 813, 816)
         self.review = C.make_review({"boot": self.old_boot, "identity": "1" * 64,
@@ -378,6 +378,140 @@ class RebootReviewTests(unittest.TestCase):
                           Mock(side_effect=[first, second]), self.boot)
             with J.open_recovery(self.journal, self.approved, first["digest"], self.boot) as r:
                 self.assertEqual(r.read(), (None, None))
+
+
+    def executor_fixture(self):
+        import m365_tpm_broker_recovery_journal as J
+        report = self.recovery_report()
+        J.prepare(self.journal, self.approved, report["digest"], J.PREPARE,
+                  self.recovery_report, self.boot)
+        plan = report["proposal"]["plan"]
+        values = {s["name"]: s["after"] for s in plan["stages"]}
+        before = {s["name"]: s["before"] for s in plan["stages"]}
+        backend = Mock()
+        backend.probe.side_effect = values.__getitem__
+        backend.mutate.side_effect = lambda name, direction: values.update({name: before[name]})
+        return report, backend, values, before
+
+    def execute_recovery(self, report, backend, fresh=None, confirmation=None):
+        import m365_tpm_broker_recovery_executor as E
+        return E.execute(self.journal, self.approved, report["digest"],
+                         E.EXECUTE if confirmation is None else confirmation,
+                         self.boot, self.recovery_report if fresh is None else fresh, backend)
+
+    def test_recovery_executor_reverses_all_stages_and_preserves_history(self):
+        with self.journal.exclusive():
+            self.installed()
+            original = self.journal.read()
+            review = C.read_review(self.journal)
+            report, backend, values, before = self.executor_fixture()
+            result = self.execute_recovery(report, backend)
+            self.assertEqual(result["state"], "rollback_verified_current_boot")
+            self.assertTrue(result["progressed"])
+            self.assertFalse(result["production_ready"])
+            self.assertEqual(values, before)
+            self.assertEqual([call[0] for call in backend.mutate.call_args_list],
+                             [(name, "rollback") for name in reversed(T.STAGES)])
+            backend.mutate.reset_mock()
+            again = self.execute_recovery(report, backend, fresh=Mock(side_effect=AssertionError))
+            self.assertFalse(again["progressed"])
+            backend.mutate.assert_not_called()
+            self.assertEqual(self.journal.read(), original)
+            self.assertEqual(C.read_review(self.journal), review)
+
+    def test_recovery_executor_requires_fresh_proposal_and_confirmation(self):
+        import m365_tpm_broker_recovery_journal as J
+        with self.journal.exclusive():
+            self.installed()
+            report, backend, values, before = self.executor_fixture()
+            with self.assertRaisesRegex(T.Refused, "not_confirmed"):
+                self.execute_recovery(report, backend, confirmation=T.ROLLBACK)
+            self.invocation.return_value = "4" * 32
+            with self.assertRaisesRegex(T.Refused, "proposal_changed"):
+                self.execute_recovery(report, backend)
+            backend.mutate.assert_not_called()
+            with J.open_recovery(self.journal, self.approved, report["digest"], self.boot) as r:
+                self.assertEqual(r.read()[1]["revision"], 0)
+
+    def test_recovery_executor_reconciles_interruption_after_native_change(self):
+        import m365_tpm_broker_recovery_journal as J
+        with self.journal.exclusive():
+            self.installed()
+            report, backend, values, before = self.executor_fixture()
+            def crash(name, direction):
+                values[name] = before[name]
+                raise RuntimeError("simulated interruption")
+            backend.mutate.side_effect = crash
+            with self.assertRaisesRegex(RuntimeError, "interruption"):
+                self.execute_recovery(report, backend)
+            with J.open_recovery(self.journal, self.approved, report["digest"], self.boot) as r:
+                state = r.read()[1]
+                self.assertEqual(state["pending"], {"name": "activation", "direction": "rollback"})
+                self.assertEqual(state["completed"], len(T.STAGES))
+            backend.mutate.reset_mock()
+            backend.mutate.side_effect = lambda name, direction: values.update({name: before[name]})
+            result = self.execute_recovery(report, backend, fresh=Mock(side_effect=AssertionError))
+            self.assertEqual(result["completed"], 0)
+            self.assertEqual([call[0] for call in backend.mutate.call_args_list],
+                             [(name, "rollback") for name in reversed(T.STAGES[:-1])])
+            self.assertEqual(values, before)
+
+    def test_recovery_executor_first_intent_without_change_needs_fresh_review(self):
+        with self.journal.exclusive():
+            self.installed()
+            report, backend, values, before = self.executor_fixture()
+            backend.mutate.side_effect = RuntimeError("interrupted before mutation")
+            with self.assertRaises(RuntimeError):
+                self.execute_recovery(report, backend)
+            backend.mutate.reset_mock()
+            self.invocation.return_value = "4" * 32
+            with self.assertRaisesRegex(T.Refused, "proposal_changed"):
+                self.execute_recovery(report, backend)
+            backend.mutate.assert_not_called()
+
+    def test_recovery_executor_partial_stage_and_new_boot_fail_closed(self):
+        with self.journal.exclusive():
+            self.installed()
+            report, backend, values, before = self.executor_fixture()
+            values["device"] = "f" * 64
+            with self.assertRaisesRegex(T.Refused, "partial_or_foreign"):
+                self.execute_recovery(report, backend)
+            backend.mutate.assert_not_called()
+            self.boot.return_value = "32345678-1234-4234-8234-123456789abc"
+            with self.assertRaisesRegex(T.Refused, "boot_mismatch"):
+                self.execute_recovery(report, backend)
+            backend.mutate.assert_not_called()
+
+    def test_recovery_executor_lost_maintenance_guard_preserves_intent(self):
+        import m365_tpm_broker_recovery_journal as J
+        with self.journal.exclusive():
+            self.installed()
+            report, backend, values, before = self.executor_fixture()
+            def guard(proposal, cursor, stage, direction):
+                if stage == "activation":
+                    raise T.Refused("maintenance_lost")
+            backend.guard.side_effect = guard
+            with self.assertRaisesRegex(T.Refused, "maintenance_lost"):
+                self.execute_recovery(report, backend)
+            backend.mutate.assert_not_called()
+            with J.open_recovery(self.journal, self.approved, report["digest"], self.boot) as r:
+                self.assertEqual(r.read()[1]["pending"],
+                                 {"name": "activation", "direction": "rollback"})
+
+    def test_recovery_cursor_refuses_skipped_stage_and_forward_cursor(self):
+        import m365_tpm_broker_recovery_journal as J
+        import m365_tpm_broker_recovery_executor as E
+        with self.journal.exclusive():
+            self.installed()
+            report, backend, values, before = self.executor_fixture()
+            with J.open_recovery(self.journal, self.approved, report["digest"], self.boot) as r:
+                cursor = E.Cursor(r, report)
+                state = cursor.read()
+                for value in (dict(state, revision=1, completed=5),
+                              dict(state, revision=1, phase="install")):
+                    with self.assertRaises(T.Refused):
+                        cursor.save(state, value)
+                self.assertEqual(cursor.read(), state)
 
 
 if __name__ == "__main__":
