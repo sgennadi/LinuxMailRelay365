@@ -12,7 +12,8 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         Func<string,int,Task<PrimaryTpmBrokerPreparedPlan>> prepareCandidate,
         Func<PrimaryTpmBrokerPreparedPlan,Task<PrimaryTpmBrokerManagedReceipt>> applyCandidate,
         Func<Task<PrimaryTpmBrokerInstalledPlan>> reviewInstalled,
-        Func<PrimaryTpmBrokerInstalledPlan,Task<PrimaryTpmBrokerManagedReceipt>> rollbackCandidate, Action guard,
+        Func<PrimaryTpmBrokerInstalledPlan,Task<PrimaryTpmBrokerManagedReceipt>> rollbackCandidate,
+        Func<Task<string>> reviewReboot, Action guard,
         Func<string,string,string,string> tr)
     {
         Text=tr("TPM Broker | Мастер установки и восстановления",
@@ -48,11 +49,12 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         var apply=UiTheme.Action(tr("Установить (Preview)","Apply (Preview)","החלה (ניסיונית)"));
         var installed=UiTheme.Action(tr("Проверить установленный Broker","Review installed Broker","בדיקת Broker מותקן"));
         var rollback=UiTheme.Action(tr("Откат (Preview)","Rollback (Preview)","שחזור (ניסיוני)"));
+        var reboot=UiTheme.Action(tr("План после перезагрузки","Review after reboot","סקירה לאחר אתחול"));
         var back=UiTheme.Action(tr("Назад","Back","חזרה"));
         var next=UiTheme.Action(tr("Далее","Next","הבא"),true);
         var copy=UiTheme.Action(tr("Копировать отчёт","Copy report","העתקת דוח"));
         var close=UiTheme.Action(tr("Закрыть","Close","סגירה"));
-        bar.Controls.AddRange([refresh,package,stage,maintenance,idsLabel,ids,prepare,prepared,apply,installed,rollback,back,next,copy,close]);
+        bar.Controls.AddRange([refresh,package,stage,maintenance,idsLabel,ids,prepare,prepared,apply,installed,rollback,reboot,back,next,copy,close]);
         layout.Controls.Add(heading,0,0);layout.Controls.Add(endpoint,0,1);
         layout.Controls.Add(status,0,2);layout.Controls.Add(body,0,3);layout.Controls.Add(bar,0,4);
         Controls.Add(layout);
@@ -191,6 +193,9 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
             installed.Enabled=installed.Visible && !busy && packageVerified;
             rollback.Visible=page==2 && sameBoot;
             rollback.Enabled=rollback.Visible && !busy && !rollbackUnknown && packageVerified && installedPlan is not null;
+            reboot.Visible=page>=1 && evidence is { } rebootEvidence &&
+                PrimaryTpmBrokerWizardPlan.Recommend(rebootEvidence)==PrimaryTpmBrokerWizardPath.ReviewPostRebootRollback;
+            reboot.Enabled=reboot.Visible && !busy && packageVerified;
             back.Enabled=!busy && page>0;
             next.Enabled=!busy && evidence is not null && page<2;
             copy.Enabled=!busy && evidence is not null && page==2;
@@ -471,6 +476,29 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
                 maintenanceReport=tr("Результат Rollback неизвестен. Проверьте журнал и Linux. Повторный откат в этом окне заблокирован.",
                     "Rollback outcome unknown. Inspect journal and Linux. Repeat rollback in this dialog is blocked.",
                     "תוצאת השחזור אינה ידועה. יש לבדוק את היומן ואת Linux. שחזור חוזר בחלון זה חסום.");
+            }
+            finally {busy=false;if(!IsDisposed)Render();}
+        };
+        reboot.Click+=async (_,_)=>{
+            if(busy || !packageVerified || evidence is not { } i ||
+                PrimaryTpmBrokerWizardPlan.Recommend(i)!=PrimaryTpmBrokerWizardPath.ReviewPostRebootRollback ||
+                !CheckContext())return;
+            maintenanceReport=null;installedPlan=null;preparedPlan=null;busy=true;Render();
+            try
+            {
+                guard();
+                string report=await reviewReboot();
+                guard();
+                maintenanceReport=DateTimeOffset.UtcNow.ToString("u")+NL+report;
+                page=2;
+            }
+            catch
+            {
+                InvalidateReports();
+                maintenanceReport=tr("Новый план не подтверждён. Не использовать старое разрешение на откат.",
+                    "New-boot plan not verified. Do not reuse the install approval.",
+                    "התכנית החדשה לא אומתה. אין להשתמש באישור ההתקנה לשחזור.");
+                CheckContext();
             }
             finally {busy=false;if(!IsDisposed)Render();}
         };

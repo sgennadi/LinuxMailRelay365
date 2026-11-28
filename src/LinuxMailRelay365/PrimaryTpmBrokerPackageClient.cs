@@ -408,6 +408,60 @@ internal static class PrimaryTpmBrokerPackageClient
         return receipt;
     }
 
+    internal static PrimaryTpmBrokerPackageCheck BuildRebootReview(string nonce)
+    {
+        var verified=Build(nonce);
+        string anchor=" <<'"+Boundary+"'";
+        Need(verified.Script.Contains(anchor,StringComparison.Ordinal));
+        return verified with {Script=verified.Script.Replace(anchor,
+            " --review-reboot-candidate"+anchor,StringComparison.Ordinal)};
+    }
+
+    internal static string DescribeRebootReview(string raw,string nonce,PrimaryTpmBrokerPackageCheck expected)
+    {
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        PrimaryMailboxDeliveryClient.Exact(root,"schema","nonce","manifest_sha256","reboot_review");
+        Need(PrimaryMailboxOfflineClient.IsSha(nonce) && PrimaryMailboxOfflineClient.IsSha(expected.ManifestSha) &&
+            root.GetProperty("schema").GetInt32()==1 && PrimaryMailboxDeliveryClient.Read(root,"nonce")==nonce &&
+            PrimaryMailboxDeliveryClient.Read(root,"manifest_sha256")==expected.ManifestSha);
+        var value=root.GetProperty("reboot_review");
+        string[] hashes=["maintenance","install_approval","install_journal","target_review","proposal",
+            "reverse_plan","current_device","target_device"];
+        string[] falseFlags=["journal_written","changes_applied","rollback_supported","future_device_dac_verified",
+            "udev_rule_semantics_verified","kernel_exclusion_proven","production_ready"];
+        PrimaryMailboxDeliveryClient.Exact(value,["version","nonce","state","previous_boot","current_boot",
+            "current_gid","current_mode","target_gid","target_mode","rollback_order","operator_exclusion_required",
+            ..hashes,..falseFlags]);
+        string Read(string key)=>PrimaryMailboxDeliveryClient.Read(value,key);
+        string previous=Read("previous_boot"),current=Read("current_boot");
+        bool Boot(string boot)=>Guid.TryParseExact(boot,"D",out var id) && id.ToString("D")==boot;
+        uint gid=value.GetProperty("current_gid").GetUInt32(),targetGid=value.GetProperty("target_gid").GetUInt32();
+        int mode=value.GetProperty("current_mode").GetInt32(),targetMode=value.GetProperty("target_mode").GetInt32();
+        Need(value.GetProperty("version").GetInt32()==1 && Read("nonce")==nonce &&
+            Read("state")=="new_boot_rollback_reviewed" && hashes.All(k=>PrimaryMailboxOfflineClient.IsSha(Read(k))) &&
+            new[]{Read("install_approval"),Read("proposal"),Read("reverse_plan")}.Distinct(StringComparer.Ordinal).Count()==3 &&
+            Read("current_device")!=Read("target_device") && Boot(previous) && Boot(current) && previous!=current &&
+            gid is >=201 and <=999 && targetGid<uint.MaxValue && gid!=targetGid && mode==432 &&
+            targetMode is 384 or 432 && value.GetProperty("operator_exclusion_required").ValueKind==JsonValueKind.True);
+        foreach(string flag in falseFlags)Need(value.GetProperty(flag).ValueKind==JsonValueKind.False);
+        var order=value.GetProperty("rollback_order");
+        Need(order.ValueKind==JsonValueKind.Array && order.GetArrayLength()==PlanStages.Length &&
+            order.EnumerateArray().Select(x=>x.GetString()).SequenceEqual(PlanStages.Reverse()));
+        return string.Join(Environment.NewLine,new[]{
+            "New-boot rollback review (read-only).",
+            "Previous boot: "+previous,"Current boot: "+current,
+            "Original install SHA-256: "+Read("install_approval"),"Original journal SHA-256: "+Read("install_journal"),
+            "Current maintenance SHA-256: "+Read("maintenance"),"Target review SHA-256: "+Read("target_review"),
+            "New proposal SHA-256: "+Read("proposal"),"New reverse plan SHA-256: "+Read("reverse_plan"),
+            "Current TPM node SHA-256: "+Read("current_device"),"Proposed node SHA-256: "+Read("target_device"),
+            "TPM resource manager: GID "+gid+" -> "+targetGid+"; mode 0"+Convert.ToString(mode,8)+
+                " -> 0"+Convert.ToString(targetMode,8),
+            "Reverse order: "+string.Join(", ",PlanStages.Reverse()),
+            "Future boot DAC and udev semantics are not proven. No journal or service changes.",
+            "This is not rollback authorization. Separate preparation and execution are not exposed here."});
+    }
+
     internal static string DescribeStage(string raw,string nonce,PrimaryTpmBrokerPackageCheck expected)
     {
         using var doc=PrimaryMailboxDeliveryClient.Document(raw);
@@ -605,6 +659,25 @@ internal static class PrimaryTpmBrokerPackageClient
         }
         try{BuildRollback(applyRequest,installedJournal);return false;}catch(InvalidDataException){}
         try{BuildRollback(rollbackRequest,"invalid;echo injected");return false;}catch(InvalidDataException){}
+        var reboot=BuildRebootReview(nonce);
+        if(reboot.ManifestSha!=expected.ManifestSha || !reboot.Script.Contains("--review-reboot-candidate",StringComparison.Ordinal))return false;
+        string oldBoot="11111111-1111-4111-8111-111111111111",newBoot="22222222-2222-4222-8222-222222222222";
+        string rebootJson=JsonSerializer.Serialize(new {schema=1,nonce,manifest_sha256=reboot.ManifestSha,
+            reboot_review=new {version=1,nonce,state="new_boot_rollback_reviewed",maintenance=new string('a',64),
+                install_approval=new string('b',64),install_journal=new string('c',64),target_review=new string('d',64),
+                proposal=new string('e',64),reverse_plan=new string('f',64),previous_boot=oldBoot,current_boot=newBoot,
+                current_device=new string('1',64),target_device=new string('2',64),current_gid=850,current_mode=432,
+                target_gid=0,target_mode=384,rollback_order=PlanStages.Reverse(),operator_exclusion_required=true,
+                journal_written=false,changes_applied=false,rollback_supported=false,future_device_dac_verified=false,
+                udev_rule_semantics_verified=false,kernel_exclusion_proven=false,production_ready=false}});
+        if(!DescribeRebootReview(rebootJson,nonce,reboot).Contains(newBoot,StringComparison.Ordinal))return false;
+        foreach(string bad in new[]{rebootJson.Replace(newBoot,oldBoot),
+            rebootJson.Replace("\"rollback_supported\":false","\"rollback_supported\":true"),
+            rebootJson.Replace("\"future_device_dac_verified\":false","\"future_device_dac_verified\":true"),
+            rebootJson.Replace("\"target_gid\":0","\"target_gid\":850")})
+        {
+            try{DescribeRebootReview(bad,nonce,reboot);return false;}catch(InvalidDataException){}
+        }
         return true;
     }
 }

@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 
 import m365_tpm_broker_maintenance as M
+import m365_tpm_broker_recovery_journal as J
 
 C, T = M.C, M.T
 need = T.need
@@ -126,6 +127,17 @@ class PreparedReader:
         need(set(os.listdir(self.fd)) == artifacts, "broker_prepared_artifacts_unverified")
 
 
+    def read(self):
+        self.check()
+        need(self.installed, "broker_reboot_installed_journal_required")
+        raw = C.files.read_regular(self.fd, T.STATE, self.owner, self.group,
+                                   0o600, T.MAX_STATE)
+        state = json.loads(raw.decode("ascii"), object_pairs_hook=T.unique)
+        need(raw == T.canonical(state), "broker_installed_state_noncanonical")
+        self.check()
+        return T.validate_state(state)
+
+
 @contextmanager
 def read_prepared(fd, parent_check, owner=0, group=0, installed=False):
     C.files.directory_id(fd, owner, group, 0o700)
@@ -233,7 +245,8 @@ def inspect_record(record, inspector, sampler, installed=False):
     return result
 
 
-def inspect_prepared(installed=False):
+def inspect_prepared(installed=False, reboot=False):
+    need(not reboot or installed, "broker_reboot_installed_journal_required")
     need(os.geteuid() == os.getegid() == 0, "broker_installer_root_required")
     inspector = C.load_preview()
     with C.files.open_trusted_directory(ROOT.parent) as parent:
@@ -246,9 +259,76 @@ def inspect_prepared(installed=False):
                      (info.st_dev, info.st_ino) == anchor[:2],
                      "broker_prepared_journal_changed")
             with read_prepared(fd, check, installed=installed) as record:
+                if reboot:
+                    return inspect_reboot_record(record, inspector, lambda: M.native_review(inspector))
                 return inspect_record(record, inspector, lambda: M.native_review(inspector), installed)
         finally:
             os.close(fd)
+
+
+def inspect_reboot_record(record, inspector, sampler):
+    """Read-only new-boot proposal. The historical installation stays immutable."""
+    record.check()
+    raw = C.files.read_regular(record.fd, BINDING, record.owner, os.getegid(),
+                               0o600, MAX_BINDING)
+    binding = json.loads(raw.decode("ascii"), object_pairs_hook=T.unique)
+    need(type(binding) is dict and set(binding) ==
+         {"schema", "maintenance", "approval", "review", "policy"} and
+         type(binding["schema"]) is int and binding["schema"] == 1 and
+         all(T.sha(binding[k]) for k in ("maintenance", "approval", "review", "policy")) and
+         raw == T.canonical(binding), "broker_reboot_binding_unverified")
+    approval = binding["approval"]
+    need(binding_bytes(record, binding["maintenance"], approval) == raw,
+         "broker_reboot_binding_unverified")
+    original = J.R.original(record, approval)
+    review, pp, state = original
+    current = J.B.boot_id(inspector.platform())
+    need(current != review["boot"] and not C.files.exists(record.fd, J.DIRECTORY),
+         "broker_reboot_new_review_required")
+    before = sampler()
+    need(T.sha(before["digest"]) and before["kernel_exclusion_proven"] is False and
+         before["operator_exclusion_required"] is True and
+         before["digest"] != binding["maintenance"], "broker_reboot_maintenance_unverified")
+
+    def guard(stage=None, direction=None):
+        record.check()
+        need(stage is None and direction is None, "broker_reboot_review_mutation_refused")
+        need(inspector.platform() == current and
+             not C.files.exists(record.fd, J.DIRECTORY),
+             "broker_reboot_review_changed")
+        inspector.postfix_evidence()
+        verify_binding(record, raw)
+        need(J.R.original(record, approval) == original, "broker_reboot_history_changed")
+
+    guard()
+    target = J.V.native_review(record, approval, guard, inspector)
+    need(T.sha(target["digest"]) and target["digest"] == T.digest(target["evidence"]),
+         "broker_reboot_target_unverified")
+    proposal = J.V.native_preview(record, approval, target["digest"], guard, inspector)
+    p = J.validate(proposal, record, approval, proposal["digest"], current)
+    b = p["binding"]
+    need(b["target_review"] == target["digest"] and
+         b["current_device"] == target["evidence"]["current"] and
+         b["target_device"] == target["evidence"]["target"] and
+         sampler() == before, "broker_reboot_review_changed")
+    guard()
+    return {"state": "new_boot_rollback_reviewed", "maintenance": before["digest"],
+            "install_approval": approval, "install_journal": T.digest(state),
+            "target_review": target["digest"], "proposal": proposal["digest"],
+            "reverse_plan": T.digest(p["plan"]), "previous_boot": review["boot"],
+            "current_boot": current, "current_device": T.digest(b["current_device"]),
+            "target_device": T.digest(b["target_device"]),
+            "current_gid": b["current_device"]["gid"], "current_mode": b["current_device"]["mode"],
+            "target_gid": b["target_device"]["gid"], "target_mode": b["target_device"]["mode"],
+            "rollback_order": p["rollback_order"], "journal_written": False,
+            "changes_applied": False, "rollback_supported": False,
+            "future_device_dac_verified": False, "udev_rule_semantics_verified": False,
+            "kernel_exclusion_proven": False, "production_ready": False,
+            "operator_exclusion_required": True}
+
+
+def inspect_reboot():
+    return inspect_prepared(installed=True, reboot=True)
 
 
 def run(action, maintenance_sha, maintenance_confirmation, confirmation,

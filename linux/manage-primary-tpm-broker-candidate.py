@@ -142,7 +142,8 @@ def main():
     try:
         mode = sys.argv[1:]
         need(mode in (["--experimental-managed-json"],["--experimental-prepared-json"],
-                      ["--experimental-account-ids-json"],["--experimental-installed-json"]))
+                      ["--experimental-account-ids-json"],["--experimental-installed-json"],
+                      ["--experimental-reboot-review-json"]))
         raw = sys.stdin.buffer.read(MAX_REQUEST + 1)
         value = request(raw) if mode == ["--experimental-managed-json"] else prepared_request(raw)
         trusted_package()
@@ -151,6 +152,8 @@ def main():
         import m365_tpm_broker_installer as I
         if mode == ["--experimental-prepared-json"]:
             result = dict(I.inspect_prepared(), version=1, nonce=value["nonce"])
+        elif mode == ["--experimental-reboot-review-json"]:
+            result = dict(I.inspect_reboot(), version=1, nonce=value["nonce"])
         elif mode == ["--experimental-installed-json"]:
             result = dict(I.inspect_prepared(installed=True), version=1, nonce=value["nonce"])
         elif mode == ["--experimental-account-ids-json"]:

@@ -506,6 +506,55 @@ class InstallerTests(unittest.TestCase):
                 with self.assertRaisesRegex(T.Refused,"installed_state_changed"):
                     I.inspect_record(record,inspector,sampler,installed=True)
 
+    def test_new_boot_review_uses_separate_target_and_never_mutates_journal(self):
+        old="11111111-1111-4111-8111-111111111111"
+        new="22222222-2222-4222-8222-222222222222"
+        review={"boot":old}
+        pp=b"fixture policy"
+        state={"fixture":"installed"}
+        approval="a"*64
+        record=Mock(owner=0)
+        inspector=Mock()
+        inspector.platform.return_value=new
+        sampler=Mock(return_value={"digest":"c"*64,"kernel_exclusion_proven":False,
+                                   "operator_exclusion_required":True})
+        device={"gid":850,"mode":432}
+        target_device={"gid":0,"mode":384}
+        evidence={"current":device,"target":target_device}
+        target={"evidence":evidence,"digest":T.digest(evidence)}
+        p={"binding":{"target_review":target["digest"],"current_device":device,
+                      "target_device":target_device},"plan":{"fixture":"new"},
+           "rollback_order":list(reversed(T.STAGES))}
+        proposal={"proposal":p,"digest":T.digest(p)}
+        def preview(journal,approved,target_sha,guard,inspector_arg):
+            self.assertEqual(target_sha,target["digest"])
+            guard()
+            with self.assertRaisesRegex(T.Refused,"mutation_refused"):
+                guard("device","rollback")
+            return proposal
+        with patch.object(I.C,"read_review",return_value=(review,pp)), \
+             patch.object(I.J.R,"original",return_value=(review,pp,state)), \
+             patch.object(I.J.V,"native_review",return_value=target), \
+             patch.object(I.J.V,"native_preview",side_effect=preview), \
+             patch.object(I.J,"validate",return_value=p), \
+             patch.object(I.C.files,"exists",return_value=False):
+            raw=I.binding_bytes(record,"b"*64,approval)
+            with patch.object(I.C.files,"read_regular",return_value=raw), \
+                 patch.object(I.C.files,"write_regular",side_effect=AssertionError):
+                result=I.inspect_reboot_record(record,inspector,sampler)
+                self.assertEqual(result["proposal"],proposal["digest"])
+                self.assertEqual(result["install_approval"],approval)
+                self.assertEqual(result["current_boot"],new)
+                self.assertFalse(result["journal_written"])
+                self.assertFalse(result["rollback_supported"])
+                inspector.platform.return_value=old
+                with self.assertRaisesRegex(T.Refused,"new_review_required"):
+                    I.inspect_reboot_record(record,inspector,sampler)
+                inspector.platform.return_value=new
+                sampler.side_effect=[sampler.return_value,dict(sampler.return_value,digest="d"*64)]
+                with self.assertRaisesRegex(T.Refused,"review_changed"):
+                    I.inspect_reboot_record(record,inspector,sampler)
+
 
 if __name__ == "__main__":
     unittest.main()
