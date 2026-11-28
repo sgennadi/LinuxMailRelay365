@@ -133,6 +133,63 @@ class PrimaryBrokerIdentityTests(unittest.TestCase):
             with self.assertRaisesRegex(I.IdentityError, "^broker_identity_changed$"):
                 I.verify_from_active_primary(b"opaque", "a" * 32)
 
+    def make_tree(self):
+        root = self.folder / "tree"
+        active = root.joinpath(*I.DIRECTORIES)
+        active.mkdir(parents=True)
+        active.chmod(0o750)
+        for name, unused_limit, unused_modes in I.FILES:
+            original = self.folder / name
+            target = active / name
+            target.write_bytes(original.read_bytes())
+            target.chmod(original.stat().st_mode & 0o777)
+        return root, active
+
+    def test_search_only_ancestors_and_opath_descriptor(self):
+        root, active = self.make_tree()
+        # No directory enumeration needed, even under an unprivileged CI user.
+        ancestors = (root, root / "etc", root / "etc/postfix")
+        for path in ancestors:
+            path.chmod(0o111)
+            self.addCleanup(path.chmod, 0o755)
+        import fcntl
+        with I._open_identity_tree(str(root), self.group, self.owner) as fd:
+            self.assertTrue(fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_PATH)
+            snapshot = I.snapshot_directory(fd, self.group, self.owner)
+            self.assertEqual(snapshot.configuration()["mailbox"], self.raw["mailbox"])
+            # O_PATH never grants listing permission or a readable descriptor.
+            with self.assertRaises(OSError):
+                os.listdir(fd)
+
+    def test_traversal_rejects_symlink_and_group_writable_parent(self):
+        root, active = self.make_tree()
+        parent = active.parent
+        parent.chmod(0o775)
+        with self.assertRaisesRegex(I.IdentityError, "directory_unsafe"):
+            with I._open_identity_tree(str(root), self.group, self.owner):
+                self.fail("unsafe directory opened")
+        parent.chmod(0o755)
+        saved = parent.with_name("saved")
+        parent.rename(saved)
+        parent.symlink_to(saved, target_is_directory=True)
+        with self.assertRaisesRegex(I.IdentityError, "directory_postfix_unavailable"):
+            with I._open_identity_tree(str(root), self.group, self.owner):
+                self.fail("symlink directory opened")
+
+    def test_path_replacement_after_snapshot_refused(self):
+        root, active = self.make_tree()
+        with self.assertRaisesRegex(I.IdentityError, "directory_changed"):
+            with I._open_identity_tree(str(root), self.group, self.owner) as fd:
+                I.snapshot_directory(fd, self.group, self.owner)
+                active.rename(active.with_name("saved"))
+                active.mkdir(mode=0o750)
+
+    def test_body_oserror_is_not_mislabeled_as_directory_open_failure(self):
+        root, active = self.make_tree()
+        with self.assertRaisesRegex(OSError, "fixture body"):
+            with I._open_identity_tree(str(root), self.group, self.owner):
+                raise OSError("fixture body")
+
     def test_production_loader_requires_real_nonroot_group_and_fixed_directory(self):
         with patch.object(I.grp, "getgrnam", return_value=Mock(gr_gid=0)), \
                 patch.object(I, "open_identity_directory") as opened:

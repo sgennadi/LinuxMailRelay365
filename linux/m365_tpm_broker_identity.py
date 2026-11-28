@@ -62,27 +62,73 @@ def checked_directory(meta, owner=0):
          not meta.st_mode & 0o6022, "broker_identity_directory_unsafe")
 
 
+# A known-name traversal must not require directory enumeration permission.
+# O_PATH pins directory inodes; fstat and the subsequent relative lookups
+# retain native ownership, no-follow, search-permission and SELinux checks.
+DIRECTORY_FLAGS = os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+DIRECTORY_ERRORS = (
+    "broker_identity_directory_root_unavailable",
+    "broker_identity_directory_etc_unavailable",
+    "broker_identity_directory_postfix_unavailable",
+    "broker_identity_directory_active_unavailable",
+)
+
+
+def directory_stamp(meta):
+    return (meta.st_dev, meta.st_ino, meta.st_mode, meta.st_uid, meta.st_gid)
+
+
 @contextmanager
-def open_identity_directory(group):
-    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
-    fd = None
+def _open_identity_tree(root, group, owner=0):
+    """Private descriptor traversal; public loader always uses '/' and root."""
+    chain = []
     try:
-        fd = os.open("/", flags)
-        checked_directory(os.fstat(fd))
-        for name in DIRECTORIES:
-            child = os.open(name, flags, dir_fd=fd)
-            os.close(fd)
-            fd = child
-            checked_directory(os.fstat(fd))
-        meta = os.fstat(fd)
+        try:
+            fd = os.open(root, DIRECTORY_FLAGS)
+            chain.append(fd)
+            checked_directory(os.fstat(fd), owner)
+        except OSError:
+            raise IdentityError(DIRECTORY_ERRORS[0]) from None
+        for index, name in enumerate(DIRECTORIES, 1):
+            try:
+                child = os.open(name, DIRECTORY_FLAGS, dir_fd=chain[-1])
+                chain.append(child)
+                checked_directory(os.fstat(child), owner)
+            except OSError:
+                raise IdentityError(DIRECTORY_ERRORS[index]) from None
+        meta = os.fstat(chain[-1])
         need(meta.st_gid == group and stat.S_IMODE(meta.st_mode) == 0o750,
              "broker_identity_directory_permissions")
-        yield fd
-    except OSError:
-        raise IdentityError("broker_identity_directory_unavailable") from None
+        anchors = tuple(directory_stamp(os.fstat(fd)) for fd in chain)
+
+        def verify_chain():
+            try:
+                need(directory_stamp(os.stat(root, follow_symlinks=False)) == anchors[0],
+                     "broker_identity_directory_changed")
+                for index, name in enumerate(DIRECTORIES, 1):
+                    current = os.stat(name, dir_fd=chain[index - 1],
+                                      follow_symlinks=False)
+                    need(directory_stamp(current) == anchors[index] ==
+                         directory_stamp(os.fstat(chain[index])),
+                         "broker_identity_directory_changed")
+                need(directory_stamp(os.fstat(chain[0])) == anchors[0],
+                     "broker_identity_directory_changed")
+            except OSError:
+                raise IdentityError("broker_identity_directory_changed") from None
+
+        verify_chain()
+        # Do not catch errors from the caller as directory-open failures.
+        yield chain[-1]
+        verify_chain()
     finally:
-        if fd is not None:
+        for fd in reversed(chain):
             os.close(fd)
+
+
+@contextmanager
+def open_identity_directory(group):
+    with _open_identity_tree("/", group) as fd:
+        yield fd
 
 
 def checked_file(meta, owner, group, modes, limit):
