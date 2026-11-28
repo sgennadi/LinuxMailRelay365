@@ -61,7 +61,51 @@ def locked(directory, owner=0, group=0):
     finally:
         os.close(fd)
 
-def raw_owner(info):
+# EL distributions can have these fixed historical system accounts with
+# primary GID 0. They do not authorize changing raw-device permissions.
+LEGACY_ROOT_ACCOUNTS = {
+    "sync": (5, ("/bin/sync", "/usr/bin/sync")),
+    "shutdown": (6, ("/sbin/shutdown", "/usr/sbin/shutdown")),
+    "halt": (7, ("/sbin/halt", "/usr/sbin/halt")),
+    "operator": (11, ("/sbin/nologin", "/usr/sbin/nologin", "/bin/false")),
+}
+
+
+def reviewed_root_group(local, groups, shadow):
+    root_group = grp.getgrnam("root")
+    root_user = pwd.getpwnam("root")
+    root_row = groups["root"]
+    need(root_group.gr_gid == 0 and grp.getgrgid(0) == root_group and
+         root_user.pw_uid == root_user.pw_gid == 0 and pwd.getpwuid(0) == root_user and
+         C.account.numeric(root_row[1]) == 0 and
+         C.account.numeric(local["root"][1]) == 0 and
+         C.account.numeric(local["root"][2]) == 0,
+         "broker_maintenance_raw_tpm_root_group_mapping")
+    need(sum(C.account.numeric(v[1]) == 0 for v in groups.values()) == 1 and
+         sum(C.account.numeric(v[1]) == 0 for v in local.values()) == 1,
+         "broker_maintenance_raw_tpm_root_group_alias")
+    explicit = tuple(sorted(root_group.gr_mem))
+    need(explicit == C.account.members(root_row[2]) and set(explicit) <= {"root"},
+         "broker_maintenance_raw_tpm_root_group_unverified")
+    legacy = []
+    for name, row in sorted(local.items()):
+        if name == "root" or C.account.numeric(row[2]) != 0:
+            continue
+        need(name in LEGACY_ROOT_ACCOUNTS,
+             "broker_maintenance_raw_tpm_root_group_unverified")
+        uid, shells = LEGACY_ROOT_ACCOUNTS[name]
+        user = pwd.getpwnam(name)
+        need(C.account.numeric(row[1]) == uid and row[0] == "x" and
+             row[-1] in shells and user.pw_shell == row[-1] and
+             user.pw_uid == uid and user.pw_gid == 0 and pwd.getpwuid(uid) == user and
+             sum(C.account.numeric(v[1]) == uid for v in local.values()) == 1 and
+             name in shadow and shadow[name][0].startswith(("!", "*")),
+             "broker_maintenance_raw_tpm_root_legacy_account_unverified")
+        legacy.append({"name":name,"uid":uid,"shell":row[-1]})
+    return {"explicit":list(explicit),"legacy":legacy}
+
+
+def raw_owner(info, detailed=False):
     """The raw TPM node is observed, not modified.
 
     Package-managed tss:tss and tss:root are supported only after checking
@@ -69,7 +113,7 @@ def raw_owner(info):
     authorization for tss or any other process to use the TPM concurrently.
     """
     if info.st_uid == 0:
-        return "root"
+        return {"class":"root"} if detailed else "root"
     try:
         user, group = pwd.getpwnam("tss"), grp.getgrnam("tss")
         local, groups, shadow, _ = C.account.local_inventory()
@@ -105,35 +149,22 @@ def raw_owner(info):
         need(all(name == "tss" or C.account.numeric(v[2]) != group.gr_gid
                  for name, v in local.items()),
              "broker_maintenance_raw_tpm_owner_primary_group")
+        evidence = {"class":"tss","uid":user.pw_uid,"gid":user.pw_gid,
+                    "shell":user.pw_shell,"members":list(sorted(group.gr_mem))}
         if info.st_gid == 0:
-            root_group = grp.getgrnam("root")
-            root_user = pwd.getpwnam("root")
-            root_row = groups["root"]
-            need(root_group.gr_gid == 0 and grp.getgrgid(0) == root_group and
-                 root_user.pw_uid == root_user.pw_gid == 0 and
-                 pwd.getpwuid(0) == root_user and
-                 C.account.numeric(root_row[1]) == 0 and
-                 C.account.numeric(local["root"][1]) == 0 and
-                 C.account.numeric(local["root"][2]) == 0 and
-                 sum(C.account.numeric(v[1]) == 0 for v in groups.values()) == 1 and
-                 sum(C.account.numeric(v[1]) == 0 for v in local.values()) == 1 and
-                 tuple(sorted(root_group.gr_mem)) == C.account.members(root_row[2]) and
-                 set(root_group.gr_mem) <= {"root"} and
-                 all(name == "root" or C.account.numeric(v[2]) != 0
-                     for name, v in local.items()),
-                 "broker_maintenance_raw_tpm_root_group_unverified")
-            return "tss_root_group"
-        return "tss"
+            evidence["class"] = "tss_root_group"
+            evidence["root_group"] = reviewed_root_group(local, groups, shadow)
+        return evidence if detailed else evidence["class"]
     except (OSError, KeyError, UnicodeError, OverflowError):
         raise Refused("broker_maintenance_raw_tpm_owner_unverified") from None
 
 
-def raw_metadata(info):
+def raw_metadata(info, detailed=False):
     need(stat.S_ISCHR(info.st_mode) and info.st_rdev > 0,
          "broker_maintenance_raw_tpm_type_unverified")
     need(stat.S_IMODE(info.st_mode) in (0o600, 0o660),
          "broker_maintenance_raw_tpm_mode_unverified")
-    return raw_owner(info)
+    return raw_owner(info, detailed=detailed)
 
 
 def tpm_nodes():
@@ -143,20 +174,20 @@ def tpm_nodes():
          "broker_maintenance_single_tpm_required")
     raw = Path("/dev/tpm0")
     info = raw.lstat()
-    owner = raw_metadata(info)
+    owner = raw_metadata(info, detailed=True)
     label = D.node_label_and_acl(str(raw))
     number = "{}:{}".format(os.major(info.st_rdev), os.minor(info.st_rdev))
     sysfs = (Path("/sys/dev/char") / number).resolve(strict=True)
     need(sysfs.name == "tpm0" and (sysfs / "dev").read_text().strip() == number and
          T.metadata(raw.lstat()) == T.metadata(info) and
-         D.node_label_and_acl(str(raw)) == label and raw_owner(info) == owner,
+         D.node_label_and_acl(str(raw)) == label and raw_owner(info, detailed=True) == owner,
          "broker_maintenance_raw_tpm_changed")
     rm = D.observe_native()
     need(rm.rdev != info.st_rdev, "broker_maintenance_tpm_alias")
     return {"raw": {"fsdev": info.st_dev, "inode": info.st_ino,
                     "rdev": info.st_rdev, "uid": info.st_uid, "gid": info.st_gid,
                     "mode": stat.S_IMODE(info.st_mode), "sysfs": str(sysfs),
-                    "owner_class": owner, "label": label},
+                    "owner_class": owner["class"], "owner_evidence": T.digest(owner), "label": label},
             # The dedicated adapter separately validates changing gid/mode.
             "rm": {key: getattr(rm, key) for key in
                    ("boot", "fsdev", "inode", "rdev", "sysfs", "label", "uid")}}

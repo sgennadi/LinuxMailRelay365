@@ -180,6 +180,32 @@ class MaintenanceTests(unittest.TestCase):
             with self.assertRaisesRegex(T.Refused,"device_mapping"):
                 M.raw_metadata(info)
 
+    def test_legacy_root_primary_accounts_must_match_locked_fixed_identity(self):
+        root=pwd.struct_passwd(("root","x",0,0,"root","/root","/bin/bash"))
+        sync=pwd.struct_passwd(("sync","x",5,0,"sync","/sbin","/bin/sync"))
+        users={"root":root,"sync":sync}
+        uids={0:root,5:sync}
+        group=grp.struct_group(("root","x",0,[]))
+        local={"root":("x","0","0","root","/root","/bin/bash"),
+               "sync":("x","5","0","sync","/sbin","/bin/sync")}
+        groups={"root":("x","0","")}
+        shadow={"sync":("*",)}
+        with patch.object(M.pwd,"getpwnam",side_effect=users.__getitem__), \
+             patch.object(M.pwd,"getpwuid",side_effect=uids.__getitem__), \
+             patch.object(M.grp,"getgrnam",return_value=group), \
+             patch.object(M.grp,"getgrgid",return_value=group):
+            before=M.reviewed_root_group(local,groups,shadow)
+            self.assertEqual(before["legacy"],[{"name":"sync","uid":5,"shell":"/bin/sync"}])
+            shadow["sync"]=("unlocked",)
+            with self.assertRaisesRegex(T.Refused,"legacy_account_unverified"):
+                M.reviewed_root_group(local,groups,shadow)
+            shadow["sync"]=("*",)
+            local["sync"]=("x","5","0","sync","/sbin","/bin/bash")
+            with self.assertRaisesRegex(T.Refused,"legacy_account_unverified"):
+                M.reviewed_root_group(local,groups,shadow)
+            del local["sync"]
+            self.assertNotEqual(T.digest(before),T.digest(M.reviewed_root_group(local,groups,shadow)))
+
     def test_review_is_not_kernel_exclusion(self):
         report = M.review(lambda: {"scope":"fixture"})
         self.assertFalse(report["kernel_exclusion_proven"])
