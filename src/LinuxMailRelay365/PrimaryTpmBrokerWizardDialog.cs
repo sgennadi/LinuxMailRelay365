@@ -10,7 +10,9 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         Func<Task<string>> stagePackage, Func<Task<PrimaryTpmBrokerManagedReceipt>> reviewMaintenance,
         Func<Task<PrimaryTpmBrokerAccountIds>> reviewAccountIds, Func<Task<PrimaryTpmBrokerPreparedPlan>> reviewPrepared,
         Func<string,int,Task<PrimaryTpmBrokerPreparedPlan>> prepareCandidate,
-        Func<PrimaryTpmBrokerPreparedPlan,Task<PrimaryTpmBrokerManagedReceipt>> applyCandidate, Action guard,
+        Func<PrimaryTpmBrokerPreparedPlan,Task<PrimaryTpmBrokerManagedReceipt>> applyCandidate,
+        Func<Task<PrimaryTpmBrokerInstalledPlan>> reviewInstalled,
+        Func<PrimaryTpmBrokerInstalledPlan,Task<PrimaryTpmBrokerManagedReceipt>> rollbackCandidate, Action guard,
         Func<string,string,string,string> tr)
     {
         Text=tr("TPM Broker | Мастер установки и восстановления",
@@ -44,11 +46,13 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         var prepare=UiTheme.Action(tr("Подготовить (Preview)","Prepare (Preview)","הכנה (ניסיונית)"));
         var prepared=UiTheme.Action(tr("Проверить план","Review prepared plan","בדיקת תכנית מוכנה"));
         var apply=UiTheme.Action(tr("Установить (Preview)","Apply (Preview)","החלה (ניסיונית)"));
+        var installed=UiTheme.Action(tr("Проверить установленный Broker","Review installed Broker","בדיקת Broker מותקן"));
+        var rollback=UiTheme.Action(tr("Откат (Preview)","Rollback (Preview)","שחזור (ניסיוני)"));
         var back=UiTheme.Action(tr("Назад","Back","חזרה"));
         var next=UiTheme.Action(tr("Далее","Next","הבא"),true);
         var copy=UiTheme.Action(tr("Копировать отчёт","Copy report","העתקת דוח"));
         var close=UiTheme.Action(tr("Закрыть","Close","סגירה"));
-        bar.Controls.AddRange([refresh,package,stage,maintenance,idsLabel,ids,prepare,prepared,apply,back,next,copy,close]);
+        bar.Controls.AddRange([refresh,package,stage,maintenance,idsLabel,ids,prepare,prepared,apply,installed,rollback,back,next,copy,close]);
         layout.Controls.Add(heading,0,0);layout.Controls.Add(endpoint,0,1);
         layout.Controls.Add(status,0,2);layout.Controls.Add(body,0,3);layout.Controls.Add(bar,0,4);
         Controls.Add(layout);
@@ -58,7 +62,8 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         bool busy=false, failed=false;
         DateTimeOffset observed=default;
         string? packageReport=null, maintenanceReport=null;
-        bool packageVerified=false, stageUnknown=false, prepareUnknown=false, applyUnknown=false;
+        bool packageVerified=false, stageUnknown=false, prepareUnknown=false, applyUnknown=false, rollbackUnknown=false;
+        PrimaryTpmBrokerInstalledPlan? installedPlan=null;
         PrimaryTpmBrokerPreparedPlan? preparedPlan=null;
         PrimaryTpmBrokerAccountIds? accountIds=null;
         string NL=Environment.NewLine;
@@ -127,16 +132,16 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         void InvalidateReports()
         {
             packageReport=null;maintenanceReport=null;packageVerified=false;
-            accountIds=null;preparedPlan=null;ids.Items.Clear();
+            accountIds=null;preparedPlan=null;installedPlan=null;ids.Items.Clear();
         }
         string Summary(PrimaryTpmBrokerInventory i)
         {
             var g=Guidance(PrimaryTpmBrokerWizardPlan.Recommend(i));
             return host+NL+observed.ToString("u")+NL+NL+g.title+NL+g.guidance+NL+NL+
                 i.Report+NL+NL+PackageReport()+NL+NL+tr(
-                    "Apply — экспериментальная установка Broker без переключения Postfix. Откат из мастера ещё недоступен. Отчёт не является разрешением.",
-                    "Apply is experimental Broker installation without Postfix cutover. Wizard rollback is not yet available. The report is not an approval.",
-                    "החלה היא התקנת Broker ניסיונית ללא שינוי נתיב Postfix. שחזור מהאשף עדיין אינו זמין. הדוח אינו אישור.");
+                    "Экспериментальные установка и откат в текущей загрузке. Маршрут Postfix не изменяется. После перезагрузки нужен другой план восстановления. Отчёт не является разрешением.",
+                    "Experimental install and same-boot rollback. Postfix routing is unchanged. After reboot a different recovery plan is required. The report is not an approval.",
+                    "התקנה ושחזור ניסיוניים באתחול הנוכחי. נתיב Postfix אינו משתנה. לאחר אתחול נדרשת תכנית שחזור אחרת. הדוח אינו אישור.");
         }
         void Render()
         {
@@ -180,6 +185,12 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
             apply.Visible=page==2 && evidence is { } applyEvidence &&
                 PrimaryTpmBrokerWizardPlan.Recommend(applyEvidence)==PrimaryTpmBrokerWizardPath.ReviewPreparedInstall;
             apply.Enabled=apply.Visible && !busy && !applyUnknown && packageVerified && preparedPlan is not null;
+            bool sameBoot=evidence is { } installedEvidence &&
+                PrimaryTpmBrokerWizardPlan.CanReviewSameBootRollback(installedEvidence);
+            installed.Visible=page>=1 && sameBoot;
+            installed.Enabled=installed.Visible && !busy && packageVerified;
+            rollback.Visible=page==2 && sameBoot;
+            rollback.Enabled=rollback.Visible && !busy && !rollbackUnknown && packageVerified && installedPlan is not null;
             back.Enabled=!busy && page>0;
             next.Enabled=!busy && evidence is not null && page<2;
             copy.Enabled=!busy && evidence is not null && page==2;
@@ -260,7 +271,7 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         maintenance.Click+=async (_,_)=>{
             if(busy || !packageVerified || evidence is not { } i ||
                 !PrimaryTpmBrokerWizardPlan.CanReviewMaintenance(i) || !CheckContext())return;
-            maintenanceReport=null;accountIds=null;preparedPlan=null;ids.Items.Clear();busy=true;Render();
+            maintenanceReport=null;accountIds=null;preparedPlan=null;installedPlan=null;ids.Items.Clear();busy=true;Render();
             try
             {
                 guard();
@@ -360,9 +371,9 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
                 !CheckContext())return;
             string message=host+NL+NL+"Plan SHA-256: "+reviewed.Approval+NL+
                 "UID / GID: "+reviewed.Uid+" / "+reviewed.Gid+NL+NL+tr(
-                "Установить TPM Broker по проверенному плану? Будут созданы системная учётная запись, runtime, политика SELinux, правила TPM и systemd-служба. Подтвердите продолжающееся исключительное обслуживание, проверку владельцев файлов и внешних идентичностей. Postfix останется остановлен; маршрут и Microsoft 365 не изменяются. Откат через GUI пока недоступен.",
-                "Install TPM Broker using the reviewed plan? This creates the dedicated account, runtime, SELinux policy, TPM rules and systemd service. Confirm continued exclusive maintenance and independent file ownership/external identity review. Postfix remains stopped; routing and Microsoft 365 are unchanged. GUI rollback is not available yet.",
-                "להתקין TPM Broker לפי התכנית שנבדקה? ייווצרו חשבון ייעודי, סביבת ריצה, מדיניות SELinux, כללי TPM ושירות systemd. יש לאשר תחזוקה בלעדית ובדיקת בעלות וזהויות חיצוניות. Postfix יישאר כבוי; הניתוב ו-Microsoft 365 לא ישתנו. שחזור מהאשף עדיין אינו זמין.");
+                "Установить TPM Broker по проверенному плану? Будут созданы системная учётная запись, runtime, политика SELinux, правила TPM и systemd-служба. Подтвердите продолжающееся исключительное обслуживание, проверку владельцев файлов и внешних идентичностей. Postfix останется остановлен; маршрут и Microsoft 365 не изменяются. Откат в текущей загрузке требует отдельной проверки и подтверждения.",
+                "Install TPM Broker using the reviewed plan? This creates the dedicated account, runtime, SELinux policy, TPM rules and systemd service. Confirm continued exclusive maintenance and independent file ownership/external identity review. Postfix remains stopped; routing and Microsoft 365 are unchanged. Same-boot rollback requires a separate review and confirmation.",
+                "להתקין TPM Broker לפי התכנית שנבדקה? ייווצרו חשבון ייעודי, סביבת ריצה, מדיניות SELinux, כללי TPM ושירות systemd. יש לאשר תחזוקה בלעדית ובדיקת בעלות וזהויות חיצוניות. Postfix יישאר כבוי; הניתוב ו-Microsoft 365 לא ישתנו. שחזור באתחול הנוכחי מחייב בדיקה ואישור נפרדים.");
             if(MessageBox.Show(this,message,Text,MessageBoxButtons.YesNo,MessageBoxIcon.Warning,
                 MessageBoxDefaultButton.Button2)!=DialogResult.Yes || !CheckContext())return;
             InvalidateReports();busy=true;applyUnknown=true;Render();
@@ -394,6 +405,72 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
                 maintenanceReport=tr("Результат Apply неизвестен. Проверьте журнал и состояние всех этапов. Повтор Apply в этом окне заблокирован.",
                     "Apply outcome unknown. Inspect the journal and every stage. Repeat Apply in this dialog is blocked.",
                     "תוצאת ההחלה אינה ידועה. יש לבדוק את היומן וכל השלבים. החלה חוזרת בחלון זה חסומה.");
+            }
+            finally {busy=false;if(!IsDisposed)Render();}
+        };
+        installed.Click+=async (_,_)=>{
+            if(busy || !packageVerified || evidence is not { } i ||
+                !PrimaryTpmBrokerWizardPlan.CanReviewSameBootRollback(i) || !CheckContext())return;
+            installedPlan=null;maintenanceReport=null;busy=true;Render();
+            try
+            {
+                guard();
+                var report=await reviewInstalled();
+                guard();
+                installedPlan=report;
+                maintenanceReport=DateTimeOffset.UtcNow.ToString("u")+NL+report.Report;
+                page=2;
+            }
+            catch
+            {
+                InvalidateReports();
+                maintenanceReport=tr("Установленный план не подтверждён. Не выполнять откат.",
+                    "Installed plan not verified. Do not roll back.","התכנית המותקנת לא אומתה. אין לבצע שחזור.");
+                CheckContext();
+            }
+            finally {busy=false;if(!IsDisposed)Render();}
+        };
+        rollback.Click+=async (_,_)=>{
+            if(busy || rollbackUnknown || !packageVerified || installedPlan is not { } reviewed ||
+                evidence is not { } i || !PrimaryTpmBrokerWizardPlan.CanReviewSameBootRollback(i) ||
+                !CheckContext())return;
+            string message=host+NL+NL+reviewed.Report+NL+NL+tr(
+                "Выполнить обратные семь этапов установки по этому журналу? Подтвердите исключительное обслуживание, остановленный Postfix и отсутствие потребителей Broker. Права TPM, политика, служба и учётная запись будут восстановлены до исходного состояния. Журнал и пакет сохраняются. После перезагрузки этот режим запрещён.",
+                "Reverse the seven installation stages for this exact journal? Confirm exclusive maintenance, stopped Postfix and no Broker consumers. TPM permissions, policy, service and account will return to their reviewed baseline. Journal and package are retained. This mode is forbidden after reboot.",
+                "לבטל את שבעת שלבי ההתקנה עבור יומן זה? יש לאשר תחזוקה בלעדית, Postfix כבוי והיעדר צרכני Broker. הרשאות TPM, המדיניות, השירות והחשבון יוחזרו למצב המקורי. היומן והחבילה יישמרו. מצב זה אסור לאחר אתחול.");
+            if(MessageBox.Show(this,message,Text,MessageBoxButtons.YesNo,MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2)!=DialogResult.Yes || !CheckContext())return;
+            InvalidateReports();busy=true;rollbackUnknown=true;Render();
+            try
+            {
+                guard();
+                var receipt=await rollbackCandidate(reviewed);
+                guard();
+                var current=await discover();
+                guard();
+                if(current.Install!="rolled_back" || current.BootRelation!="same_boot" ||
+                   PrimaryTpmBrokerWizardPlan.Recommend(current)!=PrimaryTpmBrokerWizardPath.VerifyRecordedCompletion)
+                    throw new InvalidDataException("Restored inventory not independently verified.");
+                var verified=await checkPackage();
+                guard();
+                evidence=current;observed=DateTimeOffset.UtcNow;packageVerified=true;
+                packageReport=verified;
+                maintenanceReport=observed.ToString("u")+NL+
+                    tr("Откат завершён: исходные состояния семи этапов проверены. Журнал сохранён.",
+                       "Rollback complete: seven original stage states verified. Journal retained.",
+                       "השחזור הושלם: מצבי המקור של שבעת השלבים אומתו. היומן נשמר.")+NL+
+                    "Journal SHA-256: "+receipt.Journal+NL+
+                    tr("Postfix не запускался, почта не отправлялась.",
+                       "Postfix was not started; no mail was sent.",
+                       "Postfix לא הופעל ולא נשלח דואר.");
+                rollbackUnknown=false;page=2;
+            }
+            catch
+            {
+                evidence=null;failed=true;page=0;InvalidateReports();
+                maintenanceReport=tr("Результат Rollback неизвестен. Проверьте журнал и Linux. Повторный откат в этом окне заблокирован.",
+                    "Rollback outcome unknown. Inspect journal and Linux. Repeat rollback in this dialog is blocked.",
+                    "תוצאת השחזור אינה ידועה. יש לבדוק את היומן ואת Linux. שחזור חוזר בחלון זה חסום.");
             }
             finally {busy=false;if(!IsDisposed)Render();}
         };

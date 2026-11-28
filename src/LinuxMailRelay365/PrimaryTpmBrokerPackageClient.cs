@@ -7,6 +7,7 @@ namespace LinuxMailRelay365;
 internal sealed record PrimaryTpmBrokerPackageCheck(string ManifestSha,int Files,string Script);
 internal sealed record PrimaryTpmBrokerAccountIds(string Maintenance,int[] Candidates);
 internal sealed record PrimaryTpmBrokerPreparedPlan(string Approval,string Maintenance,int Uid,int Gid,string Report);
+internal sealed record PrimaryTpmBrokerInstalledPlan(string Approval,string Maintenance,string Journal,int Uid,int Gid,string Report);
 
 internal static class PrimaryTpmBrokerPackageClient
 {
@@ -253,29 +254,56 @@ internal static class PrimaryTpmBrokerPackageClient
         ParsePreparedReview(raw,nonce,expected,expectedApproval,expectedMaintenance,expectedId).Report;
 
     internal static PrimaryTpmBrokerPreparedPlan ParsePreparedReview(string raw,string nonce,PrimaryTpmBrokerPackageCheck expected,
-        string? expectedApproval=null,string? expectedMaintenance=null,int? expectedId=null)
+        string? expectedApproval=null,string? expectedMaintenance=null,int? expectedId=null) =>
+        ParsePlanReview(raw,nonce,expected,false,expectedApproval,expectedMaintenance,expectedId).Plan;
+
+    internal static PrimaryTpmBrokerPackageCheck BuildInstalledReview(string nonce)
+    {
+        var verified=Build(nonce);
+        string anchor=" <<'"+Boundary+"'";
+        Need(verified.Script.Contains(anchor,StringComparison.Ordinal));
+        return verified with {Script=verified.Script.Replace(anchor,
+            " --inspect-installed-candidate"+anchor,StringComparison.Ordinal)};
+    }
+
+    internal static PrimaryTpmBrokerInstalledPlan ParseInstalledReview(string raw,string nonce,PrimaryTpmBrokerPackageCheck expected)
+    {
+        var (plan,journal)=ParsePlanReview(raw,nonce,expected,true,null,null,null);
+        Need(journal is not null && PrimaryMailboxOfflineClient.IsSha(journal));
+        return new(plan.Approval,plan.Maintenance,journal!,plan.Uid,plan.Gid,plan.Report);
+    }
+
+    private static (PrimaryTpmBrokerPreparedPlan Plan,string? Journal) ParsePlanReview(
+        string raw,string nonce,PrimaryTpmBrokerPackageCheck expected,bool installed,
+        string? expectedApproval,string? expectedMaintenance,int? expectedId)
     {
         using var doc=PrimaryMailboxDeliveryClient.Document(raw);
         var root=doc.RootElement;
-        PrimaryMailboxDeliveryClient.Exact(root,"schema","nonce","manifest_sha256","prepared_review");
+        string member=installed?"installed_review":"prepared_review";
+        PrimaryMailboxDeliveryClient.Exact(root,"schema","nonce","manifest_sha256",member);
         Need(PrimaryMailboxOfflineClient.IsSha(nonce) && PrimaryMailboxOfflineClient.IsSha(expected.ManifestSha) &&
             root.GetProperty("schema").GetInt32()==1 &&
             PrimaryMailboxDeliveryClient.Read(root,"nonce")==nonce &&
             PrimaryMailboxDeliveryClient.Read(root,"manifest_sha256")==expected.ManifestSha);
-        var value=root.GetProperty("prepared_review");
-        PrimaryMailboxDeliveryClient.Exact(value,"version","nonce","state","maintenance","approval","plan",
+        var value=root.GetProperty(member);
+        string nativeFlag=installed?"native_installed_verified":"native_baseline_verified";
+        string[] fields=["version","nonce","state","maintenance","approval","plan",
             "uid","gid","baseline_gid","baseline_mode","target_mode","policy_sha",
-            "native_baseline_verified","operator_exclusion_required","journal_written","changes_applied","production_ready");
+            nativeFlag,"operator_exclusion_required","journal_written","changes_applied","production_ready"];
+        PrimaryMailboxDeliveryClient.Exact(value,installed?[..fields,"journal"]:fields);
+        string? journal=installed?PrimaryMailboxDeliveryClient.Read(value,"journal"):null;
+        Need(!installed || (journal is not null && PrimaryMailboxOfflineClient.IsSha(journal)));
         string Read(string key)=>PrimaryMailboxDeliveryClient.Read(value,key);
         int uid=value.GetProperty("uid").GetInt32(),gid=value.GetProperty("gid").GetInt32();
         uint baselineGid=value.GetProperty("baseline_gid").GetUInt32();
         int baselineMode=value.GetProperty("baseline_mode").GetInt32(),targetMode=value.GetProperty("target_mode").GetInt32();
         string approval=Read("approval"),maintenance=Read("maintenance"),policy=Read("policy_sha");
         Need(value.GetProperty("version").GetInt32()==1 && Read("nonce")==nonce &&
-            Read("state")=="prepared_plan_verified" && new[]{approval,maintenance,policy}.All(PrimaryMailboxOfflineClient.IsSha) &&
+            Read("state")==(installed?"installed_plan_verified":"prepared_plan_verified") &&
+            new[]{approval,maintenance,policy}.All(PrimaryMailboxOfflineClient.IsSha) &&
             uid is >=201 and <=999 && gid is >=201 and <=999 && baselineGid<uint.MaxValue &&
             baselineGid!=(uint)gid && baselineMode is 384 or 432 && targetMode==432);
-        foreach(string key in new[]{"native_baseline_verified","operator_exclusion_required"})
+        foreach(string key in new[]{nativeFlag,"operator_exclusion_required"})
             Need(value.GetProperty(key).ValueKind==JsonValueKind.True);
         foreach(string key in new[]{"journal_written","changes_applied","production_ready"})
             Need(value.GetProperty(key).ValueKind==JsonValueKind.False);
@@ -311,7 +339,17 @@ internal static class PrimaryTpmBrokerPackageClient
             "7. Service activation and startup signing check",
             "No journal or system changes. Separate approval and administrative exclusion still required."
         });
-        return new(approval,maintenance,uid,gid,report);
+        if(installed)
+            report=string.Join(Environment.NewLine,new[]{
+                "Installed plan: seven native installed stages verified (current boot).",
+                "Plan SHA-256: "+approval,"Maintenance SHA-256: "+maintenance,
+                "Installed journal SHA-256: "+journal,"SELinux policy SHA-256: "+policy,
+                "Broker UID / GID: "+uid+" / "+gid,
+                "Restore TPM resource manager: GID "+gid+" -> "+baselineGid+"; mode 0"+Convert.ToString(targetMode,8)+
+                    " -> 0"+Convert.ToString(baselineMode,8),
+                "Reverse order: service activation, systemd unit, udev rule, device permissions, SELinux policy, runtime, account.",
+                "Read-only review. Separate approval and administrative exclusion are required. Postfix stays stopped."});
+        return (new PrimaryTpmBrokerPreparedPlan(approval,maintenance,uid,gid,report),journal);
     }
 
     internal static PrimaryTpmBrokerPackageCheck BuildApply(PrimaryTpmBrokerManagedRequest request)
@@ -339,6 +377,35 @@ internal static class PrimaryTpmBrokerPackageClient
             PrimaryMailboxOfflineClient.IsSha(expected.ManifestSha) &&
             PrimaryMailboxDeliveryClient.Read(root,"manifest_sha256")==expected.ManifestSha);
         return PrimaryTpmBrokerManagedClient.Parse(root.GetProperty("managed_apply").GetRawText(),request);
+    }
+
+    internal static PrimaryTpmBrokerPackageCheck BuildRollback(PrimaryTpmBrokerManagedRequest request,string journal)
+    {
+        Need(request.Valid() && request.Action=="rollback" && PrimaryMailboxOfflineClient.IsSha(journal));
+        var verified=Build(request.Nonce);
+        string anchor=" <<'"+Boundary+"'";
+        Need(verified.Script.Contains(anchor,StringComparison.Ordinal));
+        string args=" --rollback-managed-candidate --maintenance-sha="+request.Maintenance+
+            " --approval-sha="+request.Approval+" --journal-sha="+journal+
+            " --confirm="+PrimaryTpmBrokerManagedRequest.RollbackPhrase+
+            " --maintenance-confirmation="+PrimaryTpmBrokerManagedRequest.MaintenancePhrase;
+        return verified with {Script=verified.Script.Replace(anchor,args+anchor,StringComparison.Ordinal)};
+    }
+
+    internal static PrimaryTpmBrokerManagedReceipt ParseRollback(string raw,PrimaryTpmBrokerManagedRequest request,
+        PrimaryTpmBrokerPackageCheck expected,string previousJournal)
+    {
+        Need(request.Valid() && request.Action=="rollback" && PrimaryMailboxOfflineClient.IsSha(previousJournal));
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        PrimaryMailboxDeliveryClient.Exact(root,"schema","nonce","manifest_sha256","managed_rollback");
+        Need(root.GetProperty("schema").GetInt32()==1 &&
+            PrimaryMailboxDeliveryClient.Read(root,"nonce")==request.Nonce &&
+            PrimaryMailboxOfflineClient.IsSha(expected.ManifestSha) &&
+            PrimaryMailboxDeliveryClient.Read(root,"manifest_sha256")==expected.ManifestSha);
+        var receipt=PrimaryTpmBrokerManagedClient.Parse(root.GetProperty("managed_rollback").GetRawText(),request);
+        Need(receipt.Journal is not null && receipt.Journal!=previousJournal);
+        return receipt;
     }
 
     internal static string DescribeStage(string raw,string nonce,PrimaryTpmBrokerPackageCheck expected)
@@ -500,6 +567,44 @@ internal static class PrimaryTpmBrokerPackageClient
             try{ParseApply(bad,applyRequest,applyCheck);return false;}catch(InvalidDataException){}
         }
         try{BuildApply(prepareRequest);return false;}catch(InvalidDataException){}
+        var installedCheck=BuildInstalledReview(nonce);
+        if(installedCheck.ManifestSha!=expected.ManifestSha ||
+           !installedCheck.Script.Contains("--inspect-installed-candidate",StringComparison.Ordinal))return false;
+        string installedJournal=new string('e',64);
+        string installedJson=JsonSerializer.Serialize(new {schema=1,nonce,manifest_sha256=installedCheck.ManifestSha,
+            installed_review=new {version=1,nonce,state="installed_plan_verified",maintenance=typed.Maintenance,
+                approval=typed.Approval,plan,uid=850,gid=851,baseline_gid=0,baseline_mode=384,target_mode=432,
+                policy_sha=new string('f',64),journal=installedJournal,native_installed_verified=true,
+                operator_exclusion_required=true,journal_written=false,changes_applied=false,production_ready=false}});
+        var installed=ParseInstalledReview(installedJson,nonce,installedCheck);
+        if(installed.Journal!=installedJournal || installed.Approval!=typed.Approval ||
+           installed.Maintenance!=typed.Maintenance || installed.Uid!=850 || installed.Gid!=851)return false;
+        foreach(string bad in new[]{installedJson.Replace("\"native_installed_verified\":true","\"native_installed_verified\":false"),
+            installedJson.Replace("\"installed_plan_verified\"","\"prepared_plan_verified\""),
+            installedJson.Replace("\"journal\":\""+installedJournal+"\"","\"journal\":\"invalid\"")})
+        {
+            try{ParseInstalledReview(bad,nonce,installedCheck);return false;}catch(InvalidDataException){}
+        }
+        try{ParseInstalledReview(preparedJson,nonce,installedCheck);return false;}catch(InvalidDataException){}
+        var rollbackRequest=new PrimaryTpmBrokerManagedRequest("rollback",nonce,installed.Maintenance,installed.Approval,
+            PrimaryTpmBrokerManagedRequest.MaintenancePhrase,PrimaryTpmBrokerManagedRequest.RollbackPhrase,null,null);
+        var rollbackCheck=BuildRollback(rollbackRequest,installed.Journal);
+        if(rollbackCheck.ManifestSha!=expected.ManifestSha ||
+           !rollbackCheck.Script.Contains("--journal-sha="+installedJournal,StringComparison.Ordinal))return false;
+        string rollbackJson=JsonSerializer.Serialize(new {schema=1,nonce,manifest_sha256=rollbackCheck.ManifestSha,
+            managed_rollback=new {version=1,nonce,action="rollback",state="rolled_back",maintenance=installed.Maintenance,
+                approval=installed.Approval,journal=new string('f',64),uid=(int?)null,gid=(int?)null,
+                journal_written=true,system_state_verified=true,kernel_exclusion_proven=false,
+                production_ready=false,cloud_delivery_verified=false,physical_tpm_verified=false,automatic_retry=false}});
+        if(ParseRollback(rollbackJson,rollbackRequest,rollbackCheck,installedJournal).State!="rolled_back")return false;
+        foreach(string bad in new[]{rollbackJson.Replace("\"system_state_verified\":true","\"system_state_verified\":false"),
+            rollbackJson.Replace("\"state\":\"rolled_back\"","\"state\":\"installed\""),
+            rollbackJson.Replace("\"journal\":\""+new string('f',64)+"\"","\"journal\":\""+installedJournal+"\"")})
+        {
+            try{ParseRollback(bad,rollbackRequest,rollbackCheck,installedJournal);return false;}catch(InvalidDataException){}
+        }
+        try{BuildRollback(applyRequest,installedJournal);return false;}catch(InvalidDataException){}
+        try{BuildRollback(rollbackRequest,"invalid;echo injected");return false;}catch(InvalidDataException){}
         return true;
     }
 }

@@ -193,12 +193,49 @@ internal sealed partial class MainForm
             WriteLine("Experimental TPM Broker Apply verified by native transaction; no Postfix cutover or cloud delivery requested.");
             return receipt;
         }
+        async Task<PrimaryTpmBrokerInstalledPlan> ReviewInstalled()
+        {
+            Guard();
+            var current=await Discover();
+            if(!PrimaryTpmBrokerWizardPlan.CanReviewSameBootRollback(current))
+                throw new InvalidOperationException("Fresh inventory does not show a complete current-boot installation.");
+            Guard();
+            string nonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+            var expected=PrimaryTpmBrokerPackageClient.BuildInstalledReview(nonce);
+            var result=endpoint.Username=="root"
+                ? await SshRemote.ExecuteAsync(endpoint,"bash -s",expected.Script,TimeSpan.FromMinutes(7))
+                : await SshRemote.RunRootScriptAsync(endpoint,expected.Script,TimeSpan.FromMinutes(7));
+            Guard();
+            if(result.ExitCode!=0)throw new InvalidDataException("Installed plan not verified.");
+            var report=PrimaryTpmBrokerPackageClient.ParseInstalledReview(result.StdOut,nonce,expected);
+            WriteLine("Installed TPM Broker plan and journal independently verified; no changes requested.");
+            return report;
+        }
+        async Task<PrimaryTpmBrokerManagedReceipt> RollbackCandidate(PrimaryTpmBrokerInstalledPlan reviewed)
+        {
+            Guard();
+            var fresh=await ReviewInstalled();
+            if(fresh!=reviewed)throw new InvalidOperationException("Installed plan or journal changed before rollback.");
+            Guard();
+            string nonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+            var request=new PrimaryTpmBrokerManagedRequest("rollback",nonce,fresh.Maintenance,fresh.Approval,
+                PrimaryTpmBrokerManagedRequest.MaintenancePhrase,PrimaryTpmBrokerManagedRequest.RollbackPhrase,null,null);
+            var expected=PrimaryTpmBrokerPackageClient.BuildRollback(request,fresh.Journal);
+            var result=endpoint.Username=="root"
+                ? await SshRemote.ExecuteAsync(endpoint,"bash -s",expected.Script,TimeSpan.FromMinutes(17))
+                : await SshRemote.RunRootScriptAsync(endpoint,expected.Script,TimeSpan.FromMinutes(17));
+            Guard();
+            if(result.ExitCode!=0)throw new InvalidDataException("Rollback refused or outcome unknown; inspect journal, do not retry.");
+            var receipt=PrimaryTpmBrokerPackageClient.ParseRollback(result.StdOut,request,expected,fresh.Journal);
+            WriteLine("Experimental TPM Broker same-boot rollback verified by native transaction.");
+            return receipt;
+        }
         var area=Screen.FromControl(this).WorkingArea.Size;
         using var dialog=new PrimaryTpmBrokerWizardDialog(
             endpoint.Username+"@"+endpoint.Host+":"+endpoint.Port,
             PreferredDialogSize(area,DeviceDpi,760,600),
             PreferredDialogSize(area,DeviceDpi,440,360),
-            Discover,CheckPackage,StagePackage,ReviewMaintenance,ReviewAccountIds,ReviewPrepared,PrepareCandidate,ApplyCandidate,Guard,(ru,en,he)=>T(ru,en,he));
+            Discover,CheckPackage,StagePackage,ReviewMaintenance,ReviewAccountIds,ReviewPrepared,PrepareCandidate,ApplyCandidate,ReviewInstalled,RollbackCandidate,Guard,(ru,en,he)=>T(ru,en,he));
         dialog.ShowDialog(this);
         return Task.CompletedTask;
     }

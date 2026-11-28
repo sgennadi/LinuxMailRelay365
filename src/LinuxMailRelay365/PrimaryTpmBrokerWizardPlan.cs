@@ -68,6 +68,9 @@ internal static class PrimaryTpmBrokerWizardPlan
         Recommend(i) is PrimaryTpmBrokerWizardPath.ReviewInstall or
             PrimaryTpmBrokerWizardPath.ReviewPreparedInstall or PrimaryTpmBrokerWizardPath.ReviewSameBootRollback;
 
+    internal static bool CanReviewSameBootRollback(PrimaryTpmBrokerInventory i) =>
+        Recommend(i)==PrimaryTpmBrokerWizardPath.ReviewSameBootRollback;
+
     // This receipt describes a live observation, never a persistent approval.
     internal static bool CanMutate(PrimaryTpmBrokerInventory _) => false;
 
@@ -105,6 +108,7 @@ internal static class PrimaryTpmBrokerWizardPlan
         };
         return tests.All(test=>Recommend(test.Item1)==test.Item2 && !CanMutate(test.Item1) &&
             CanStageCandidate(test.Item1)==(test.Item2==PrimaryTpmBrokerWizardPath.ReviewInstall) &&
+            CanReviewSameBootRollback(test.Item1)==(test.Item2==PrimaryTpmBrokerWizardPath.ReviewSameBootRollback) &&
             CanReviewMaintenance(test.Item1)==(test.Item2 is PrimaryTpmBrokerWizardPath.ReviewInstall or
                 PrimaryTpmBrokerWizardPath.ReviewPreparedInstall or PrimaryTpmBrokerWizardPath.ReviewSameBootRollback));
     }
