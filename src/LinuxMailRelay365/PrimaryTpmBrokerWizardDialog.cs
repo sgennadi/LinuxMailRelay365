@@ -8,7 +8,7 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
     internal PrimaryTpmBrokerWizardDialog(string host, Size initial, Size minimum,
         Func<Task<PrimaryTpmBrokerInventory>> discover, Func<Task<string>> checkPackage,
         Func<Task<string>> stagePackage, Func<Task<PrimaryTpmBrokerManagedReceipt>> reviewMaintenance,
-        Func<Task<string>> reviewPrepared, Action guard,
+        Func<Task<PrimaryTpmBrokerAccountIds>> reviewAccountIds, Func<Task<string>> reviewPrepared, Action guard,
         Func<string,string,string,string> tr)
     {
         Text=tr("TPM Broker | Мастер установки и восстановления",
@@ -36,12 +36,15 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         var package=UiTheme.Action(tr("Проверить пакет","Verify package","אימות חבילה"));
         var stage=UiTheme.Action(tr("Deploy (Preview)","Deploy (Preview)","פריסה (ניסיונית)"));
         var maintenance=UiTheme.Action(tr("Проверить обслуживание","Maintenance review","בדיקת תחזוקה"));
+        var idsLabel=new Label {AutoSize=true, Text=tr("UID / GID Broker","Broker UID / GID","UID / GID של Broker"),
+            Margin=new Padding(8,10,4,0)};
+        var ids=new ComboBox {DropDownStyle=ComboBoxStyle.DropDownList,Width=112};
         var prepared=UiTheme.Action(tr("Проверить план","Review prepared plan","בדיקת תכנית מוכנה"));
         var back=UiTheme.Action(tr("Назад","Back","חזרה"));
         var next=UiTheme.Action(tr("Далее","Next","הבא"),true);
         var copy=UiTheme.Action(tr("Копировать отчёт","Copy report","העתקת דוח"));
         var close=UiTheme.Action(tr("Закрыть","Close","סגירה"));
-        bar.Controls.AddRange([refresh,package,stage,maintenance,prepared,back,next,copy,close]);
+        bar.Controls.AddRange([refresh,package,stage,maintenance,idsLabel,ids,prepared,back,next,copy,close]);
         layout.Controls.Add(heading,0,0);layout.Controls.Add(endpoint,0,1);
         layout.Controls.Add(status,0,2);layout.Controls.Add(body,0,3);layout.Controls.Add(bar,0,4);
         Controls.Add(layout);
@@ -52,6 +55,7 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         DateTimeOffset observed=default;
         string? packageReport=null, maintenanceReport=null;
         bool packageVerified=false, stageUnknown=false;
+        PrimaryTpmBrokerAccountIds? accountIds=null;
         string NL=Environment.NewLine;
 
         (string title,string guidance) Guidance(PrimaryTpmBrokerWizardPath path) => path switch
@@ -107,10 +111,18 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
                    "המצב חלקי, לא נתמך או סותר. יש לבדוק את השרת שוב לפני תכנון שינויים."))
         };
         string PackageReport()=>(packageReport ?? tr("Пакет ещё не проверен.","Package not checked.","החבילה טרם אומתה."))+
-            (maintenanceReport is null ? "" : NL+NL+maintenanceReport);
+            (maintenanceReport is null ? "" : NL+NL+maintenanceReport)+
+            (accountIds is null ? "" : NL+NL+
+                tr("Предварительные UID/GID: ","Observed UID/GID candidates: ","מזהי UID/GID אפשריים: ")+
+                (accountIds.Candidates.Length==0 ? tr("нет","none","אין") : string.Join(", ",accountIds.Candidates))+
+                NL+tr("Выбрано: ","Selected: ","נבחר: ")+(ids.SelectedItem?.ToString() ?? "—")+NL+
+                tr("Не зарезервированы. Нужна проверка файловых владельцев и внешних идентичностей.",
+                   "Not reserved. File ownership and external identities still require review.",
+                   "לא נשמרו. נדרשת בדיקת בעלות על קבצים וזהויות חיצוניות."));
         void InvalidateReports()
         {
             packageReport=null;maintenanceReport=null;packageVerified=false;
+            accountIds=null;ids.Items.Clear();
         }
         string Summary(PrimaryTpmBrokerInventory i)
         {
@@ -155,6 +167,8 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
                 PrimaryTpmBrokerWizardPlan.CanStageCandidate(stageEvidence);
             maintenance.Enabled=!busy && packageVerified && evidence is { } reviewEvidence &&
                 PrimaryTpmBrokerWizardPlan.CanReviewMaintenance(reviewEvidence);
+            idsLabel.Visible=ids.Visible=page==1 && accountIds is not null && accountIds.Candidates.Length>0;
+            ids.Enabled=!busy && ids.Visible;
             back.Enabled=!busy && page>0;
             next.Enabled=!busy && evidence is not null && page<2;
             copy.Enabled=!busy && evidence is not null && page==2;
@@ -235,13 +249,27 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         maintenance.Click+=async (_,_)=>{
             if(busy || !packageVerified || evidence is not { } i ||
                 !PrimaryTpmBrokerWizardPlan.CanReviewMaintenance(i) || !CheckContext())return;
-            maintenanceReport=null;busy=true;Render();
+            maintenanceReport=null;accountIds=null;ids.Items.Clear();busy=true;Render();
             try
             {
                 guard();
-                var receipt=await reviewMaintenance();
-                guard();
-                maintenanceReport=DateTimeOffset.UtcNow.ToString("u")+NL+"Maintenance SHA-256: "+receipt.Maintenance+NL+
+                string digest;
+                if(PrimaryTpmBrokerWizardPlan.CanStageCandidate(i))
+                {
+                    var found=await reviewAccountIds();
+                    guard();
+                    accountIds=found;
+                    ids.Items.AddRange(found.Candidates.Select(n=>(object)n).ToArray());
+                    if(ids.Items.Count>0)ids.SelectedIndex=0;
+                    digest=found.Maintenance;
+                }
+                else
+                {
+                    var receipt=await reviewMaintenance();
+                    guard();
+                    digest=receipt.Maintenance;
+                }
+                maintenanceReport=DateTimeOffset.UtcNow.ToString("u")+NL+"Maintenance SHA-256: "+digest+NL+
                     tr("Состояние обслуживания проверено. Требуется отдельное административное окно; это не разрешение на установку.",
                        "Maintenance observed. An independent administrative maintenance window is required; this is not installation approval.",
                        "מצב התחזוקה נבדק. נדרש חלון תחזוקה נפרד; זה אינו אישור התקנה.");
@@ -279,6 +307,7 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
             }
             finally {busy=false;if(!IsDisposed)Render();}
         };
+        ids.SelectedIndexChanged+=(_,_)=>{if(!busy && accountIds is not null)Render();};
         back.Click+=(_,_)=>{if(!busy && page>0 && CheckContext()){page--;Render();}};
         next.Click+=(_,_)=>{if(!busy && evidence is not null && page<2 && CheckContext()){page++;Render();}};
         copy.Click+=(_,_)=>{

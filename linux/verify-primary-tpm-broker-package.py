@@ -380,9 +380,11 @@ def invoke_readonly(fd, expected, nonce, prepared, runner):
         need(stamp(os.stat(str(ROOT), follow_symlinks=False)) == anchor and
              stamp(os.fstat(fd)) == anchor, "candidate_review_package_changed")
     check_path()
-    if prepared:
+    need(prepared is True or prepared is False or prepared == "ids",
+         "candidate_readonly_scope")
+    if prepared is True or prepared == "ids":
         request = {"version":1,"nonce":nonce}
-        mode = "--experimental-prepared-json"
+        mode = "--experimental-account-ids-json" if prepared == "ids" else "--experimental-prepared-json"
     else:
         request = {"version":1,"nonce":nonce,"action":"review","maintenance":None,
                    "approval":None,"maintenance_confirmation":None,
@@ -452,6 +454,24 @@ def prepared_review(fd, expected, nonce, runner=subprocess.run):
     return {"schema":1,"nonce":nonce,"manifest_sha256":expected,"prepared_review":value}
 
 
+def account_ids_review(fd, expected, nonce, runner=subprocess.run):
+    value = invoke_readonly(fd, expected, nonce, "ids", runner)
+    flags = ("reserved","file_ownership_verified","external_identity_verified",
+             "journal_written","changes_applied","production_ready")
+    need(type(value) is dict and set(value) ==
+         {"version","nonce","state","maintenance","candidates","operator_exclusion_required"} | set(flags)
+         and type(value["version"]) is int and value["version"] == 1 and value["nonce"] == nonce
+         and value["state"] == "account_ids_observed" and
+         type(value["maintenance"]) is str and re.fullmatch(r"[a-f0-9]{64}",value["maintenance"])
+         and value["operator_exclusion_required"] is True and all(value[k] is False for k in flags),
+         "candidate_account_ids_receipt")
+    candidates = value["candidates"]
+    need(type(candidates) is list and len(candidates) <= 3 and
+         all(type(n) is int and 201 <= n <= 999 for n in candidates) and
+         candidates == sorted(set(candidates),reverse=True), "candidate_account_ids_values")
+    return {"schema":1,"nonce":nonce,"manifest_sha256":expected,"account_ids_review":value}
+
+
 @contextmanager
 def trusted_root():
     need(os.geteuid()==os.getegid()==0,"candidate_package_root_required")
@@ -476,6 +496,7 @@ def main():
     modes.add_argument("--stage-embedded-candidate", action="store_true")
     modes.add_argument("--review-managed-candidate", action="store_true")
     modes.add_argument("--inspect-prepared-candidate", action="store_true")
+    modes.add_argument("--review-account-ids", action="store_true")
     parser.add_argument("--confirm")
     args = parser.parse_args()
     try:
@@ -491,11 +512,12 @@ def main():
         else:
             need(args.confirm is None, "candidate_package_unexpected_confirmation")
             with trusted_root() as fd:
-                if args.review_managed_candidate or args.inspect_prepared_candidate:
+                if args.review_managed_candidate or args.inspect_prepared_candidate or args.review_account_ids:
                     need(os.geteuid() == os.getegid() == 0 and sys.flags.isolated and
                          sys.dont_write_bytecode and args.nonce is not None,
                          "candidate_review_root_required")
-                    method = prepared_review if args.inspect_prepared_candidate else managed_review
+                    method = (account_ids_review if args.review_account_ids else
+                              prepared_review if args.inspect_prepared_candidate else managed_review)
                     result = method(fd,args.expected_manifest_sha,args.nonce)
                 else:
                     result = verify(fd,args.expected_manifest_sha)

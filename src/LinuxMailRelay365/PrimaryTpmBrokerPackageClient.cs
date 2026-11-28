@@ -5,6 +5,7 @@ using System.Text.Json;
 namespace LinuxMailRelay365;
 
 internal sealed record PrimaryTpmBrokerPackageCheck(string ManifestSha,int Files,string Script);
+internal sealed record PrimaryTpmBrokerAccountIds(string Maintenance,int[] Candidates);
 
 internal static class PrimaryTpmBrokerPackageClient
 {
@@ -161,6 +162,49 @@ internal static class PrimaryTpmBrokerPackageClient
             PrimaryMailboxOfflineClient.IsSha(expected.ManifestSha) &&
             PrimaryMailboxDeliveryClient.Read(root,"manifest_sha256")==expected.ManifestSha);
         return PrimaryTpmBrokerManagedClient.Parse(root.GetProperty("managed_review").GetRawText(),request);
+    }
+
+    internal static PrimaryTpmBrokerPackageCheck BuildAccountIds(string nonce)
+    {
+        var verified=Build(nonce);
+        string anchor=" <<'"+Boundary+"'";
+        Need(verified.Script.Contains(anchor,StringComparison.Ordinal));
+        return verified with {Script=verified.Script.Replace(anchor,
+            " --review-account-ids"+anchor,StringComparison.Ordinal)};
+    }
+
+    internal static PrimaryTpmBrokerAccountIds ParseAccountIds(string raw,string nonce,PrimaryTpmBrokerPackageCheck expected)
+    {
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        PrimaryMailboxDeliveryClient.Exact(root,"schema","nonce","manifest_sha256","account_ids_review");
+        Need(PrimaryMailboxOfflineClient.IsSha(nonce) && PrimaryMailboxOfflineClient.IsSha(expected.ManifestSha) &&
+            root.GetProperty("schema").GetInt32()==1 &&
+            PrimaryMailboxDeliveryClient.Read(root,"nonce")==nonce &&
+            PrimaryMailboxDeliveryClient.Read(root,"manifest_sha256")==expected.ManifestSha);
+        var value=root.GetProperty("account_ids_review");
+        PrimaryMailboxDeliveryClient.Exact(value,"version","nonce","state","maintenance","candidates",
+            "reserved","file_ownership_verified","external_identity_verified","journal_written",
+            "changes_applied","production_ready","operator_exclusion_required");
+        string Read(string key)=>PrimaryMailboxDeliveryClient.Read(value,key);
+        string maintenance=Read("maintenance");
+        Need(value.GetProperty("version").GetInt32()==1 && Read("nonce")==nonce &&
+            Read("state")=="account_ids_observed" && PrimaryMailboxOfflineClient.IsSha(maintenance) &&
+            value.GetProperty("operator_exclusion_required").ValueKind==JsonValueKind.True);
+        foreach(string key in new[]{"reserved","file_ownership_verified","external_identity_verified",
+            "journal_written","changes_applied","production_ready"})
+            Need(value.GetProperty(key).ValueKind==JsonValueKind.False);
+        var values=value.GetProperty("candidates");
+        Need(values.ValueKind==JsonValueKind.Array && values.GetArrayLength()<=3);
+        var result=new List<int>();
+        int previous=1000;
+        foreach(var item in values.EnumerateArray())
+        {
+            int id=item.GetInt32();
+            Need(id>=201 && id<previous);
+            result.Add(id);previous=id;
+        }
+        return new(maintenance,result.ToArray());
     }
 
     private static readonly string[] PlanStages=["account","runtime","policy","device","udev_rule","unit","activation"];
@@ -338,6 +382,20 @@ internal static class PrimaryTpmBrokerPackageClient
             preparedJson.Replace("\"approval\":\""+planSha+"\"","\"approval\":\""+new string('a',64)+"\"")})
         {
             try{DescribePreparedReview(bad,nonce,prepared);return false;}catch(InvalidDataException){}
+        }
+        var idCheck=BuildAccountIds(nonce);
+        if(idCheck.ManifestSha!=expected.ManifestSha || !idCheck.Script.Contains("--review-account-ids",StringComparison.Ordinal))return false;
+        string idsJson=JsonSerializer.Serialize(new {schema=1,nonce,manifest_sha256=idCheck.ManifestSha,
+            account_ids_review=new {version=1,nonce,state="account_ids_observed",
+                maintenance=new string('b',64),candidates=new[]{999,998,997},reserved=false,
+                file_ownership_verified=false,external_identity_verified=false,journal_written=false,
+                changes_applied=false,production_ready=false,operator_exclusion_required=true}});
+        if(!ParseAccountIds(idsJson,nonce,idCheck).Candidates.SequenceEqual(new[]{999,998,997}))return false;
+        foreach(string bad in new[]{idsJson.Replace("[999,998,997]","[998,999,997]"),
+            idsJson.Replace("\"reserved\":false","\"reserved\":true"),
+            idsJson.Replace("[999,998,997]","[1000]")})
+        {
+            try{ParseAccountIds(bad,nonce,idCheck);return false;}catch(InvalidDataException){}
         }
         return true;
     }

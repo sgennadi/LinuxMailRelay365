@@ -138,15 +138,18 @@ def prepared_request(raw):
 def main():
     try:
         mode = sys.argv[1:]
-        need(mode in (["--experimental-managed-json"],["--experimental-prepared-json"]))
+        need(mode in (["--experimental-managed-json"],["--experimental-prepared-json"],
+                      ["--experimental-account-ids-json"]))
         raw = sys.stdin.buffer.read(MAX_REQUEST + 1)
-        value = prepared_request(raw) if mode == ["--experimental-prepared-json"] else request(raw)
+        value = request(raw) if mode == ["--experimental-managed-json"] else prepared_request(raw)
         trusted_package()
         sys.path.insert(0, str(HERE))
         import m365_tpm_broker_maintenance as M
         import m365_tpm_broker_installer as I
         if mode == ["--experimental-prepared-json"]:
             result = dict(I.inspect_prepared(), version=1, nonce=value["nonce"])
+        elif mode == ["--experimental-account-ids-json"]:
+            result = dict(I.suggest_install_ids(), version=1, nonce=value["nonce"])
         else:
             result = dispatch(value, M, I)
         sys.stdout.write(json.dumps(result, sort_keys=True, separators=(",", ":"),

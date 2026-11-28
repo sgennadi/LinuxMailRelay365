@@ -76,6 +76,29 @@ def save_binding(record, expected):
     verify_binding(record, expected)
 
 
+def suggest_install_ids():
+    """First-install suggestions only. No journal, lock creation or reservation."""
+    need(os.geteuid() == os.getegid() == 0, "broker_installer_root_required")
+    need(not os.path.lexists(str(ROOT)), "broker_installer_existing_journal")
+    inspector = C.load_preview()
+    before = M.native_review(inspector)
+    evidence = inspector.collect()
+    mail_uid, mail_gid = evidence["account"]
+    device = C.device.observe_native()
+    result = C.account.suggest_native(mail_uid, mail_gid, device.gid)
+    need(M.native_review(inspector) == before and inspector.collect() == evidence and
+         C.device.observe_native() == device and not os.path.lexists(str(ROOT)),
+         "broker_installer_id_review_changed")
+    need(T.sha(before["digest"]) and before["kernel_exclusion_proven"] is False and
+         before["operator_exclusion_required"] is True,
+         "broker_installer_id_review_unverified")
+    return {"state": "account_ids_observed", "maintenance": before["digest"],
+            "candidates": result, "reserved": False, "file_ownership_verified": False,
+            "external_identity_verified": False, "journal_written": False,
+            "changes_applied": False, "production_ready": False,
+            "operator_exclusion_required": True}
+
+
 class PreparedReader:
     """Existing journal only, shared nonblocking lock; never create a file."""
     def __init__(self, fd, handle, owner, group, parent_check):

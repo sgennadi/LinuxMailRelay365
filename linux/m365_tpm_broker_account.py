@@ -213,7 +213,7 @@ def check_side_effects(spec):
             need(not start <= value < start + count, "broker_account_subordinate_id_conflict")
 
 
-def verify_system_ranges(spec):
+def system_ranges():
     keys = ("SYS_UID_MIN", "SYS_UID_MAX", "SYS_GID_MIN", "SYS_GID_MAX")
     result = {}
     for line in read_root_file(Path("/etc/login.defs")).splitlines():
@@ -223,9 +223,57 @@ def verify_system_ranges(spec):
                  "broker_account_system_range_unverified")
             result[fields[0]] = numeric(fields[1])
     need(set(result) == set(keys) and
-         result["SYS_UID_MIN"] <= spec.uid <= result["SYS_UID_MAX"] and
+         0 < result["SYS_UID_MIN"] <= result["SYS_UID_MAX"] < 4294967295 and
+         0 < result["SYS_GID_MIN"] <= result["SYS_GID_MAX"] < 4294967295,
+         "broker_account_system_range_unverified")
+    return result
+
+
+def verify_system_ranges(spec):
+    result = system_ranges()
+    need(result["SYS_UID_MIN"] <= spec.uid <= result["SYS_UID_MAX"] and
          result["SYS_GID_MIN"] <= spec.gid <= result["SYS_GID_MAX"],
          "broker_account_outside_system_ranges")
+
+
+def candidate_numbers(ranges, occupied, limit=3):
+    """Bounded same-number UID/GID suggestions, not reservations."""
+    need(type(limit) is int and 1 <= limit <= 3 and type(occupied) is set,
+         "broker_account_candidate_limit")
+    low = max(201, ranges["SYS_UID_MIN"], ranges["SYS_GID_MIN"])
+    high = min(999, ranges["SYS_UID_MAX"], ranges["SYS_GID_MAX"])
+    return [n for n in range(high, low - 1, -1) if n not in occupied][:limit]
+
+
+def suggest_native(mail_uid, mail_gid, baseline_gid):
+    need(os.geteuid() == 0 and all(type(n) is int and 0 <= n < 4294967295
+         for n in (mail_uid, mail_gid, baseline_gid)), "broker_account_candidate_context")
+    first = local_inventory()
+    users, groups, shadow, gshadow = first
+    need(all(SIGNER not in db for db in first) and MAIL in groups,
+         "broker_account_candidate_existing_identity")
+    ranges = system_ranges()
+    def occupied_ids():
+        return ({numeric(r[1]) for r in users.values()} |
+                {numeric(r[2]) for r in users.values()} |
+                {numeric(r[1]) for r in groups.values()} |
+                {p.pw_uid for p in pwd.getpwall()} |
+                {p.pw_gid for p in pwd.getpwall()} |
+                {g.gr_gid for g in grp.getgrall()} |
+                {mail_uid, mail_gid, baseline_gid})
+    occupied = occupied_ids()
+    # Direct NSS lookup is mandatory in observe_native as enumeration can
+    # omit directory accounts. Do not silently skip an ambiguous refusal.
+    result = []
+    for n in candidate_numbers(ranges, occupied):
+        spec = validate(Spec(n, n, mail_uid, mail_gid, members(groups[MAIL][2])))
+        need(observe_native(spec) == "absent", "broker_account_candidate_not_absent")
+        ensure_idle(spec)
+        need(observe_native(spec) == "absent", "broker_account_candidate_changed")
+        result.append(n)
+    need(local_inventory() == first and system_ranges() == ranges and
+         occupied_ids() == occupied, "broker_account_candidate_inventory_changed")
+    return result
 
 
 def observe_native(spec):

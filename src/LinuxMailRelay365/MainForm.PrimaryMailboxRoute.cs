@@ -112,6 +112,24 @@ internal sealed partial class MainForm
             WriteLine("TPM Broker maintenance reviewed; no journal or service change requested.");
             return receipt;
         }
+        async Task<PrimaryTpmBrokerAccountIds> ReviewAccountIds()
+        {
+            Guard();
+            var current=await Discover();
+            if(!PrimaryTpmBrokerWizardPlan.CanStageCandidate(current))
+                throw new InvalidOperationException("Fresh inventory is not a first-install candidate.");
+            Guard();
+            string nonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+            var expected=PrimaryTpmBrokerPackageClient.BuildAccountIds(nonce);
+            var result=endpoint.Username=="root"
+                ? await SshRemote.ExecuteAsync(endpoint,"bash -s",expected.Script,TimeSpan.FromMinutes(7))
+                : await SshRemote.RunRootScriptAsync(endpoint,expected.Script,TimeSpan.FromMinutes(7));
+            Guard();
+            if(result.ExitCode!=0)throw new InvalidDataException("Candidate account IDs not verified.");
+            var receipt=PrimaryTpmBrokerPackageClient.ParseAccountIds(result.StdOut,nonce,expected);
+            WriteLine("TPM Broker account ID candidates observed; no account reserved or created.");
+            return receipt;
+        }
         async Task<string> ReviewPrepared()
         {
             Guard();
@@ -135,7 +153,7 @@ internal sealed partial class MainForm
             endpoint.Username+"@"+endpoint.Host+":"+endpoint.Port,
             PreferredDialogSize(area,DeviceDpi,760,600),
             PreferredDialogSize(area,DeviceDpi,440,360),
-            Discover,CheckPackage,StagePackage,ReviewMaintenance,ReviewPrepared,Guard,(ru,en,he)=>T(ru,en,he));
+            Discover,CheckPackage,StagePackage,ReviewMaintenance,ReviewAccountIds,ReviewPrepared,Guard,(ru,en,he)=>T(ru,en,he));
         dialog.ShowDialog(this);
         return Task.CompletedTask;
     }

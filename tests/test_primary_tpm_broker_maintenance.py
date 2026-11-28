@@ -390,6 +390,65 @@ class InstallerTests(unittest.TestCase):
                 with self.assertRaisesRegex(T.Refused,"new_boot"):
                     I.inspect_record(record,inspector,sampler)
 
+    def test_id_candidates_respect_both_ranges_and_occupied_ids(self):
+        A=I.C.account
+        ranges={"SYS_UID_MIN":200,"SYS_UID_MAX":900,"SYS_GID_MIN":850,"SYS_GID_MAX":950}
+        self.assertEqual(A.candidate_numbers(ranges,{900,898}),[899,897,896])
+        self.assertEqual(A.candidate_numbers(ranges,set(range(850,901))),[])
+        with self.assertRaises(T.Refused):
+            A.candidate_numbers(ranges,set(),limit=4)
+
+    def test_suggested_ids_are_observations_not_reservations(self):
+        A=I.C.account
+        users={A.MAIL:("x","810","810","","/","/sbin/nologin")}
+        groups={A.MAIL:("x","810","")}
+        inventory=(users,groups,{}, {})
+        ranges={"SYS_UID_MIN":201,"SYS_UID_MAX":900,"SYS_GID_MIN":201,"SYS_GID_MAX":900}
+        with patch.object(A.os,"geteuid",return_value=0), \
+             patch.object(A,"local_inventory",return_value=inventory), \
+             patch.object(A,"system_ranges",return_value=ranges), \
+             patch.object(A.pwd,"getpwall",return_value=[]), \
+             patch.object(A.grp,"getgrall",return_value=[]), \
+             patch.object(A,"observe_native",return_value="absent") as observe, \
+             patch.object(A,"ensure_idle") as idle, \
+             patch.object(A,"run_native",side_effect=AssertionError):
+            self.assertEqual(A.suggest_native(810,810,900),[899,898,897])
+            self.assertEqual([c[0][0].uid for c in idle.call_args_list],[899,898,897])
+            self.assertEqual(observe.call_count,6)
+            observe.return_value="installed"
+            with self.assertRaisesRegex(T.Refused,"candidate_not_absent"):
+                A.suggest_native(810,810,900)
+            users[A.SIGNER]=("x","899","899","","/","/sbin/nologin")
+            with self.assertRaisesRegex(T.Refused,"existing_identity"):
+                A.suggest_native(810,810,900)
+
+    def test_id_review_rejects_existing_journal_and_maintenance_drift(self):
+        inspector=Mock()
+        inspector.collect.return_value={"account":[810,810]}
+        receipt={"digest":"a"*64,"kernel_exclusion_proven":False,
+                 "operator_exclusion_required":True}
+        device=Mock(gid=810)
+        with patch.object(I.os,"geteuid",return_value=0), \
+             patch.object(I.os,"getegid",return_value=0), \
+             patch.object(I.os.path,"lexists",return_value=False) as exists, \
+             patch.object(I.C,"load_preview",return_value=inspector), \
+             patch.object(M,"native_review",return_value=receipt) as review, \
+             patch.object(I.C.device,"observe_native",return_value=device), \
+             patch.object(I.C.account,"suggest_native",return_value=[999,998,997]) as suggest, \
+             patch.object(I,"journal",side_effect=AssertionError):
+            result=I.suggest_install_ids()
+            self.assertEqual(result["candidates"],[999,998,997])
+            self.assertFalse(result["reserved"])
+            self.assertFalse(result["file_ownership_verified"])
+            self.assertFalse(result["journal_written"])
+            suggest.assert_called_once_with(810,810,810)
+            review.side_effect=[receipt,dict(receipt,digest="b"*64)]
+            with self.assertRaisesRegex(T.Refused,"id_review_changed"):
+                I.suggest_install_ids()
+            exists.return_value=True
+            with self.assertRaisesRegex(T.Refused,"existing_journal"):
+                I.suggest_install_ids()
+
 
 if __name__ == "__main__":
     unittest.main()

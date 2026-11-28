@@ -264,6 +264,27 @@ class CandidatePackageTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 V.prepared_review(1,expected,nonce)
 
+    def test_account_id_review_refuses_reservations_and_unordered_candidates(self):
+        nonce="a"*64
+        expected="b"*64
+        receipt={"version":1,"nonce":nonce,"state":"account_ids_observed",
+            "maintenance":"c"*64,"candidates":[999,998,997],"reserved":False,
+            "file_ownership_verified":False,"external_identity_verified":False,
+            "journal_written":False,"changes_applied":False,"production_ready":False,
+            "operator_exclusion_required":True}
+        with patch.object(V,"invoke_readonly",return_value=receipt) as invoke:
+            self.assertEqual(V.account_ids_review(1,expected,nonce)["account_ids_review"],receipt)
+            self.assertEqual(invoke.call_args[0][:4],(1,expected,nonce,"ids"))
+            for key,bad in (("reserved",True),("file_ownership_verified",True),
+                            ("candidates",[998,999]),("candidates",[999,999]),
+                            ("candidates",[True]),("candidates",[1000]),
+                            ("candidates",[999,998,997,996])):
+                old=receipt[key]
+                receipt[key]=bad
+                with self.assertRaises(ValueError):
+                    V.account_ids_review(1,expected,nonce)
+                receipt[key]=old
+
 
 if __name__=="__main__":
     unittest.main()
