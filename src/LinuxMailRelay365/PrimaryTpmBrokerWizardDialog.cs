@@ -8,8 +8,9 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
     internal PrimaryTpmBrokerWizardDialog(string host, Size initial, Size minimum,
         Func<Task<PrimaryTpmBrokerInventory>> discover, Func<Task<string>> checkPackage,
         Func<Task<string>> stagePackage, Func<Task<PrimaryTpmBrokerManagedReceipt>> reviewMaintenance,
-        Func<Task<PrimaryTpmBrokerAccountIds>> reviewAccountIds, Func<Task<string>> reviewPrepared,
-        Func<string,int,Task<string>> prepareCandidate, Action guard,
+        Func<Task<PrimaryTpmBrokerAccountIds>> reviewAccountIds, Func<Task<PrimaryTpmBrokerPreparedPlan>> reviewPrepared,
+        Func<string,int,Task<PrimaryTpmBrokerPreparedPlan>> prepareCandidate,
+        Func<PrimaryTpmBrokerPreparedPlan,Task<PrimaryTpmBrokerManagedReceipt>> applyCandidate, Action guard,
         Func<string,string,string,string> tr)
     {
         Text=tr("TPM Broker | Мастер установки и восстановления",
@@ -42,11 +43,12 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         var ids=new ComboBox {DropDownStyle=ComboBoxStyle.DropDownList,Width=112};
         var prepare=UiTheme.Action(tr("Подготовить (Preview)","Prepare (Preview)","הכנה (ניסיונית)"));
         var prepared=UiTheme.Action(tr("Проверить план","Review prepared plan","בדיקת תכנית מוכנה"));
+        var apply=UiTheme.Action(tr("Установить (Preview)","Apply (Preview)","החלה (ניסיונית)"));
         var back=UiTheme.Action(tr("Назад","Back","חזרה"));
         var next=UiTheme.Action(tr("Далее","Next","הבא"),true);
         var copy=UiTheme.Action(tr("Копировать отчёт","Copy report","העתקת דוח"));
         var close=UiTheme.Action(tr("Закрыть","Close","סגירה"));
-        bar.Controls.AddRange([refresh,package,stage,maintenance,idsLabel,ids,prepare,prepared,back,next,copy,close]);
+        bar.Controls.AddRange([refresh,package,stage,maintenance,idsLabel,ids,prepare,prepared,apply,back,next,copy,close]);
         layout.Controls.Add(heading,0,0);layout.Controls.Add(endpoint,0,1);
         layout.Controls.Add(status,0,2);layout.Controls.Add(body,0,3);layout.Controls.Add(bar,0,4);
         Controls.Add(layout);
@@ -56,7 +58,8 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         bool busy=false, failed=false;
         DateTimeOffset observed=default;
         string? packageReport=null, maintenanceReport=null;
-        bool packageVerified=false, stageUnknown=false, prepareUnknown=false;
+        bool packageVerified=false, stageUnknown=false, prepareUnknown=false, applyUnknown=false;
+        PrimaryTpmBrokerPreparedPlan? preparedPlan=null;
         PrimaryTpmBrokerAccountIds? accountIds=null;
         string NL=Environment.NewLine;
 
@@ -124,16 +127,16 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         void InvalidateReports()
         {
             packageReport=null;maintenanceReport=null;packageVerified=false;
-            accountIds=null;ids.Items.Clear();
+            accountIds=null;preparedPlan=null;ids.Items.Clear();
         }
         string Summary(PrimaryTpmBrokerInventory i)
         {
             var g=Guidance(PrimaryTpmBrokerWizardPlan.Recommend(i));
             return host+NL+observed.ToString("u")+NL+NL+g.title+NL+g.guidance+NL+NL+
                 i.Report+NL+NL+PackageReport()+NL+NL+tr(
-                    "Prepare сохраняет план; Apply / Rollback из мастера ещё недоступны. Отчёт не является разрешением.",
-                    "Prepare saves the plan; wizard Apply / Rollback are not available yet. The report is not an approval.",
-                    "ההכנה שומרת את התכנית; החלה ושחזור עדיין אינם זמינים באשף. הדוח אינו אישור.");
+                    "Apply — экспериментальная установка Broker без переключения Postfix. Откат из мастера ещё недоступен. Отчёт не является разрешением.",
+                    "Apply is experimental Broker installation without Postfix cutover. Wizard rollback is not yet available. The report is not an approval.",
+                    "החלה היא התקנת Broker ניסיונית ללא שינוי נתיב Postfix. שחזור מהאשף עדיין אינו זמין. הדוח אינו אישור.");
         }
         void Render()
         {
@@ -144,7 +147,7 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
             });
             status.Text=busy ? tr("Выполняется проверка…","Inspecting…","מתבצעת בדיקה…") :
                 failed ? tr("Проверка не подтверждена. Повторите обнаружение.","Inspection not verified. Inspect again.","הבדיקה לא אומתה. יש לבדוק שוב.") :
-                tr("Preview — размещение пакета и подготовка плана","Preview — package placement and plan preparation","ניסוי — פריסת חבילה והכנת תכנית");
+                tr("Preview — управляемая установка Broker","Preview — managed Broker installation","ניסוי — התקנת Broker מנוהלת");
             if(evidence is { } i)
             {
                 var g=Guidance(PrimaryTpmBrokerWizardPlan.Recommend(i));
@@ -174,6 +177,9 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
             prepare.Visible=page==1 && evidence is { } prepareEvidence && PrimaryTpmBrokerWizardPlan.CanStageCandidate(prepareEvidence);
             prepare.Enabled=prepare.Visible && !busy && !prepareUnknown && packageVerified &&
                 accountIds is { } selectedIds && ids.SelectedItem is int selectedId && selectedIds.Candidates.Contains(selectedId);
+            apply.Visible=page==2 && evidence is { } applyEvidence &&
+                PrimaryTpmBrokerWizardPlan.Recommend(applyEvidence)==PrimaryTpmBrokerWizardPath.ReviewPreparedInstall;
+            apply.Enabled=apply.Visible && !busy && !applyUnknown && packageVerified && preparedPlan is not null;
             back.Enabled=!busy && page>0;
             next.Enabled=!busy && evidence is not null && page<2;
             copy.Enabled=!busy && evidence is not null && page==2;
@@ -254,7 +260,7 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         maintenance.Click+=async (_,_)=>{
             if(busy || !packageVerified || evidence is not { } i ||
                 !PrimaryTpmBrokerWizardPlan.CanReviewMaintenance(i) || !CheckContext())return;
-            maintenanceReport=null;accountIds=null;ids.Items.Clear();busy=true;Render();
+            maintenanceReport=null;accountIds=null;preparedPlan=null;ids.Items.Clear();busy=true;Render();
             try
             {
                 guard();
@@ -303,7 +309,7 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
             try
             {
                 guard();
-                string report=await prepareCandidate(reviewedIds.Maintenance,selected);
+                var report=await prepareCandidate(reviewedIds.Maintenance,selected);
                 guard();
                 var current=await discover();
                 guard();
@@ -312,7 +318,7 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
                 var verified=await checkPackage();
                 guard();
                 evidence=current;observed=DateTimeOffset.UtcNow;packageVerified=true;
-                packageReport=verified;maintenanceReport=observed.ToString("u")+NL+report;
+                packageReport=verified;preparedPlan=report;maintenanceReport=observed.ToString("u")+NL+report.Report;
                 prepareUnknown=false;page=2;
             }
             catch
@@ -328,13 +334,14 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
             if(busy || !packageVerified || evidence is not { } i ||
                 PrimaryTpmBrokerWizardPlan.Recommend(i)!=PrimaryTpmBrokerWizardPath.ReviewPreparedInstall ||
                 !CheckContext())return;
-            maintenanceReport=null;busy=true;Render();
+            maintenanceReport=null;preparedPlan=null;busy=true;Render();
             try
             {
                 guard();
-                string report=await reviewPrepared();
+                var report=await reviewPrepared();
                 guard();
-                maintenanceReport=DateTimeOffset.UtcNow.ToString("u")+NL+report;
+                preparedPlan=report;
+                maintenanceReport=DateTimeOffset.UtcNow.ToString("u")+NL+report.Report;
                 page=2;
             }
             catch
@@ -344,6 +351,49 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
                     "Prepared plan not verified. Do not Apply; reinspect the host.",
                     "התכנית לא אומתה. אין לבצע החלה; יש לבדוק שוב.");
                 CheckContext();
+            }
+            finally {busy=false;if(!IsDisposed)Render();}
+        };
+        apply.Click+=async (_,_)=>{
+            if(busy || applyUnknown || !packageVerified || preparedPlan is not { } reviewed ||
+                evidence is not { } i || PrimaryTpmBrokerWizardPlan.Recommend(i)!=PrimaryTpmBrokerWizardPath.ReviewPreparedInstall ||
+                !CheckContext())return;
+            string message=host+NL+NL+"Plan SHA-256: "+reviewed.Approval+NL+
+                "UID / GID: "+reviewed.Uid+" / "+reviewed.Gid+NL+NL+tr(
+                "Установить TPM Broker по проверенному плану? Будут созданы системная учётная запись, runtime, политика SELinux, правила TPM и systemd-служба. Подтвердите продолжающееся исключительное обслуживание, проверку владельцев файлов и внешних идентичностей. Postfix останется остановлен; маршрут и Microsoft 365 не изменяются. Откат через GUI пока недоступен.",
+                "Install TPM Broker using the reviewed plan? This creates the dedicated account, runtime, SELinux policy, TPM rules and systemd service. Confirm continued exclusive maintenance and independent file ownership/external identity review. Postfix remains stopped; routing and Microsoft 365 are unchanged. GUI rollback is not available yet.",
+                "להתקין TPM Broker לפי התכנית שנבדקה? ייווצרו חשבון ייעודי, סביבת ריצה, מדיניות SELinux, כללי TPM ושירות systemd. יש לאשר תחזוקה בלעדית ובדיקת בעלות וזהויות חיצוניות. Postfix יישאר כבוי; הניתוב ו-Microsoft 365 לא ישתנו. שחזור מהאשף עדיין אינו זמין.");
+            if(MessageBox.Show(this,message,Text,MessageBoxButtons.YesNo,MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2)!=DialogResult.Yes || !CheckContext())return;
+            InvalidateReports();busy=true;applyUnknown=true;Render();
+            try
+            {
+                guard();
+                var receipt=await applyCandidate(reviewed);
+                guard();
+                var current=await discover();
+                guard();
+                if(PrimaryTpmBrokerWizardPlan.Recommend(current)!=PrimaryTpmBrokerWizardPath.ReviewSameBootRollback)
+                    throw new InvalidDataException("Installed inventory not independently verified.");
+                var verified=await checkPackage();
+                guard();
+                evidence=current;observed=DateTimeOffset.UtcNow;packageVerified=true;
+                packageReport=verified;maintenanceReport=observed.ToString("u")+NL+
+                    tr("Broker установлен; семь этапов и подпись при запуске проверены.",
+                       "Broker installed; seven native stages and startup signing verified.",
+                       "Broker הותקן; שבעה שלבים וחתימת אתחול אומתו.")+NL+
+                    "Journal SHA-256: "+receipt.Journal+NL+
+                    tr("Доставка почты не проверялась. Postfix не запускался.",
+                       "Mail delivery not tested. Postfix was not started.",
+                       "מסירת דואר לא נבדקה. Postfix לא הופעל.");
+                applyUnknown=false;page=2;
+            }
+            catch
+            {
+                evidence=null;failed=true;page=0;InvalidateReports();
+                maintenanceReport=tr("Результат Apply неизвестен. Проверьте журнал и состояние всех этапов. Повтор Apply в этом окне заблокирован.",
+                    "Apply outcome unknown. Inspect the journal and every stage. Repeat Apply in this dialog is blocked.",
+                    "תוצאת ההחלה אינה ידועה. יש לבדוק את היומן וכל השלבים. החלה חוזרת בחלון זה חסומה.");
             }
             finally {busy=false;if(!IsDisposed)Render();}
         };

@@ -230,7 +230,11 @@ def run_managed(F, T, C, A, D, S, selected, exclusive, inspector,
     print("LMR365_BROKER_MANAGED_PREPARE=durable_no_host_change", flush=True)
     print("LMR365_BROKER_MANAGED_WRONG_APPROVAL=refused", flush=True)
     print("LMR365_BROKER_MANAGED_STAGE=apply", flush=True)
-    installed = I.run("apply", maintenance, M.CONFIRM, C.tx.APPLY, approval=approval)
+    with V.trusted_root() as package_fd:
+        installed = V.apply_managed(package_fd,expected,"c"*64,maintenance,approval,
+                                    V.APPLY_CONFIRM,V.MAINTENANCE_CONFIRM)["managed_apply"]
+        F.need(installed["system_state_verified"] is True,"broker_managed_apply_wrapper_unverified")
+    print("LMR365_BROKER_MANAGED_APPLY_WRAPPER=verified", flush=True)
     with I.journal() as (record, check):
         state = record.read()
         F.need(installed["state"] == "installed" and state["phase"] == "installed" and

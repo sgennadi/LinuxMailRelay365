@@ -130,7 +130,7 @@ internal sealed partial class MainForm
             WriteLine("TPM Broker account ID candidates observed; no account reserved or created.");
             return receipt;
         }
-        async Task<string> ReviewPreparedCore(string? approval=null,string? maintenance=null,int? selected=null)
+        async Task<PrimaryTpmBrokerPreparedPlan> ReviewPreparedCore(string? approval=null,string? maintenance=null,int? selected=null)
         {
             Guard();
             var current=await Discover();
@@ -144,12 +144,12 @@ internal sealed partial class MainForm
                 : await SshRemote.RunRootScriptAsync(endpoint,expected.Script,TimeSpan.FromMinutes(7));
             Guard();
             if(result.ExitCode!=0)throw new InvalidDataException("Prepared plan not verified.");
-            string report=PrimaryTpmBrokerPackageClient.DescribePreparedReview(result.StdOut,nonce,expected,approval,maintenance,selected);
+            var report=PrimaryTpmBrokerPackageClient.ParsePreparedReview(result.StdOut,nonce,expected,approval,maintenance,selected);
             WriteLine("Prepared TPM Broker plan independently verified; no changes requested.");
             return report;
         }
-        Task<string> ReviewPrepared()=>ReviewPreparedCore();
-        async Task<string> PrepareCandidate(string maintenance,int selected)
+        Task<PrimaryTpmBrokerPreparedPlan> ReviewPrepared()=>ReviewPreparedCore();
+        async Task<PrimaryTpmBrokerPreparedPlan> PrepareCandidate(string maintenance,int selected)
         {
             Guard();
             var current=await Discover();
@@ -168,17 +168,37 @@ internal sealed partial class MainForm
             if(result.ExitCode!=0)throw new InvalidDataException("Prepare refused or outcome unknown; inspect journal.");
             var receipt=PrimaryTpmBrokerPackageClient.ParsePrepare(result.StdOut,request,expected);
             WriteLine("TPM Broker Prepare receipt verified; independently reading persisted plan.");
-            string report=await ReviewPreparedCore(receipt.Approval,receipt.Maintenance,selected);
+            var report=await ReviewPreparedCore(receipt.Approval,receipt.Maintenance,selected);
             Guard();
             WriteLine("TPM Broker saved plan verified; Apply not requested.");
             return report;
+        }
+        async Task<PrimaryTpmBrokerManagedReceipt> ApplyCandidate(PrimaryTpmBrokerPreparedPlan reviewed)
+        {
+            Guard();
+            // Re-read typed evidence; never extract an approval from report text.
+            var fresh=await ReviewPreparedCore(reviewed.Approval,reviewed.Maintenance);
+            if(fresh!=reviewed)throw new InvalidOperationException("Prepared plan changed before Apply.");
+            Guard();
+            string nonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+            var request=new PrimaryTpmBrokerManagedRequest("apply",nonce,fresh.Maintenance,fresh.Approval,
+                PrimaryTpmBrokerManagedRequest.MaintenancePhrase,PrimaryTpmBrokerManagedRequest.ApplyPhrase,null,null);
+            var expected=PrimaryTpmBrokerPackageClient.BuildApply(request);
+            var result=endpoint.Username=="root"
+                ? await SshRemote.ExecuteAsync(endpoint,"bash -s",expected.Script,TimeSpan.FromMinutes(17))
+                : await SshRemote.RunRootScriptAsync(endpoint,expected.Script,TimeSpan.FromMinutes(17));
+            Guard();
+            if(result.ExitCode!=0)throw new InvalidDataException("Apply refused or outcome unknown; inspect journal, do not retry.");
+            var receipt=PrimaryTpmBrokerPackageClient.ParseApply(result.StdOut,request,expected);
+            WriteLine("Experimental TPM Broker Apply verified by native transaction; no Postfix cutover or cloud delivery requested.");
+            return receipt;
         }
         var area=Screen.FromControl(this).WorkingArea.Size;
         using var dialog=new PrimaryTpmBrokerWizardDialog(
             endpoint.Username+"@"+endpoint.Host+":"+endpoint.Port,
             PreferredDialogSize(area,DeviceDpi,760,600),
             PreferredDialogSize(area,DeviceDpi,440,360),
-            Discover,CheckPackage,StagePackage,ReviewMaintenance,ReviewAccountIds,ReviewPrepared,PrepareCandidate,Guard,(ru,en,he)=>T(ru,en,he));
+            Discover,CheckPackage,StagePackage,ReviewMaintenance,ReviewAccountIds,ReviewPrepared,PrepareCandidate,ApplyCandidate,Guard,(ru,en,he)=>T(ru,en,he));
         dialog.ShowDialog(this);
         return Task.CompletedTask;
     }

@@ -74,6 +74,7 @@ MAX_WIRE = 32 * 1024 * 1024
 STAGE_PREFIX = '.primary-tpm-broker-stage-'
 STAGE_CONFIRM = 'STAGE_EXPERIMENTAL_PRIMARY_TPM_BROKER_PACKAGE'
 PREPARE_CONFIRM = 'PREPARE_PRIMARY_TPM_BROKER_INSTALL'
+APPLY_CONFIRM = 'APPLY_PRIMARY_TPM_BROKER'
 MAINTENANCE_CONFIRM = 'EXCLUSIVE_PRIMARY_TPM_BROKER_MAINTENANCE'
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
@@ -517,6 +518,41 @@ def prepare_managed(fd, expected, nonce, maintenance, selected, confirmation,
     return {"schema":1,"nonce":nonce,"manifest_sha256":expected,"managed_prepare":value}
 
 
+def apply_managed(fd, expected, nonce, maintenance, approval, confirmation,
+                  maintenance_confirmation, runner=subprocess.run):
+    """Explicit first Apply of the exact, freshly reviewed current-boot plan.
+
+    No retry, service restart outside the transaction, rollback, route change
+    or recovery adoption. The underlying managed installer repeats its
+    maintenance and stage checks under both exclusive locks.
+    """
+    need(all(type(x) is str and re.fullmatch(r"[a-f0-9]{64}",x)
+             for x in (nonce,maintenance,approval)) and
+         confirmation == APPLY_CONFIRM and maintenance_confirmation == MAINTENANCE_CONFIRM,
+         "candidate_apply_confirmation")
+    fresh = prepared_review(fd, expected, nonce, runner)["prepared_review"]
+    need(fresh["maintenance"] == maintenance and fresh["approval"] == approval,
+         "candidate_apply_review_changed")
+    request = {"version":1,"nonce":nonce,"action":"apply","maintenance":maintenance,
+               "approval":approval,"maintenance_confirmation":MAINTENANCE_CONFIRM,
+               "confirmation":APPLY_CONFIRM,"uid":None,"gid":None}
+    value = invoke_verified(fd, expected, nonce, "--experimental-managed-json",
+                            request, 600, runner)
+    false_flags = ("kernel_exclusion_proven","production_ready",
+                   "cloud_delivery_verified","physical_tpm_verified","automatic_retry")
+    need(type(value) is dict and set(value) ==
+         {"version","nonce","action","state","maintenance","approval","journal","uid","gid",
+          "journal_written","system_state_verified"} | set(false_flags) and
+         type(value["version"]) is int and value["version"] == 1 and
+         value["nonce"] == nonce and value["action"] == "apply" and value["state"] == "installed" and
+         value["maintenance"] == maintenance and value["approval"] == approval and
+         type(value["journal"]) is str and re.fullmatch(r"[a-f0-9]{64}",value["journal"]) and
+         value["uid"] is None and value["gid"] is None and
+         value["journal_written"] is True and value["system_state_verified"] is True and
+         all(value[k] is False for k in false_flags), "candidate_apply_receipt")
+    return {"schema":1,"nonce":nonce,"manifest_sha256":expected,"managed_apply":value}
+
+
 @contextmanager
 def trusted_root():
     need(os.geteuid()==os.getegid()==0,"candidate_package_root_required")
@@ -543,18 +579,31 @@ def main():
     modes.add_argument("--inspect-prepared-candidate", action="store_true")
     modes.add_argument("--review-account-ids", action="store_true")
     modes.add_argument("--prepare-managed-candidate", action="store_true")
+    modes.add_argument("--apply-managed-candidate", action="store_true")
     parser.add_argument("--confirm")
     parser.add_argument("--maintenance-sha")
     parser.add_argument("--maintenance-confirmation")
     parser.add_argument("--selected-id",type=int)
+    parser.add_argument("--approval-sha")
     args = parser.parse_args()
     try:
         need(args.nonce is None or re.fullmatch(r"[a-f0-9]{64}",args.nonce),
              "candidate_package_nonce")
-        if not args.prepare_managed_candidate:
-            need(args.maintenance_sha is None and args.maintenance_confirmation is None and
-                 args.selected_id is None, "candidate_package_unexpected_prepare_fields")
-        if args.prepare_managed_candidate:
+        if not (args.prepare_managed_candidate or args.apply_managed_candidate):
+            need(args.maintenance_sha is None and args.maintenance_confirmation is None,
+                 "candidate_package_unexpected_maintenance_fields")
+        need(args.prepare_managed_candidate or args.selected_id is None,
+             "candidate_package_unexpected_selected_id")
+        need(args.apply_managed_candidate or args.approval_sha is None,
+             "candidate_package_unexpected_approval")
+        if args.apply_managed_candidate:
+            need(os.geteuid() == os.getegid() == 0 and sys.flags.isolated and
+                 sys.dont_write_bytecode and args.nonce is not None,
+                 "candidate_apply_root_required")
+            with trusted_root() as fd:
+                result = apply_managed(fd,args.expected_manifest_sha,args.nonce,
+                    args.maintenance_sha,args.approval_sha,args.confirm,args.maintenance_confirmation)
+        elif args.prepare_managed_candidate:
             need(os.geteuid() == os.getegid() == 0 and sys.flags.isolated and
                  sys.dont_write_bytecode and args.nonce is not None,
                  "candidate_prepare_root_required")
@@ -585,7 +634,7 @@ def main():
         print(canonical(result).decode("ascii"))
         return 0
     except (OSError,ValueError,TypeError,KeyError,UnicodeError,OverflowError,RecursionError,binascii.Error,subprocess.SubprocessError):
-        sys.stderr.write("candidate_package_unverified_or_stage_outcome_unknown\n")
+        sys.stderr.write("candidate_package_unverified_or_operation_outcome_unknown\n")
         return 1
 
 

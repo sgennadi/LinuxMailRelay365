@@ -325,6 +325,45 @@ class CandidatePackageTests(unittest.TestCase):
                      "conditional-postfix-transaction.py","stage-conditional-postfix-maps.py"):
             self.assertIn(name,V.FILES)
 
+    def test_apply_only_after_fresh_exact_prepared_plan_and_distinct_confirmation(self):
+        nonce,expected,maintenance,approval="a"*64,"b"*64,"c"*64,"d"*64
+        observed={"prepared_review":{"maintenance":maintenance,"approval":approval}}
+        receipt={"version":1,"nonce":nonce,"action":"apply","state":"installed",
+            "maintenance":maintenance,"approval":approval,"journal":"e"*64,"uid":None,"gid":None,
+            "journal_written":True,"system_state_verified":True,"kernel_exclusion_proven":False,
+            "production_ready":False,"cloud_delivery_verified":False,"physical_tpm_verified":False,
+            "automatic_retry":False}
+        with patch.object(V,"prepared_review",return_value=observed), \
+             patch.object(V,"invoke_verified",return_value=receipt) as invoke:
+            def apply(digest=maintenance,plan=approval,confirmation=V.APPLY_CONFIRM,
+                      exclusion=V.MAINTENANCE_CONFIRM):
+                return V.apply_managed(1,expected,nonce,digest,plan,confirmation,exclusion)
+            self.assertEqual(apply()["managed_apply"],receipt)
+            request=invoke.call_args[0][4]
+            self.assertEqual(request,{"version":1,"nonce":nonce,"action":"apply",
+                "maintenance":maintenance,"approval":approval,
+                "maintenance_confirmation":V.MAINTENANCE_CONFIRM,
+                "confirmation":V.APPLY_CONFIRM,"uid":None,"gid":None})
+            invoke.reset_mock()
+            for args in ({"digest":"0"*64},{"plan":"0"*64},{"confirmation":V.PREPARE_CONFIRM},
+                         {"confirmation":"ROLLBACK_PRIMARY_TPM_BROKER"},{"exclusion":""}):
+                with self.assertRaises(ValueError):
+                    apply(**args)
+            invoke.assert_not_called()
+            for key,bad in (("system_state_verified",False),("journal",None),
+                            ("state","rolled_back"),("automatic_retry",True),
+                            ("approval","0"*64),("uid",998)):
+                old=receipt[key]
+                receipt[key]=bad
+                with self.assertRaises(ValueError):
+                    apply()
+                receipt[key]=old
+            invoke.side_effect=OSError("fixture lost response")
+            before=invoke.call_count
+            with self.assertRaises(OSError):
+                apply()
+            self.assertEqual(invoke.call_count,before+1)
+
 
 if __name__=="__main__":
     unittest.main()
