@@ -102,9 +102,10 @@ def suggest_install_ids():
 
 class PreparedReader:
     """Existing journal only, shared nonblocking lock; never create a file."""
-    def __init__(self, fd, handle, owner, group, parent_check):
+    def __init__(self, fd, handle, owner, group, parent_check, installed=False):
         self.fd, self.handle, self.owner, self.group = fd, handle, owner, group
         self.parent_check = parent_check
+        self.installed = installed
         self.anchor = C.files.directory_id(fd, owner, group, 0o700)
         info = os.fstat(handle)
         T.checked_private(info, owner)
@@ -119,12 +120,14 @@ class PreparedReader:
              T.metadata(os.fstat(self.handle)) == self.lock_stamp and
              T.metadata(os.stat(T.LOCK, dir_fd=self.fd, follow_symlinks=False)) == self.lock_stamp,
              "broker_prepared_journal_changed")
-        need(set(os.listdir(self.fd)) == {T.LOCK, C.REVIEW, C.POLICY_PACKAGE, BINDING},
-             "broker_prepared_artifacts_unverified")
+        artifacts = {T.LOCK, C.REVIEW, C.POLICY_PACKAGE, BINDING}
+        if self.installed:
+            artifacts.add(T.STATE)
+        need(set(os.listdir(self.fd)) == artifacts, "broker_prepared_artifacts_unverified")
 
 
 @contextmanager
-def read_prepared(fd, parent_check, owner=0, group=0):
+def read_prepared(fd, parent_check, owner=0, group=0, installed=False):
     C.files.directory_id(fd, owner, group, 0o700)
     handle = os.open(T.LOCK, C.files.READ_FLAGS, dir_fd=fd)
     try:
@@ -132,14 +135,32 @@ def read_prepared(fd, parent_check, owner=0, group=0):
             fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             raise T.Refused("broker_prepared_journal_busy") from None
-        reader = PreparedReader(fd, handle, owner, group, parent_check)
+        reader = PreparedReader(fd, handle, owner, group, parent_check, installed)
         yield reader
         reader.check()
     finally:
         os.close(handle)
 
 
-def inspect_record(record, inspector, sampler):
+def require_installed(state, approval, expected=None):
+    need(state is not None, "broker_installed_state_missing")
+    state = T.validate_state(state)
+    need(state["phase"] == "installed" and state["completed"] == len(T.STAGES) and
+         state["pending"] is None and state["approval"] == approval and
+         (expected is None or T.digest(state) == expected),
+         "broker_installed_state_changed")
+    return state
+
+
+def read_installed_state(record, approval):
+    raw = C.files.read_regular(record.fd, T.STATE, record.owner, record.group,
+                               0o600, T.MAX_STATE)
+    state = json.loads(raw.decode("ascii"), object_pairs_hook=T.unique)
+    need(raw == T.canonical(state), "broker_installed_state_noncanonical")
+    return require_installed(state, approval)
+
+
+def inspect_record(record, inspector, sampler, installed=False):
     """Reconstruct the exact saved plan and observe every initial stage.
 
     This is fresh diagnostic evidence, not an approval, a maintenance
@@ -159,6 +180,9 @@ def inspect_record(record, inspector, sampler):
          "broker_prepared_binding_unverified")
     review, pp = C.read_review(record)
     a, p, d, s = C.decode_review(review)
+    state = read_installed_state(record, approval) if installed else None
+    if installed:
+        need(state["id"] == review["id"], "broker_installed_review_changed")
 
     def guard(stage=None, direction=None):
         record.check()
@@ -168,6 +192,8 @@ def inspect_record(record, inspector, sampler):
              "broker_prepared_new_boot_review_required")
         inspector.postfix_evidence()
         verify_binding(record, raw)
+        if installed:
+            need(read_installed_state(record, approval) == state, "broker_installed_state_changed")
         record.check()
 
     def sample():
@@ -181,27 +207,33 @@ def inspect_record(record, inspector, sampler):
     sample()
     with C.native_coordinator(review, pp, guard, inspector) as coordinator:
         plan = T.validate_plan(coordinator.plan())
-        need(T.digest(plan) == approval, "broker_prepared_plan_changed")
+        need(T.digest(plan) == approval and (not installed or plan == state["plan"]),
+             "broker_prepared_plan_changed")
         coordinator.global_guard()
         for stage in plan["stages"]:
             coordinator.global_guard()
-            need(coordinator.probe(stage["name"]) == stage["before"],
-                 "broker_prepared_initial_stage_changed")
+            need(coordinator.probe(stage["name"]) == stage["after" if installed else "before"],
+                 "broker_installed_stage_changed" if installed else "broker_prepared_initial_stage_changed")
         coordinator.global_guard()
         need(coordinator.plan() == plan, "broker_prepared_plan_changed")
     sample()
     guard()
     need(C.read_review(record) == (review, pp), "broker_prepared_review_changed")
-    return {"state": "prepared_plan_verified", "maintenance": maintenance,
+    result = {"state": "prepared_plan_verified", "maintenance": maintenance,
             "approval": approval, "plan": plan, "uid": a.uid, "gid": a.gid,
             "baseline_gid": d.baseline.gid, "baseline_mode": d.baseline.mode,
             "target_mode": 0o660, "policy_sha": p.package_sha,
             "native_baseline_verified": True, "journal_written": False,
             "changes_applied": False, "production_ready": False,
             "operator_exclusion_required": True}
+    if installed:
+        result["state"] = "installed_plan_verified"
+        result["native_installed_verified"] = result.pop("native_baseline_verified")
+        result["journal"] = T.digest(state)
+    return result
 
 
-def inspect_prepared():
+def inspect_prepared(installed=False):
     need(os.geteuid() == os.getegid() == 0, "broker_installer_root_required")
     inspector = C.load_preview()
     with C.files.open_trusted_directory(ROOT.parent) as parent:
@@ -213,19 +245,21 @@ def inspect_prepared():
                 need(C.files.directory_id(fd, 0, 0, 0o700) == anchor and
                      (info.st_dev, info.st_ino) == anchor[:2],
                      "broker_prepared_journal_changed")
-            with read_prepared(fd, check) as record:
-                return inspect_record(record, inspector, lambda: M.native_review(inspector))
+            with read_prepared(fd, check, installed=installed) as record:
+                return inspect_record(record, inspector, lambda: M.native_review(inspector), installed)
         finally:
             os.close(fd)
 
 
 def run(action, maintenance_sha, maintenance_confirmation, confirmation,
-        approval=None, uid=None, gid=None):
+        approval=None, uid=None, gid=None, expected_journal=None):
     """Only exact first prepare, approved install and same-boot rollback."""
     need(action in ("prepare", "apply", "rollback") and
          confirmation == {"prepare": PREPARE, "apply": T.APPLY,
                           "rollback": T.ROLLBACK}[action],
          "broker_installer_explicit_action_required")
+    need(expected_journal is None or (action == "rollback" and T.sha(expected_journal)),
+         "broker_installer_invalid_expected_journal")
     if action == "prepare":
         need(approval is None and type(uid) is int and type(gid) is int and
              201 <= uid <= 999 and 201 <= gid <= 999,
@@ -278,6 +312,10 @@ def run(action, maintenance_sha, maintenance_confirmation, confirmation,
                     expected, count = "installed", len(T.STAGES)
                 else:
                     need(state is not None, "broker_installer_install_missing")
+                    if expected_journal is not None:
+                        require_installed(state, approval, expected_journal)
+                        need(set(os.listdir(record.fd)) == {T.LOCK, T.STATE, C.REVIEW,
+                             C.POLICY_PACKAGE, BINDING}, "broker_installed_artifacts_unverified")
                     final = coordinator.rollback(record, approval, T.ROLLBACK)
                     expected, count = "rolled_back", 0
                 need(final["phase"] == expected and final["completed"] == count and

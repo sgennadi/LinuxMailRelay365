@@ -91,6 +91,17 @@ class ManagedCommandTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 P.prepared_request(json.dumps(bad).encode())
 
+    def test_expected_journal_is_only_accepted_for_rollback_and_forwarded(self):
+        M,I=Mock(),Mock()
+        value=dict(sample("rollback"),expected_journal="d"*64)
+        I.run.return_value={"state":"rolled_back","approval":"c"*64,"journal":"e"*64,
+            "production_ready":False,"cloud_delivery_verified":False,"physical_tpm_verified":False}
+        self.assertEqual(P.dispatch(value,M,I)["state"],"rolled_back")
+        self.assertEqual(I.run.call_args.kwargs["expected_journal"],"d"*64)
+        for bad in (dict(sample("apply"),expected_journal="d"*64),dict(value,expected_journal=None)):
+            with self.assertRaises(ValueError):
+                P.dispatch(bad,M,I)
+
 
 if __name__ == "__main__":
     unittest.main()

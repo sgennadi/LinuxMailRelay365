@@ -75,6 +75,7 @@ STAGE_PREFIX = '.primary-tpm-broker-stage-'
 STAGE_CONFIRM = 'STAGE_EXPERIMENTAL_PRIMARY_TPM_BROKER_PACKAGE'
 PREPARE_CONFIRM = 'PREPARE_PRIMARY_TPM_BROKER_INSTALL'
 APPLY_CONFIRM = 'APPLY_PRIMARY_TPM_BROKER'
+ROLLBACK_CONFIRM = 'ROLLBACK_PRIMARY_TPM_BROKER'
 MAINTENANCE_CONFIRM = 'EXCLUSIVE_PRIMARY_TPM_BROKER_MAINTENANCE'
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
@@ -399,11 +400,12 @@ def invoke_verified(fd, expected, nonce, mode, request, timeout, runner):
 
 
 def invoke_readonly(fd, expected, nonce, prepared, runner):
-    need(prepared is True or prepared is False or prepared == "ids",
+    need(prepared is True or prepared is False or prepared in ("ids","installed"),
          "candidate_readonly_scope")
-    if prepared is True or prepared == "ids":
+    if prepared is True or prepared in ("ids","installed"):
         request = {"version":1,"nonce":nonce}
-        mode = "--experimental-account-ids-json" if prepared == "ids" else "--experimental-prepared-json"
+        mode = ("--experimental-account-ids-json" if prepared == "ids" else
+                "--experimental-installed-json" if prepared == "installed" else "--experimental-prepared-json")
     else:
         request = {"version":1,"nonce":nonce,"action":"review","maintenance":None,
                    "approval":None,"maintenance_confirmation":None,
@@ -432,24 +434,27 @@ def managed_review(fd, expected, nonce, runner=subprocess.run):
 PLAN_STAGES = ("account","runtime","policy","device","udev_rule","unit","activation")
 
 
-def prepared_review(fd, expected, nonce, runner=subprocess.run):
-    value = invoke_readonly(fd, expected, nonce, True, runner)
+def prepared_review(fd, expected, nonce, runner=subprocess.run, installed=False):
+    value = invoke_readonly(fd, expected, nonce, "installed" if installed else True, runner)
+    native_flag = "native_installed_verified" if installed else "native_baseline_verified"
+    journal_fields = {"journal"} if installed else set()
     def is_sha(x):
         return type(x) is str and re.fullmatch(r"[a-f0-9]{64}",x)
     false_flags = ("journal_written","changes_applied","production_ready")
     need(type(value) is dict and set(value) ==
          {"version","nonce","state","maintenance","approval","plan","uid","gid",
           "baseline_gid","baseline_mode","target_mode","policy_sha",
-          "native_baseline_verified","operator_exclusion_required"} | set(false_flags) and
+          native_flag,"operator_exclusion_required"} | set(false_flags) | journal_fields and
          type(value["version"]) is int and value["version"] == 1 and value["nonce"] == nonce and
-         value["state"] == "prepared_plan_verified" and
+         value["state"] == ("installed_plan_verified" if installed else "prepared_plan_verified") and
+         (not installed or is_sha(value["journal"])) and
          all(is_sha(value[k]) for k in ("maintenance","approval","policy_sha")) and
          all(type(value[k]) is int and 201 <= value[k] <= 999 for k in ("uid","gid")) and
          type(value["baseline_gid"]) is int and 0 <= value["baseline_gid"] < 4294967295 and
          value["baseline_gid"] != value["gid"] and
          type(value["baseline_mode"]) is int and value["baseline_mode"] in (0o600,0o660) and
          type(value["target_mode"]) is int and value["target_mode"] == 0o660 and
-         value["native_baseline_verified"] is True and value["operator_exclusion_required"] is True and
+         value[native_flag] is True and value["operator_exclusion_required"] is True and
          all(value[k] is False for k in false_flags), "candidate_prepared_receipt")
     plan = value["plan"]
     need(type(plan) is dict and set(plan) == {"preview","stages"} and is_sha(plan["preview"]) and
@@ -460,7 +465,8 @@ def prepared_review(fd, expected, nonce, runner=subprocess.run):
              step["name"] == name and is_sha(step["before"]) and is_sha(step["after"]) and
              step["before"] != step["after"], "candidate_prepared_plan")
     need(sha(canonical(plan)) == value["approval"], "candidate_prepared_plan_digest")
-    return {"schema":1,"nonce":nonce,"manifest_sha256":expected,"prepared_review":value}
+    return {"schema":1,"nonce":nonce,"manifest_sha256":expected,
+            "installed_review" if installed else "prepared_review":value}
 
 
 def account_ids_review(fd, expected, nonce, runner=subprocess.run):
@@ -553,6 +559,41 @@ def apply_managed(fd, expected, nonce, maintenance, approval, confirmation,
     return {"schema":1,"nonce":nonce,"manifest_sha256":expected,"managed_apply":value}
 
 
+def installed_review(fd, expected, nonce, runner=subprocess.run):
+    return prepared_review(fd, expected, nonce, runner, installed=True)
+
+
+def rollback_managed(fd, expected, nonce, maintenance, approval, journal,
+                     confirmation, maintenance_confirmation, runner=subprocess.run):
+    """Only a fully installed, exact same-boot journal is eligible here."""
+    need(all(type(x) is str and re.fullmatch(r"[a-f0-9]{64}",x)
+             for x in (nonce,maintenance,approval,journal)) and
+         confirmation == ROLLBACK_CONFIRM and maintenance_confirmation == MAINTENANCE_CONFIRM,
+         "candidate_rollback_confirmation")
+    fresh = installed_review(fd, expected, nonce, runner)["installed_review"]
+    need((fresh["maintenance"],fresh["approval"],fresh["journal"]) ==
+         (maintenance,approval,journal), "candidate_rollback_review_changed")
+    request = {"version":1,"nonce":nonce,"action":"rollback","maintenance":maintenance,
+               "approval":approval,"maintenance_confirmation":MAINTENANCE_CONFIRM,
+               "confirmation":ROLLBACK_CONFIRM,"uid":None,"gid":None,
+               "expected_journal":journal}
+    value = invoke_verified(fd, expected, nonce, "--experimental-managed-json",
+                            request, 600, runner)
+    false_flags = ("kernel_exclusion_proven","production_ready",
+                   "cloud_delivery_verified","physical_tpm_verified","automatic_retry")
+    need(type(value) is dict and set(value) ==
+         {"version","nonce","action","state","maintenance","approval","journal","uid","gid",
+          "journal_written","system_state_verified"} | set(false_flags) and
+         type(value["version"]) is int and value["version"] == 1 and
+         value["nonce"] == nonce and value["action"] == "rollback" and value["state"] == "rolled_back" and
+         value["maintenance"] == maintenance and value["approval"] == approval and
+         type(value["journal"]) is str and re.fullmatch(r"[a-f0-9]{64}",value["journal"]) and
+         value["journal"] != journal and value["uid"] is None and value["gid"] is None and
+         value["journal_written"] is True and value["system_state_verified"] is True and
+         all(value[k] is False for k in false_flags), "candidate_rollback_receipt")
+    return {"schema":1,"nonce":nonce,"manifest_sha256":expected,"managed_rollback":value}
+
+
 @contextmanager
 def trusted_root():
     need(os.geteuid()==os.getegid()==0,"candidate_package_root_required")
@@ -580,23 +621,35 @@ def main():
     modes.add_argument("--review-account-ids", action="store_true")
     modes.add_argument("--prepare-managed-candidate", action="store_true")
     modes.add_argument("--apply-managed-candidate", action="store_true")
+    modes.add_argument("--inspect-installed-candidate", action="store_true")
+    modes.add_argument("--rollback-managed-candidate", action="store_true")
     parser.add_argument("--confirm")
     parser.add_argument("--maintenance-sha")
     parser.add_argument("--maintenance-confirmation")
     parser.add_argument("--selected-id",type=int)
     parser.add_argument("--approval-sha")
+    parser.add_argument("--journal-sha")
     args = parser.parse_args()
     try:
         need(args.nonce is None or re.fullmatch(r"[a-f0-9]{64}",args.nonce),
              "candidate_package_nonce")
-        if not (args.prepare_managed_candidate or args.apply_managed_candidate):
+        if not (args.prepare_managed_candidate or args.apply_managed_candidate or args.rollback_managed_candidate):
             need(args.maintenance_sha is None and args.maintenance_confirmation is None,
                  "candidate_package_unexpected_maintenance_fields")
         need(args.prepare_managed_candidate or args.selected_id is None,
              "candidate_package_unexpected_selected_id")
-        need(args.apply_managed_candidate or args.approval_sha is None,
+        need(args.apply_managed_candidate or args.rollback_managed_candidate or args.approval_sha is None,
              "candidate_package_unexpected_approval")
-        if args.apply_managed_candidate:
+        need(args.rollback_managed_candidate or args.journal_sha is None,
+             "candidate_package_unexpected_journal")
+        if args.rollback_managed_candidate:
+            need(os.geteuid() == os.getegid() == 0 and sys.flags.isolated and
+                 sys.dont_write_bytecode and args.nonce is not None,
+                 "candidate_rollback_root_required")
+            with trusted_root() as fd:
+                result = rollback_managed(fd,args.expected_manifest_sha,args.nonce,
+                    args.maintenance_sha,args.approval_sha,args.journal_sha,args.confirm,args.maintenance_confirmation)
+        elif args.apply_managed_candidate:
             need(os.geteuid() == os.getegid() == 0 and sys.flags.isolated and
                  sys.dont_write_bytecode and args.nonce is not None,
                  "candidate_apply_root_required")
@@ -620,11 +673,13 @@ def main():
         else:
             need(args.confirm is None, "candidate_package_unexpected_confirmation")
             with trusted_root() as fd:
-                if args.review_managed_candidate or args.inspect_prepared_candidate or args.review_account_ids:
+                if (args.review_managed_candidate or args.inspect_prepared_candidate or
+                        args.review_account_ids or args.inspect_installed_candidate):
                     need(os.geteuid() == os.getegid() == 0 and sys.flags.isolated and
                          sys.dont_write_bytecode and args.nonce is not None,
                          "candidate_review_root_required")
                     method = (account_ids_review if args.review_account_ids else
+                              installed_review if args.inspect_installed_candidate else
                               prepared_review if args.inspect_prepared_candidate else managed_review)
                     result = method(fd,args.expected_manifest_sha,args.nonce)
                 else:

@@ -449,6 +449,63 @@ class InstallerTests(unittest.TestCase):
             with self.assertRaisesRegex(T.Refused,"existing_journal"):
                 I.suggest_install_ids()
 
+    def test_installed_review_requires_exact_final_state_and_journal(self):
+        plan={"preview":"c"*64,"stages":[{"name":n,"before":"a"*64,"after":"b"*64}
+              for n in T.STAGES]}
+        state={"schema":1,"id":"a"*32,"plan":plan,"approval":T.digest(plan),
+               "phase":"installed","completed":7,"pending":None,"revision":15}
+        self.assertEqual(I.require_installed(state,state["approval"],T.digest(state)),state)
+        with self.assertRaisesRegex(T.Refused,"state_changed"):
+            I.require_installed(state,state["approval"],"0"*64)
+        for phase,count in (("rollback",7),("rolled_back",0),("install",3)):
+            with self.assertRaisesRegex(T.Refused,"state_changed"):
+                I.require_installed(dict(state,phase=phase,completed=count),state["approval"])
+        with self.assertRaisesRegex(T.Refused,"state_missing"):
+            I.require_installed(None,state["approval"])
+
+    def test_installed_inspection_checks_all_after_fingerprints_and_state(self):
+        review={"boot":"fixture","id":"a"*32}
+        pp=b"fixture policy"
+        plan={"preview":T.digest(review),"stages":[{"name":n,"before":"a"*64,"after":"b"*64}
+              for n in T.STAGES]}
+        approval=T.digest(plan)
+        state={"schema":1,"id":review["id"],"plan":plan,"approval":approval,
+               "phase":"installed","completed":7,"pending":None,"revision":15}
+        record=Mock(owner=0,group=0)
+        inspector=Mock()
+        inspector.platform.return_value="fixture"
+        sampler=Mock(return_value={"digest":"c"*64,"kernel_exclusion_proven":False,
+                                   "operator_exclusion_required":True})
+        a=Mock(uid=850,gid=851)
+        p=Mock(package_sha=I.C.policy.sha_bytes(pp))
+        d=Mock()
+        d.baseline.gid=0
+        d.baseline.mode=0o600
+        coord=Mock()
+        coord.plan.return_value=plan
+        coord.probe.return_value="b"*64
+        @contextmanager
+        def native(*args):
+            yield coord
+        with patch.object(I.C,"read_review",return_value=(review,pp)), \
+             patch.object(I.C,"decode_review",return_value=(a,p,d,Mock())), \
+             patch.object(I.C,"native_coordinator",side_effect=native):
+            raw=I.binding_bytes(record,"c"*64,approval)
+            def read(fd,name,*args):
+                return T.canonical(state) if name==T.STATE else raw
+            with patch.object(I.C.files,"read_regular",side_effect=read):
+                result=I.inspect_record(record,inspector,sampler,installed=True)
+                self.assertEqual(result["journal"],T.digest(state))
+                self.assertTrue(result["native_installed_verified"])
+                self.assertFalse(result["journal_written"])
+                coord.rollback.assert_not_called()
+                coord.probe.return_value="a"*64
+                with self.assertRaisesRegex(T.Refused,"installed_stage_changed"):
+                    I.inspect_record(record,inspector,sampler,installed=True)
+                state["phase"]="rollback"
+                with self.assertRaisesRegex(T.Refused,"installed_state_changed"):
+                    I.inspect_record(record,inspector,sampler,installed=True)
+
 
 if __name__ == "__main__":
     unittest.main()

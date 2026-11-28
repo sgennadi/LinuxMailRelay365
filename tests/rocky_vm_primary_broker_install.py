@@ -263,7 +263,22 @@ def run_managed(F, T, C, A, D, S, selected, exclusive, inspector,
         raise RuntimeError("broker_managed_repeated_install_accepted")
     print("LMR365_BROKER_MANAGED_REPEAT_APPLY=refused", flush=True)
     print("LMR365_BROKER_MANAGED_STAGE=rollback", flush=True)
-    rolled = I.run("rollback", maintenance, M.CONFIRM, C.tx.ROLLBACK, approval=approval)
+    with V.trusted_root() as package_fd:
+        inspected = V.installed_review(package_fd,expected,"d"*64)["installed_review"]
+        F.need(inspected["journal"] == installed["journal"] and inspected["approval"] == approval and
+               inspected["maintenance"] == maintenance and inspected["native_installed_verified"] is True,
+               "broker_managed_installed_review_unverified")
+        print("LMR365_BROKER_MANAGED_INSTALLED_REVIEW=seven_native_stages_verified",flush=True)
+        try:
+            V.rollback_managed(package_fd,expected,"e"*64,maintenance,approval,"0"*64,
+                               V.ROLLBACK_CONFIRM,V.MAINTENANCE_CONFIRM)
+        except ValueError as exc:
+            F.need(str(exc)=="candidate_rollback_review_changed","broker_managed_wrong_journal_refusal")
+        else:
+            raise RuntimeError("broker_managed_wrong_journal_accepted")
+        rolled=V.rollback_managed(package_fd,expected,"f"*64,maintenance,approval,inspected["journal"],
+                                  V.ROLLBACK_CONFIRM,V.MAINTENANCE_CONFIRM)["managed_rollback"]
+        print("LMR365_BROKER_MANAGED_ROLLBACK_WRAPPER=verified",flush=True)
     with I.journal() as (record, check):
         final = record.read()
         F.need(rolled["state"] == "rolled_back" and final["completed"] == 0 and

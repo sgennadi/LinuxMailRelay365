@@ -47,7 +47,9 @@ def unique(pairs):
 def request(raw):
     need(type(raw) is bytes and 0 < len(raw) <= MAX_REQUEST)
     value = json.loads(raw.decode("ascii"), object_pairs_hook=unique)
-    need(type(value) is dict and set(value) == FIELDS and
+    need(type(value) is dict and (set(value) == FIELDS or
+         (set(value) == FIELDS | {"expected_journal"} and value.get("action") == "rollback" and
+          sha(value.get("expected_journal")))) and
          type(value["version"]) is int and value["version"] == 1 and
          sha(value["nonce"]) and type(value["action"]) is str and
          value["action"] in CONFIRMATIONS)
@@ -81,9 +83,10 @@ def dispatch(value, maintenance, installer):
         m = result["digest"]
         state = "maintenance_reviewed"
     else:
+        extra = {"expected_journal":value["expected_journal"]} if "expected_journal" in value else {}
         result = installer.run(action, m, value["maintenance_confirmation"],
                                value["confirmation"], approval=a,
-                               uid=value["uid"], gid=value["gid"])
+                               uid=value["uid"], gid=value["gid"], **extra)
         need(result["production_ready"] is False)
         state = result["state"]
         if action == "prepare":
@@ -139,7 +142,7 @@ def main():
     try:
         mode = sys.argv[1:]
         need(mode in (["--experimental-managed-json"],["--experimental-prepared-json"],
-                      ["--experimental-account-ids-json"]))
+                      ["--experimental-account-ids-json"],["--experimental-installed-json"]))
         raw = sys.stdin.buffer.read(MAX_REQUEST + 1)
         value = request(raw) if mode == ["--experimental-managed-json"] else prepared_request(raw)
         trusted_package()
@@ -148,6 +151,8 @@ def main():
         import m365_tpm_broker_installer as I
         if mode == ["--experimental-prepared-json"]:
             result = dict(I.inspect_prepared(), version=1, nonce=value["nonce"])
+        elif mode == ["--experimental-installed-json"]:
+            result = dict(I.inspect_prepared(installed=True), version=1, nonce=value["nonce"])
         elif mode == ["--experimental-account-ids-json"]:
             result = dict(I.suggest_install_ids(), version=1, nonce=value["nonce"])
         else:

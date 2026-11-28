@@ -364,6 +364,36 @@ class CandidatePackageTests(unittest.TestCase):
                 apply()
             self.assertEqual(invoke.call_count,before+1)
 
+    def test_rollback_wrapper_requires_exact_installed_journal_and_never_retries(self):
+        nonce,expected,maintenance,approval,journal=("a"*64,"b"*64,"c"*64,"d"*64,"e"*64)
+        observed={"installed_review":{"maintenance":maintenance,"approval":approval,"journal":journal}}
+        receipt={"version":1,"nonce":nonce,"action":"rollback","state":"rolled_back",
+            "maintenance":maintenance,"approval":approval,"journal":"f"*64,"uid":None,"gid":None,
+            "journal_written":True,"system_state_verified":True,"kernel_exclusion_proven":False,
+            "production_ready":False,"cloud_delivery_verified":False,"physical_tpm_verified":False,
+            "automatic_retry":False}
+        with patch.object(V,"installed_review",return_value=observed), \
+             patch.object(V,"invoke_verified",return_value=receipt) as invoke:
+            def rollback(digest=journal,confirmation=V.ROLLBACK_CONFIRM):
+                return V.rollback_managed(1,expected,nonce,maintenance,approval,digest,
+                    confirmation,V.MAINTENANCE_CONFIRM)
+            self.assertEqual(rollback()["managed_rollback"],receipt)
+            self.assertEqual(invoke.call_args[0][4]["expected_journal"],journal)
+            self.assertEqual(invoke.call_args[0][4]["action"],"rollback")
+            invoke.reset_mock()
+            for args in ({"digest":"0"*64},{"confirmation":V.APPLY_CONFIRM}):
+                with self.assertRaises(ValueError):
+                    rollback(**args)
+            invoke.assert_not_called()
+            receipt["journal"]=journal
+            with self.assertRaisesRegex(ValueError,"rollback_receipt"):
+                rollback()
+            invoke.side_effect=OSError("lost response")
+            before=invoke.call_count
+            with self.assertRaises(OSError):
+                rollback()
+            self.assertEqual(invoke.call_count,before+1)
+
 
 if __name__=="__main__":
     unittest.main()

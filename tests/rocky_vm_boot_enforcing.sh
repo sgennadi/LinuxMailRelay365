@@ -435,6 +435,8 @@ BROKER_INSTALL
                     'LMR365_BROKER_MANAGED_PS256=verified_startup' \
                     'LMR365_BROKER_MANAGED_REPEAT_APPLY=refused' \
                     'LMR365_BROKER_MANAGED_ROLLBACK=all_seven_native_stages' \
+                    'LMR365_BROKER_MANAGED_INSTALLED_REVIEW=seven_native_stages_verified' \
+                    'LMR365_BROKER_MANAGED_ROLLBACK_WRAPPER=verified' \
                     'LMR365_BROKER_MANAGED_HISTORY=unchanged_idempotent' \
                     'LMR365_BROKER_MANAGED_BASELINE=restored' \
                     'LMR365_BROKER_MANAGED_CLOUD_TESTED=no' \
