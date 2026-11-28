@@ -6,6 +6,7 @@ internal enum PrimaryTpmBrokerWizardPath
     ResolveInventory,
     RestoreRouteFirst,
     ReviewInstall,
+    ReviewPreparedInstall,
     ReviewInstalled,
     ReviewSameBootRollback,
     ReviewPostRebootRollback,
@@ -31,6 +32,13 @@ internal static class PrimaryTpmBrokerWizardPlan
             i.UnitFile=="absent" && i.UdevRule=="absent" && i.Service=="not_found";
         bool present=i.BrokerFiles=="present" && i.UnitFile=="present" && i.UdevRule=="present";
 
+        if(i.Install=="prepared" && i.Recovery=="not_recorded")
+            return i.BootRelation=="different_boot" ? PrimaryTpmBrokerWizardPath.ReviewNewBoot :
+                absent && i.BootRelation=="same_boot" ? PrimaryTpmBrokerWizardPath.ReviewPreparedInstall :
+                PrimaryTpmBrokerWizardPath.ResolveInventory;
+        if(i.Install=="rolled_back" && i.Recovery=="not_recorded")
+            return absent ? PrimaryTpmBrokerWizardPath.VerifyRecordedCompletion :
+                PrimaryTpmBrokerWizardPath.ResolveInventory;
         if(i.Recovery=="recorded_complete" && i.Install=="installed" &&
            i.BootRelation=="different_boot" && i.Remaining==0)
             return absent ? PrimaryTpmBrokerWizardPath.VerifyRecordedCompletion :
@@ -65,6 +73,10 @@ internal static class PrimaryTpmBrokerWizardPlan
         var after=live with { BootRelation="different_boot" };
         var tests=new (PrimaryTpmBrokerInventory,PrimaryTpmBrokerWizardPath)[] {
             (clean,PrimaryTpmBrokerWizardPath.ReviewInstall),
+            (clean with {Install="prepared",BootRelation="same_boot",Recovery="not_recorded"},PrimaryTpmBrokerWizardPath.ReviewPreparedInstall),
+            (clean with {Install="prepared",BootRelation="different_boot",Recovery="not_recorded"},PrimaryTpmBrokerWizardPath.ReviewNewBoot),
+            (live with {Install="prepared"},PrimaryTpmBrokerWizardPath.ResolveInventory),
+            (clean with {Install="rolled_back",BootRelation="same_boot",Recovery="not_recorded"},PrimaryTpmBrokerWizardPath.VerifyRecordedCompletion),
             (clean with { Mode="permissive" },PrimaryTpmBrokerWizardPath.ResolveInventory),
             (clean with { TpmDevice="absent" },PrimaryTpmBrokerWizardPath.ResolveInventory),
             (clean with { Route="other" },PrimaryTpmBrokerWizardPath.ResolveInventory),

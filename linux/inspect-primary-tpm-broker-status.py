@@ -185,7 +185,7 @@ def read_lock(fd, owner, group):
         os.close(handle)
 
 
-def read_record(fd, name, maximum, owner, group):
+def read_bytes(fd, name, maximum, owner, group):
     handle = os.open(name, READ_FLAGS, dir_fd=fd)
     with os.fdopen(handle, "rb") as stream:
         info = os.fstat(stream.fileno())
@@ -196,6 +196,11 @@ def read_record(fd, name, maximum, owner, group):
         if (len(raw) != info.st_size or stamp(os.fstat(stream.fileno())) != stamp(info) or
                 stamp(os.stat(name, dir_fd=fd, follow_symlinks=False)) != stamp(info)):
             raise ValueError("record_changed")
+    return raw
+
+
+def read_record(fd, name, maximum, owner, group):
+    raw = read_bytes(fd, name, maximum, owner, group)
     value = json.loads(raw.decode("ascii"), object_pairs_hook=unique)
     if raw != canonical(value):
         raise ValueError("record_noncanonical")
@@ -256,12 +261,35 @@ def read_inventory(fd, current_boot, owner=0, group=0):
     # rollback approval. Never emit IDs, hashes, file content or boot IDs.
     anchor = directory(fd, owner, group)
     with read_lock(fd, owner, group):
-        original = state_record(read_record(fd, "transaction.json", 32768, owner, group))
         review = read_record(fd, "review.json", 2 * 1024 * 1024, owner, group)
-        if (type(review) is not dict or review.get("id") != original["id"] or
-                original["plan"]["preview"] != digest(review)):
+        if (type(review) is not dict or type(review.get("id")) is not str or
+                not re.fullmatch(r"[a-f0-9]{32}", review["id"])):
             raise ValueError("review")
         relation = "same_boot" if boot(review["boot"]) == boot(current_boot) else "different_boot"
+        try:
+            original = state_record(read_record(fd, "transaction.json", 32768, owner, group))
+        except FileNotFoundError:
+            # Prepared is a structural observation only. Require all three
+            # immutable files and no unexplained artifacts. Never adopt an
+            # incomplete journal as a new install opportunity.
+            if set(os.listdir(fd)) != {"transaction.lock", "review.json",
+                    "reviewed-policy.pp", "maintenance.json"}:
+                raise ValueError("prepared_artifacts")
+            binding = read_record(fd, "maintenance.json", 4096, owner, group)
+            policy = read_bytes(fd, "reviewed-policy.pp", 8 * 1024 * 1024, owner, group)
+            if (type(binding) is not dict or set(binding) !=
+                    {"schema", "maintenance", "approval", "review", "policy"} or
+                    type(binding["schema"]) is not int or binding["schema"] != 1 or
+                    not all(sha(binding[k]) for k in ("maintenance", "approval", "review", "policy")) or
+                    binding["review"] != digest(review) or
+                    binding["policy"] != hashlib.sha256(policy).hexdigest() or
+                    type(review.get("policy")) is not dict or
+                    review["policy"].get("package_sha") != binding["policy"] or
+                    directory(fd, owner, group) != anchor):
+                raise ValueError("prepared_binding")
+            return inventory_result("prepared", relation, "not_recorded")
+        if (review["id"] != original["id"] or original["plan"]["preview"] != digest(review)):
+            raise ValueError("review")
         try:
             child = os.open("reboot-rollback", DIR_FLAGS, dir_fd=fd)
         except FileNotFoundError:

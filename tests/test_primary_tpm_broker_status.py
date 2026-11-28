@@ -115,6 +115,42 @@ class BrokerStatusTests(unittest.TestCase):
             finally:
                 os.close(fd)
 
+    def test_prepared_install_inventory_verifies_binding_without_creating_state(self):
+        import hashlib
+        with tempfile.TemporaryDirectory() as folder:
+            root = pathlib.Path(folder)
+            current = "12345678-1234-4234-8234-123456789abc"
+            other = "22345678-1234-4234-8234-123456789abc"
+            package = b"fixture policy"
+            sha = hashlib.sha256(package).hexdigest()
+            review = {"id":"a"*32,"boot":current,"policy":{"package_sha":sha}}
+            binding = {"schema":1,"maintenance":"b"*64,"approval":"c"*64,
+                       "review":S.digest(review),"policy":sha}
+            def write(name,raw):
+                path = root / name
+                path.write_bytes(raw)
+                path.chmod(0o600)
+            write("transaction.lock",b"")
+            write("review.json",S.canonical(review))
+            write("reviewed-policy.pp",package)
+            write("maintenance.json",S.canonical(binding))
+            fd = os.open(folder,S.DIR_FLAGS)
+            try:
+                def inspect(boot):
+                    return S.read_inventory(fd,boot,os.getuid(),os.getgid())
+                self.assertEqual(inspect(current),S.inventory_result("prepared","same_boot","not_recorded"))
+                self.assertEqual(inspect(other)["boot_relation"],"different_boot")
+                self.assertFalse((root / "transaction.json").exists())
+                write("reviewed-policy.pp",b"changed")
+                with self.assertRaisesRegex(ValueError,"prepared_binding"):
+                    inspect(current)
+                write("reviewed-policy.pp",package)
+                write("unexpected",b"fixture")
+                with self.assertRaisesRegex(ValueError,"prepared_artifacts"):
+                    inspect(current)
+            finally:
+                os.close(fd)
+
 
 if __name__ == "__main__":
     unittest.main()

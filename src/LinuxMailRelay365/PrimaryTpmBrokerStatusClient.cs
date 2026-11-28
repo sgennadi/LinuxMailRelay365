@@ -50,11 +50,12 @@ internal static class PrimaryTpmBrokerStatusClient
         string install=PrimaryMailboxDeliveryClient.Read(recovery,"install");
         string relation=PrimaryMailboxDeliveryClient.Read(recovery,"boot_relation");
         string recorded=PrimaryMailboxDeliveryClient.Read(recovery,"recovery");
-        Need(install is "not_at_reserved_path" or "unverified" or "install" or "installed" or "rollback" or "rolled_back");
+        Need(install is "not_at_reserved_path" or "unverified" or "prepared" or "install" or "installed" or "rollback" or "rolled_back");
         Need(relation is "unknown" or "same_boot" or "different_boot");
         Need(recorded is "not_at_reserved_path" or "unverified" or "not_recorded" or
             "proposal_only" or "recorded_complete" or "different_boot_review_required" or
             "recorded_pending" or "recorded_prepared" or "recorded_in_progress");
+        if(install=="prepared")Need((relation is "same_boot" or "different_boot") && recorded=="not_recorded");
         var remaining=recovery.GetProperty("remaining");
         if(recorded is "recorded_complete" or "different_boot_review_required" or "recorded_pending" or
             "recorded_prepared" or "recorded_in_progress")

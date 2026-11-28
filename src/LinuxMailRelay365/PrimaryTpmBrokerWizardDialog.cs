@@ -58,6 +58,11 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
                 tr("Компоненты не обнаружены. Нужны нативная проверка идентичности TPM, политики SELinux, пакета и исходного состояния; отсутствие журнала по одному пути недостаточно.",
                    "Components were not observed. Native TPM identity, SELinux policy, package and baseline review are still required; a missing record at one path is insufficient.",
                    "לא זוהו רכיבים. נדרשת בדיקה מקומית של זהות TPM, מדיניות SELinux, החבילה ומצב הבסיס; היעדר יומן בנתיב אחד אינו מספיק.")),
+            PrimaryTpmBrokerWizardPath.ReviewPreparedInstall => (
+                tr("Установка подготовлена","Prepared installation","התקנה מוכנה"),
+                tr("Найден отдельный сохранённый план установки. Перед Apply требуется новая проверка состояния, точного SHA и явное подтверждение. Не создавать второй журнал.",
+                   "A prepared installation is recorded. Apply requires fresh state verification, exact plan SHA and explicit approval. Do not create another journal.",
+                   "נמצאה תכנית התקנה שמורה. לפני החלה נדרשים אימות מצב, SHA מדויק ואישור מפורש. אין ליצור יומן נוסף.")),
             PrimaryTpmBrokerWizardPath.ReviewSameBootRollback => (
                 tr("Восстановление в текущей загрузке","Same-boot rollback review","סקירת שחזור באתחול הנוכחי"),
                 tr("Журнал установки относится к текущей загрузке. Требуются точная нативная сверка журнала и отдельное подтверждение отката.",

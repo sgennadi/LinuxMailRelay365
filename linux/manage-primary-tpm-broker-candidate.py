@@ -1,0 +1,150 @@
+#!/usr/bin/env python3
+"""Experimental root-only managed primary TPM broker JSON command.
+
+Invoke from a separately verified, root-owned package with python3 -I -B.
+No automatic package deployment, Postfix route changes, mail submission,
+cloud calls, reboot, retry or post-reboot rollback. A local root administrator
+must independently review the source package and exclusive maintenance.
+A failure after dispatch is an unknown outcome; inspect the durable journal.
+"""
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import sys
+
+HERE = Path(__file__).absolute().parent
+MAX_REQUEST = 4096
+CONFIRMATIONS = {
+    "review": None,
+    "prepare": "PREPARE_PRIMARY_TPM_BROKER_INSTALL",
+    "apply": "APPLY_PRIMARY_TPM_BROKER",
+    "rollback": "ROLLBACK_PRIMARY_TPM_BROKER",
+}
+MAINTENANCE = "EXCLUSIVE_PRIMARY_TPM_BROKER_MAINTENANCE"
+FIELDS = {"version", "nonce", "action", "maintenance", "approval",
+          "maintenance_confirmation", "confirmation", "uid", "gid"}
+
+
+def need(ok):
+    if not ok:
+        raise ValueError("broker_managed_command_unverified")
+
+
+def sha(value):
+    return type(value) is str and re.fullmatch(r"[a-f0-9]{64}", value) is not None
+
+
+def unique(pairs):
+    result = {}
+    for key, value in pairs:
+        need(key not in result)
+        result[key] = value
+    return result
+
+
+def request(raw):
+    need(type(raw) is bytes and 0 < len(raw) <= MAX_REQUEST)
+    value = json.loads(raw.decode("ascii"), object_pairs_hook=unique)
+    need(type(value) is dict and set(value) == FIELDS and
+         type(value["version"]) is int and value["version"] == 1 and
+         sha(value["nonce"]) and type(value["action"]) is str and
+         value["action"] in CONFIRMATIONS)
+    action = value["action"]
+    need(value["confirmation"] == CONFIRMATIONS[action])
+    if action == "review":
+        need(all(value[k] is None for k in ("maintenance", "approval",
+             "maintenance_confirmation", "uid", "gid")))
+    else:
+        need(sha(value["maintenance"]) and
+             value["maintenance_confirmation"] == MAINTENANCE)
+        if action == "prepare":
+            need(value["approval"] is None and all(
+                type(value[k]) is int and 201 <= value[k] <= 999
+                for k in ("uid", "gid")))
+        else:
+            need(sha(value["approval"]) and value["uid"] is None and value["gid"] is None)
+    return value
+
+
+def dispatch(value, maintenance, installer):
+    # Revalidate even when called as a library by contract tests.
+    value = request(json.dumps(value, ensure_ascii=True, allow_nan=False).encode("ascii"))
+    action = value["action"]
+    m, a = value["maintenance"], value["approval"]
+    journal = None
+    if action == "review":
+        result = maintenance.native_review()
+        need(result["kernel_exclusion_proven"] is False and
+             result["operator_exclusion_required"] is True and sha(result["digest"]))
+        m = result["digest"]
+        state = "maintenance_reviewed"
+    else:
+        result = installer.run(action, m, value["maintenance_confirmation"],
+                               value["confirmation"], approval=a,
+                               uid=value["uid"], gid=value["gid"])
+        need(result["production_ready"] is False)
+        state = result["state"]
+        if action == "prepare":
+            need(state == "install_review_prepared" and result["changes_applied"] is False
+                 and sha(result["approval"]))
+            a = result["approval"]
+        else:
+            need(state == ("installed" if action == "apply" else "rolled_back") and
+                 result["approval"] == a and sha(result["journal"]) and
+                 result["cloud_delivery_verified"] is False and
+                 result["physical_tpm_verified"] is False)
+            journal = result["journal"]
+    return {"version": 1, "nonce": value["nonce"], "action": action,
+            "state": state, "maintenance": m, "approval": a, "journal": journal,
+            "uid": value["uid"], "gid": value["gid"],
+            "journal_written": action != "review",
+            "system_state_verified": action in ("apply", "rollback"),
+            "kernel_exclusion_proven": False, "production_ready": False,
+            "cloud_delivery_verified": False, "physical_tpm_verified": False,
+            "automatic_retry": False}
+
+
+def trusted_package():
+    # All local imports occur only after the filesystem trust check. This
+    # does not authenticate the package publisher or protect against root.
+    need(os.geteuid() == os.getegid() == 0 and sys.flags.isolated and
+         sys.dont_write_bytecode and HERE == HERE.resolve(strict=True))
+    for parent in (HERE,) + tuple(HERE.parents):
+        info = parent.lstat()
+        need(stat.S_ISDIR(info.st_mode) and info.st_uid == 0 and
+             not info.st_mode & 0o6022)
+    count = 0
+    for root, dirs, names in os.walk(str(HERE), followlinks=False):
+        for name in dirs + names:
+            count += 1
+            need(count <= 512)
+            item = (Path(root) / name).lstat()
+            need(item.st_uid == 0 and not item.st_mode & 0o6022 and
+                 (stat.S_ISDIR(item.st_mode) or
+                  (stat.S_ISREG(item.st_mode) and item.st_nlink == 1)))
+    need(count > 0)
+
+
+def main():
+    try:
+        need(sys.argv[1:] == ["--experimental-managed-json"])
+        value = request(sys.stdin.buffer.read(MAX_REQUEST + 1))
+        trusted_package()
+        sys.path.insert(0, str(HERE))
+        import m365_tpm_broker_maintenance as M
+        import m365_tpm_broker_installer as I
+        result = dispatch(value, M, I)
+        sys.stdout.write(json.dumps(result, sort_keys=True, separators=(",", ":"),
+                                    ensure_ascii=True, allow_nan=False) + "\n")
+        return 0
+    except Exception:
+        # No arbitrary error, configuration, path, credential or traceback.
+        # Never infer that the command made no changes after an error.
+        sys.stderr.write("broker_managed_command_refused_or_outcome_unknown\n")
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -87,6 +87,7 @@ internal static class Program
             ("Primary mailbox SELinux read-only receipts", PrimaryMailboxSelinuxClient.SelfTest),
             ("Primary TPM Broker read-only inventory receipts", PrimaryTpmBrokerStatusClient.SelfTest),
             ("Primary TPM Broker guided recovery path and no-write gating", PrimaryTpmBrokerWizardPlan.SelfTest),
+            ("Primary TPM Broker managed command receipt contract", PrimaryTpmBrokerManagedClient.SelfTest),
             ("Recipient-aware read-only delivery recommendations", MailDeliveryAdvisor.SelfTest),
             ("Readable mail discovery overview and safe guidance", MailDiscoveryBrief.SelfTest),
             ("Mail intent and evidence-gated scenario ranking", MailFlowIntent.SelfTest),
