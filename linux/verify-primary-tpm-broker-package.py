@@ -1,13 +1,17 @@
 #!/usr/bin/env python3
-"""Independent read-only verifier for an explicitly pinned candidate bundle.
+"""Independent verifier and explicitly gated first-stage candidate publisher.
 
 The trusted copy of this verifier and expected manifest SHA must come from
 outside the untrusted directory (for example a verified Windows build).
 A digest delivered together with the archive alone is not publisher trust.
-No extraction, imports from the target, repair, mutation or service start.
+Default mode is read-only. The explicit staging mode publishes only a new\nallowlisted bundle; no target imports, service start or installation.
 """
 import argparse
+import base64
+import binascii
 from contextlib import contextmanager
+import ctypes
+import fcntl
 import hashlib
 import json
 import os
@@ -15,6 +19,7 @@ from pathlib import Path
 import re
 import stat
 import sys
+import uuid
 
 ROOT = Path("/opt/linuxmailrelay365/primary-tpm-broker-candidate")
 MANIFEST = "manifest.json"
@@ -62,6 +67,9 @@ FILES = (
 MAX_FILE = 2 * 1024 * 1024
 MAX_TOTAL = 16 * 1024 * 1024
 MAX_MANIFEST = 32768
+MAX_WIRE = 32 * 1024 * 1024
+STAGE_PREFIX = '.primary-tpm-broker-stage-'
+STAGE_CONFIRM = 'STAGE_EXPERIMENTAL_PRIMARY_TPM_BROKER_PACKAGE'
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 
@@ -173,6 +181,194 @@ def verify(fd, expected, owner=0, group=0):
             "changes_applied":False}
 
 
+
+def decoded_payload(encoded, expected):
+    need(type(encoded) is str and 0 < len(encoded) <= MAX_WIRE,
+         "candidate_stage_payload_size")
+    raw = base64.b64decode(encoded, validate=True)
+    need(0 < len(raw) <= MAX_WIRE, "candidate_stage_payload_size")
+    value = json.loads(raw.decode("ascii"), object_pairs_hook=unique)
+    need(type(value) is dict and set(value) == set(FILES),
+         "candidate_package_scope")
+    data = {}
+    total = 0
+    for name in FILES:
+        encoded_file = value[name]
+        need(type(encoded_file) is str and
+             0 < len(encoded_file) <= ((MAX_FILE + 2) // 3) * 4,
+             "candidate_stage_payload_size")
+        content = base64.b64decode(encoded_file, validate=True)
+        total += len(content)
+        need(0 < len(content) <= MAX_FILE and total <= MAX_TOTAL,
+             "candidate_stage_payload_size")
+        data[name] = content
+    need(type(expected) is str and re.fullmatch(r"[a-f0-9]{64}", expected) and
+         sha(canonical(make_manifest(data))) == expected, "candidate_stage_digest")
+    return data
+
+
+def write_new(fd, name, content, owner, group):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    handle = os.open(name, flags, 0o600, dir_fd=fd)
+    with os.fdopen(handle, "wb") as stream:
+        os.fchown(stream.fileno(), owner, group)
+        os.fchmod(stream.fileno(), 0o644)
+        stream.write(content)
+        stream.flush()
+        os.fsync(stream.fileno())
+    need(read_file(fd, name, owner, group) == content,
+         "candidate_stage_write_unverified")
+
+
+def publish_no_replace(fd, old, new):
+    # No check-then-rename fallback: a concurrently created destination
+    # must never be overwritten, including symlinks and empty directories.
+    fn = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    need(fn is not None, "candidate_stage_noreplace_unavailable")
+    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                   ctypes.c_char_p, ctypes.c_uint]
+    fn.restype = ctypes.c_int
+    if fn(fd, os.fsencode(old), fd, os.fsencode(new), 1) != 0:
+        raise OSError(ctypes.get_errno(), "candidate_stage_publish_refused")
+
+
+def stage(fd, payloads, expected, owner=0, group=0, parent_check=lambda: None):
+    """Publish into a fixed child under an already trusted parent FD.
+
+    Preserve interrupted scratch evidence; never recursively delete or
+    overwrite existing directories. Only cooperating publishers are locked.
+    The existing candidate is accepted only if the exact manifest matches.
+    """
+    manifest = canonical(make_manifest(payloads))
+    need(type(expected) is str and re.fullmatch(r"[a-f0-9]{64}", expected) and
+         sha(manifest) == expected, "candidate_stage_digest")
+    anchor = directory(fd, owner, group)
+    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    try:
+        def check():
+            parent_check()
+            # Publishing legitimately changes parent ctime, size and mtime.
+            need(directory(fd, owner, group)[:5] == anchor[:5],
+                 "candidate_stage_parent_changed")
+
+        check()
+        need(not any(n.startswith(STAGE_PREFIX) for n in os.listdir(fd)),
+             "candidate_stage_interrupted_review_required")
+        try:
+            existing = os.open(ROOT.name, DIR_FLAGS, dir_fd=fd)
+        except FileNotFoundError:
+            existing = None
+        if existing is not None:
+            try:
+                verified = verify(existing, expected, owner, group)
+                need(stamp(os.stat(ROOT.name, dir_fd=fd, follow_symlinks=False)) ==
+                     stamp(os.fstat(existing)), "candidate_stage_destination_changed")
+                check()
+            finally:
+                os.close(existing)
+            return stage_receipt(verified, False)
+        name = STAGE_PREFIX + uuid.uuid4().hex
+        os.mkdir(name, 0o700, dir_fd=fd)
+        os.fsync(fd)
+        work = os.open(name, DIR_FLAGS, dir_fd=fd)
+        children = {}
+        try:
+            os.fchown(work, owner, group)
+            os.fchmod(work, 0o700)
+            for sub in sorted({p.split("/")[0] for p in FILES if "/" in p}):
+                os.mkdir(sub, 0o700, dir_fd=work)
+                child = os.open(sub, DIR_FLAGS, dir_fd=work)
+                children[sub] = child
+                os.fchown(child, owner, group)
+                os.fchmod(child, 0o755)
+            for path in FILES:
+                if "/" in path:
+                    sub, base = path.split("/")
+                    write_new(children[sub], base, payloads[path], owner, group)
+                else:
+                    write_new(work, path, payloads[path], owner, group)
+            for child in children.values():
+                os.fsync(child)
+            write_new(work, MANIFEST, manifest, owner, group)
+            os.fchmod(work, 0o755)
+            os.fsync(work)
+            verify(work, expected, owner, group)
+            check()
+            need(stamp(os.stat(name, dir_fd=fd, follow_symlinks=False)) ==
+                 stamp(os.fstat(work)), "candidate_stage_scratch_changed")
+            publish_no_replace(fd, name, ROOT.name)
+            os.fsync(fd)
+            check()
+            destination = os.open(ROOT.name, DIR_FLAGS, dir_fd=fd)
+            try:
+                need(stamp(os.fstat(destination)) == stamp(os.fstat(work)),
+                     "candidate_stage_destination_changed")
+                verified = verify(destination, expected, owner, group)
+                check()
+                return stage_receipt(verified, True)
+            finally:
+                os.close(destination)
+        finally:
+            for child in children.values():
+                os.close(child)
+            os.close(work)
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def stage_receipt(verified, published):
+    return {"schema": 1, "state": "candidate_package_staged" if published
+            else "candidate_package_already_present",
+            "manifest_sha256": verified["manifest_sha256"],
+            "files": verified["files"], "package_files_written": published,
+            "services_changed": False, "installer_executed": False,
+            "publisher_verified": False, "production_ready": False}
+
+
+@contextmanager
+def staging_parent():
+    need(os.geteuid() == os.getegid() == 0 and sys.flags.isolated and
+         sys.dont_write_bytecode, "candidate_stage_root_required")
+    # Only this dedicated parent may be created. /opt must already exist,
+    # be real and root-owned. Never follow links or change existing modes.
+    root = os.open("/", DIR_FLAGS)
+    try:
+        directory(root, 0, 0, exact=False)
+        opt = os.open("opt", DIR_FLAGS, dir_fd=root)
+        try:
+            directory(opt, 0, 0, exact=False)
+            name = ROOT.parent.name
+            created = False
+            try:
+                os.mkdir(name, 0o755, dir_fd=opt)
+                created = True
+            except FileExistsError:
+                pass
+            fd = os.open(name, DIR_FLAGS, dir_fd=opt)
+            try:
+                if created:
+                    os.fchown(fd, 0, 0)
+                    os.fchmod(fd, 0o755)
+                    os.fsync(fd)
+                    os.fsync(opt)
+                parent = directory(fd, 0, 0)
+                def check():
+                    directory(opt, 0, 0, exact=False)
+                    need(stamp(os.stat("opt", dir_fd=root, follow_symlinks=False))[:5] ==
+                         stamp(os.fstat(opt))[:5] and
+                         stamp(os.stat(name, dir_fd=opt, follow_symlinks=False))[:5] ==
+                         parent[:5], "candidate_stage_parent_changed")
+                check()
+                yield fd, check
+                check()
+            finally:
+                os.close(fd)
+        finally:
+            os.close(opt)
+    finally:
+        os.close(root)
+
+
 @contextmanager
 def trusted_root():
     need(os.geteuid()==os.getegid()==0,"candidate_package_root_required")
@@ -193,18 +389,29 @@ def main():
     parser = argparse.ArgumentParser(description="Read-only experimental package verification")
     parser.add_argument("--expected-manifest-sha",required=True)
     parser.add_argument("--nonce")
+    parser.add_argument("--stage-embedded-candidate", action="store_true")
+    parser.add_argument("--confirm")
     args = parser.parse_args()
     try:
         need(args.nonce is None or re.fullmatch(r"[a-f0-9]{64}",args.nonce),
              "candidate_package_nonce")
-        with trusted_root() as fd:
-            result = verify(fd,args.expected_manifest_sha)
+        if args.stage_embedded_candidate:
+            need(args.confirm == STAGE_CONFIRM and args.nonce is not None,
+                 "candidate_stage_confirmation_required")
+            data = decoded_payload(globals().get("EMBEDDED_PAYLOAD"),
+                                   args.expected_manifest_sha)
+            with staging_parent() as (fd, check):
+                result = stage(fd, data, args.expected_manifest_sha, parent_check=check)
+        else:
+            need(args.confirm is None, "candidate_package_unexpected_confirmation")
+            with trusted_root() as fd:
+                result = verify(fd,args.expected_manifest_sha)
         if args.nonce is not None:
             result["nonce"] = args.nonce
         print(canonical(result).decode("ascii"))
         return 0
-    except (OSError,ValueError,TypeError,KeyError,UnicodeError,OverflowError,RecursionError):
-        sys.stderr.write("candidate_package_unverified\n")
+    except (OSError,ValueError,TypeError,KeyError,UnicodeError,OverflowError,RecursionError,binascii.Error):
+        sys.stderr.write("candidate_package_unverified_or_stage_outcome_unknown\n")
         return 1
 
 

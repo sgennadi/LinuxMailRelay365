@@ -72,12 +72,17 @@ def raw_owner(info):
         return "root"
     try:
         user, group = pwd.getpwnam("tss"), grp.getgrnam("tss")
-        local, groups, _, _ = C.account.local_inventory()
+        local, groups, shadow, _ = C.account.local_inventory()
         row, group_row = local["tss"], groups["tss"]
-        # Keep the same conservative conditions, but identify which one
-        # failed without logging any names, password fields or numeric IDs.
-        need(0 < info.st_uid <= 999 and 0 < info.st_gid <= 999,
-             "broker_maintenance_raw_tpm_owner_system_range")
+        # A numeric cutoff of 999 is not a portable proof of a service
+        # account. Accept the exact named local identity, including distro
+        # allocated high IDs, but not root, nobody, or invalid UID/GID.
+        need(all(0 < value < 4294967295 and value not in (65534,65535)
+                 for value in (info.st_uid, info.st_gid)),
+             "broker_maintenance_raw_tpm_owner_reserved_id")
+        need(row[0] == "x" and "tss" in shadow and
+             shadow["tss"][0].startswith(("!", "*")),
+             "broker_maintenance_raw_tpm_owner_password_not_locked")
         need((user.pw_uid, user.pw_gid, group.gr_gid) ==
              (info.st_uid, info.st_gid, info.st_gid),
              "broker_maintenance_raw_tpm_owner_device_mapping")

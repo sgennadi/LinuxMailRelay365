@@ -1,6 +1,8 @@
 """Test actual package assembly and independent verification, no host writes."""
 import importlib.util
 import contextlib
+import base64
+import json
 import io
 import sys
 from unittest.mock import patch
@@ -113,6 +115,79 @@ class CandidatePackageTests(unittest.TestCase):
             with patch.object(sys,"argv",["verify","--expected-manifest-sha",expected,"--nonce","invalid"]),contextlib.redirect_stderr(io.StringIO()):
                 self.assertEqual(V.main(),1)
             verify.assert_not_called()
+
+    def test_stage_real_payload_once_and_refuse_replacement(self):
+        with tempfile.TemporaryDirectory() as d:
+            fd=os.open(d,V.DIR_FLAGS)
+            try:
+                os.fchmod(fd,0o755)
+                payload=B.payloads(ROOT/"linux")
+                expected=V.sha(V.canonical(V.make_manifest(payload)))
+                encoded=base64.b64encode(json.dumps({k:base64.b64encode(v).decode("ascii")
+                    for k,v in payload.items()}).encode("ascii")).decode("ascii")
+                self.assertEqual(V.decoded_payload(encoded,expected),payload)
+                first=V.stage(fd,payload,expected,os.getuid(),os.getgid())
+                self.assertEqual(first["state"],"candidate_package_staged")
+                self.assertTrue(first["package_files_written"])
+                self.assertFalse(first["installer_executed"])
+                path=Path(d)/V.ROOT.name
+                inode=path.stat().st_ino
+                again=V.stage(fd,payload,expected,os.getuid(),os.getgid())
+                self.assertEqual(again["state"],"candidate_package_already_present")
+                self.assertFalse(again["package_files_written"])
+                changed=dict(payload)
+                key=V.FILES[0]
+                changed[key]+=b"\n# another candidate"
+                other=V.sha(V.canonical(V.make_manifest(changed)))
+                with self.assertRaisesRegex(ValueError,"manifest_digest"):
+                    V.stage(fd,changed,other,os.getuid(),os.getgid())
+                self.assertEqual(path.stat().st_ino,inode)
+                self.assertEqual((path/key).read_bytes(),payload[key])
+                self.assertEqual(os.listdir(d),[V.ROOT.name])
+            finally:
+                os.close(fd)
+
+    def test_stage_wrong_digest_symlink_and_orphan_never_overwrite(self):
+        with tempfile.TemporaryDirectory() as d:
+            fd=os.open(d,V.DIR_FLAGS)
+            try:
+                os.fchmod(fd,0o755)
+                payload=B.payloads(ROOT/"linux")
+                expected=V.sha(V.canonical(V.make_manifest(payload)))
+                with self.assertRaisesRegex(ValueError,"stage_digest"):
+                    V.stage(fd,payload,"0"*64,os.getuid(),os.getgid())
+                self.assertEqual(os.listdir(d),[])
+                target=Path(d)/V.ROOT.name
+                target.symlink_to("/tmp")
+                with self.assertRaises(OSError):
+                    V.stage(fd,payload,expected,os.getuid(),os.getgid())
+                self.assertTrue(target.is_symlink())
+                target.unlink()
+                orphan=Path(d)/(V.STAGE_PREFIX+"fixture")
+                orphan.mkdir()
+                with self.assertRaisesRegex(ValueError,"interrupted_review_required"):
+                    V.stage(fd,payload,expected,os.getuid(),os.getgid())
+                self.assertEqual(os.listdir(d),[orphan.name])
+            finally:
+                os.close(fd)
+
+    def test_stage_publish_is_atomic_no_replace_and_confirmation_required(self):
+        with tempfile.TemporaryDirectory() as d:
+            fd=os.open(d,V.DIR_FLAGS)
+            try:
+                (Path(d)/"source").mkdir()
+                (Path(d)/"destination").mkdir()
+                with self.assertRaises(OSError):
+                    V.publish_no_replace(fd,"source","destination")
+                self.assertTrue((Path(d)/"source").is_dir())
+                self.assertTrue((Path(d)/"destination").is_dir())
+            finally:
+                os.close(fd)
+        with patch.object(V,"staging_parent",side_effect=AssertionError), \
+             patch.object(sys,"argv",["verify","--expected-manifest-sha","a"*64,
+                        "--nonce","b"*64,"--stage-embedded-candidate"]), \
+             contextlib.redirect_stderr(io.StringIO()):
+            self.assertEqual(V.main(),1)
 
 
 if __name__=="__main__":

@@ -115,6 +115,14 @@ def run_managed(F, T, C, A, D, S, selected, exclusive, inspector,
     print("LMR365_BROKER_MANAGED_RAW_OWNER=" + owner_class, flush=True)
     print("LMR365_BROKER_MANAGED_RAW_MODE=" + format(stat.S_IMODE(raw.st_mode), "04o"), flush=True)
     print("LMR365_BROKER_MANAGED_RAW_TYPE=" + ("char" if stat.S_ISCHR(raw.st_mode) else "other"), flush=True)
+    def id_class(value):
+        if value == 0:
+            return "zero"
+        if value in (65534,65535,4294967295):
+            return "reserved"
+        return "low" if value <= 999 else "high"
+    print("LMR365_BROKER_MANAGED_RAW_UID_CLASS=" + id_class(raw.st_uid), flush=True)
+    print("LMR365_BROKER_MANAGED_RAW_GID_CLASS=" + id_class(raw.st_gid), flush=True)
     # Only this dedicated swtpm guest. Hold the character-device descriptor
     # without issuing a TPM command; the real procfs check must refuse it.
     fd = os.open("/dev/tpmrm0", os.O_RDWR | os.O_CLOEXEC | os.O_NONBLOCK)

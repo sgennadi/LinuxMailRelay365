@@ -98,11 +98,12 @@ class MaintenanceTests(unittest.TestCase):
         group = grp.struct_group(("tss","x",59,[]))
         local = {"tss":("x","59","59","TPM","/dev/null","/sbin/nologin")}
         groups = {"tss":("x","59","")}
+        shadow = {"tss":("!!",)}
         with patch.object(M.pwd,"getpwnam",return_value=user), \
              patch.object(M.pwd,"getpwuid",return_value=user), \
              patch.object(M.grp,"getgrnam",return_value=group), \
              patch.object(M.grp,"getgrgid",return_value=group), \
-             patch.object(M.C.account,"local_inventory",return_value=(local,groups,{},{})):
+             patch.object(M.C.account,"local_inventory",return_value=(local,groups,shadow,{})):
             self.assertEqual(M.raw_metadata(info),"tss")
             local["alias"]=("x","59","59","","/","/sbin/nologin")
             with self.assertRaisesRegex(T.Refused,"raw_tpm_owner_alias"):
@@ -127,6 +128,29 @@ class MaintenanceTests(unittest.TestCase):
         info.st_mode=stat.S_IFREG|0o600
         with self.assertRaisesRegex(T.Refused,"raw_tpm_type"):
             M.raw_metadata(info)
+
+    def test_raw_tpm_high_service_ids_require_exact_locked_local_identity(self):
+        uid, gid = 2001, 2002
+        info = Mock(st_mode=stat.S_IFCHR|0o660,st_rdev=123,st_uid=uid,st_gid=gid)
+        user = pwd.struct_passwd(("tss","x",uid,gid,"TPM","/dev/null","/sbin/nologin"))
+        group = grp.struct_group(("tss","x",gid,[]))
+        local = {"tss":("x",str(uid),str(gid),"TPM","/dev/null","/sbin/nologin")}
+        groups = {"tss":("x",str(gid),"")}
+        shadow = {"tss":("!",)}
+        with patch.object(M.pwd,"getpwnam",return_value=user), \
+             patch.object(M.pwd,"getpwuid",return_value=user), \
+             patch.object(M.grp,"getgrnam",return_value=group), \
+             patch.object(M.grp,"getgrgid",return_value=group), \
+             patch.object(M.C.account,"local_inventory",return_value=(local,groups,shadow,{})):
+            self.assertEqual(M.raw_metadata(info),"tss")
+            shadow["tss"]=("password-hash",)
+            with self.assertRaisesRegex(T.Refused,"password_not_locked"):
+                M.raw_metadata(info)
+            shadow["tss"]=("!",)
+            for bad in (0,65534,65535,4294967295):
+                info.st_gid=bad
+                with self.assertRaisesRegex(T.Refused,"reserved_id"):
+                    M.raw_metadata(info)
 
     def test_review_is_not_kernel_exclusion(self):
         report = M.review(lambda: {"scope":"fixture"})

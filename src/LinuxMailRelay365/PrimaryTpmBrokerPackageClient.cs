@@ -10,6 +10,7 @@ internal static class PrimaryTpmBrokerPackageClient
 {
     private const string Kind="primary-tpm-broker-experimental";
     private const string Verifier="verify-primary-tpm-broker-package.py";
+    internal const string StageConfirmation="STAGE_EXPERIMENTAL_PRIMARY_TPM_BROKER_PACKAGE";
     private const string Boundary="LMR365_PRIMARY_BROKER_PACKAGE_VERIFY";
     // Same fixed scope as the independent Python verifier. Existing resources
     // keep their original names. No discovery of arbitrary embedded payloads.
@@ -120,6 +121,45 @@ internal static class PrimaryTpmBrokerPackageClient
         return new(expected,assets.Count,script);
     }
 
+    // Deliberately not dispatched by the GUI until staging/native acceptance.
+    // The only payload is this application's fixed embedded asset set.
+    internal static PrimaryTpmBrokerPackageCheck BuildStage(string nonce,string confirmation)
+    {
+        Need(PrimaryMailboxOfflineClient.IsSha(nonce) && confirmation==StageConfirmation);
+        var assets=ReadAssets();
+        string expected=Sha(Manifest(assets));
+        string verifier=new UTF8Encoding(false,true).GetString(assets[Verifier]);
+        Need(!verifier.Split('\n').Contains(Boundary) && !verifier.Contains('\0'));
+        string encoded=Convert.ToBase64String(JsonSerializer.SerializeToUtf8Bytes(
+            assets.ToDictionary(x=>x.Key,x=>Convert.ToBase64String(x.Value),StringComparer.Ordinal)));
+        Need(encoded.Length<=33554432);
+        string script="set -eu\n/usr/bin/python3 -I -B - --expected-manifest-sha="+expected+
+            " --nonce="+nonce+" --stage-embedded-candidate --confirm="+StageConfirmation+
+            " <<'"+Boundary+"'\nEMBEDDED_PAYLOAD = '"+encoded+"'\n"+verifier+"\n"+Boundary+"\n";
+        return new(expected,assets.Count,script);
+    }
+
+    internal static string DescribeStage(string raw,string nonce,PrimaryTpmBrokerPackageCheck expected)
+    {
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        PrimaryMailboxDeliveryClient.Exact(root,"schema","state","manifest_sha256","files","nonce",
+            "package_files_written","services_changed","installer_executed","publisher_verified","production_ready");
+        string Read(string key)=>PrimaryMailboxDeliveryClient.Read(root,key);
+        string state=Read("state");
+        Need(PrimaryMailboxOfflineClient.IsSha(nonce) &&
+            PrimaryMailboxOfflineClient.IsSha(expected.ManifestSha) &&
+            root.GetProperty("schema").GetInt32()==1 &&
+            Read("nonce")==nonce && Read("manifest_sha256")==expected.ManifestSha &&
+            root.GetProperty("files").GetInt32()==expected.Files && expected.Files==Assets.Length &&
+            (state is "candidate_package_staged" or "candidate_package_already_present") &&
+            root.GetProperty("package_files_written").ValueKind==
+                (state=="candidate_package_staged"?JsonValueKind.True:JsonValueKind.False));
+        foreach(string name in new[]{"services_changed","installer_executed","publisher_verified","production_ready"})
+            Need(root.GetProperty(name).ValueKind==JsonValueKind.False);
+        return state;
+    }
+
     internal static string Describe(string raw,string nonce,PrimaryTpmBrokerPackageCheck expected)
     {
         using var doc=PrimaryMailboxDeliveryClient.Document(raw);
@@ -164,6 +204,19 @@ internal static class PrimaryTpmBrokerPackageClient
             try{Describe(bad,nonce,expected);return false;}catch(InvalidDataException){}
         }
         try{Build("invalid;echo injected");return false;}catch(InvalidDataException){}
+        try{BuildStage(nonce,"wrong");return false;}catch(InvalidDataException){}
+        var staged=BuildStage(nonce,StageConfirmation);
+        if(staged.ManifestSha!=expected.ManifestSha || !staged.Script.Contains("--stage-embedded-candidate",StringComparison.Ordinal) ||
+           !staged.Script.Contains("EMBEDDED_PAYLOAD = '",StringComparison.Ordinal))return false;
+        string stageReceipt=JsonSerializer.Serialize(new {schema=1,state="candidate_package_staged",
+            manifest_sha256=staged.ManifestSha,files=staged.Files,nonce,package_files_written=true,
+            services_changed=false,installer_executed=false,publisher_verified=false,production_ready=false});
+        if(DescribeStage(stageReceipt,nonce,staged)!="candidate_package_staged")return false;
+        foreach(string bad in new[]{stageReceipt.Replace("\"installer_executed\":false","\"installer_executed\":true"),
+            stageReceipt.Replace("\"package_files_written\":true","\"package_files_written\":false")})
+        {
+            try{DescribeStage(bad,nonce,staged);return false;}catch(InvalidDataException){}
+        }
         return true;
     }
 }
