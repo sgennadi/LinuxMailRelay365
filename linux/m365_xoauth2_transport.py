@@ -246,8 +246,15 @@ def make_client_assertion(config, now=None):
     return endpoint, unsigned.decode('ascii') + '.' + base64url(signature)
 
 
-def acquire_token(config):
-    endpoint, assertion = make_client_assertion(config)
+def acquire_token(config, assertion_provider=None):
+    if assertion_provider is None:
+        endpoint, assertion = make_client_assertion(config)
+    else:
+        endpoint, assertion = assertion_provider(config)
+        expected = ("https://login.microsoftonline.com/" + config["tenant_id"] +
+                    "/oauth2/v2.0/token")
+        if endpoint != expected or not isinstance(assertion, str) or not assertion:
+            raise TransientError("Primary TPM broker returned an invalid assertion endpoint")
     data = urllib.parse.urlencode({
         'client_id': config['client_id'],
         'grant_type': 'client_credentials',
@@ -407,7 +414,10 @@ def submit_acceptance_message(config, request):
 
 
 
-def run(argv=None):
+def run(argv=None, primary_broker=None):
+    """Existing CLI is unchanged unless a separate trusted caller supplies
+    the candidate primary-broker adapter. No CLI option selects the adapter.
+    """
     ap = argparse.ArgumentParser()
     ap.add_argument('--recipient', help='Single envelope recipient from Postfix')
     ap.add_argument('--token-check', action='store_true', help='Check Entra token acquisition without printing token')
@@ -429,7 +439,14 @@ def run(argv=None):
         if args.acceptance_test and (args.candidate_config is not None or args.recipient or
                                      args.mapped_identity_config is not None):
             ap.error('Acceptance delivery may use active identity only, without CLI recipient')
-        if args.mapped_identity_config is not None:
+        if primary_broker is not None:
+            if (args.config != str(CONF_FILE) or args.candidate_config is not None or
+                    args.mapped_identity_config is not None or args.acceptance_test or
+                    (args.recipient and (args.config_check or args.signing_check or
+                                         args.token_check or args.smtp_auth_check))):
+                ap.error('Primary TPM broker requires the active primary identity and one action')
+            config = primary_broker.load()
+        elif args.mapped_identity_config is not None:
             if (args.candidate_config is not None or args.recipient or
                     not (args.config_check or args.signing_check) or
                     args.token_check or args.smtp_auth_check or args.acceptance_test):
@@ -443,20 +460,28 @@ def run(argv=None):
                 raise ValueError('Candidate hardware identity missing signer')
         else:
             config = load_config(args.config)
+        def get_token():
+            if primary_broker is None:
+                return acquire_token(config)
+            return acquire_token(config, assertion_provider=primary_broker.assertion)
+
         if args.config_check:
             print('Local configuration OK (no network connection attempted)')
             return EX_OK
         if args.signing_check:
-            _, assertion = make_client_assertion(config)
+            if primary_broker is None:
+                _, assertion = make_client_assertion(config)
+            else:
+                _, assertion = primary_broker.assertion(config)
             verify_assertion_signature(config, assertion)
             print('Local PS256 signing and certificate match verified; no token requested')
             return EX_OK
         if args.token_check:
-            acquire_token(config)
+            get_token()
             print('Entra application token acquired (token not displayed)')
             return EX_OK
         if args.smtp_auth_check:
-            token = acquire_token(config)
+            token = get_token()
             check_smtp_auth(config, token)
             print('Microsoft 365 STARTTLS and SMTP AUTH XOAUTH2 verified; no message submitted')
             return EX_OK
@@ -480,7 +505,7 @@ def run(argv=None):
             raise PermanentError('Empty message')
         if not EMAIL_RE.fullmatch(args.recipient):
             raise PermanentError('Invalid recipient address')
-        token = acquire_token(config)
+        token = get_token()
         send_smtp(config, args.recipient, raw, token)
         print('2.0.0 Accepted by Microsoft 365 SMTP')
         return EX_OK

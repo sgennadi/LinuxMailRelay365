@@ -250,7 +250,7 @@ def serve():
                 handle_connection(conn, accounts, window)
 
 
-def request_primary_assertion():
+def request_primary_assertion(expected_snapshot=None):
     """Candidate client; NOT wired into the current mail transport.
 
     Verify peer before sending; read the same active identity on both sides
@@ -259,6 +259,8 @@ def request_primary_assertion():
     accounts = lookup_accounts()
     require_process(accounts, signer=False)
     before = identity.read_primary_snapshot()
+    if expected_snapshot is not None:
+        need(before.matches(expected_snapshot), "broker_delivery_identity_changed")
     nonce = uuid.uuid4().hex
     raw = protocol.encode_request(nonce)
     deadline = time.monotonic() + CLIENT_TIMEOUT
