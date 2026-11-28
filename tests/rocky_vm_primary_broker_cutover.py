@@ -80,6 +80,28 @@ def client_failure_evidence(F, pipe):
     print("LMR365_BROKER_CUTOVER_AVC_DISTINCT=" + str(len(avcs)), flush=True)
 
 
+def verify_client_policy(F):
+    """Read the loaded native TE rules, never change the enforcing mode."""
+    F.disposable()
+    policy = "/sys/fs/selinux/policy"
+    def rules(target, cls, perm):
+        raw = F.command("/usr/bin/sesearch", "--allow", "-s", "postfix_pipe_t",
+                        "-t", target, "-c", cls, "-p", perm, policy, timeout=15)
+        F.need(len(raw) <= 32768, "broker_cutover_policy_output_size")
+        lines = [row.strip() for row in raw.decode("ascii", "strict").splitlines() if row.strip()]
+        F.need(len(lines) <= 128 and all(row.startswith("allow ") for row in lines),
+               "broker_cutover_policy_output_unverified")
+        return lines
+    for cls, perm in (("dir", "search"), ("file", "open"), ("file", "read")):
+        F.need(bool(rules("security_t", cls, perm)), "broker_cutover_enforcing_read_rule_missing")
+    F.need(not rules("security_t", "security", "setenforce"),
+           "broker_cutover_unexpected_enforcing_write")
+    for perm in ("open", "read", "write", "ioctl"):
+        F.need(not rules("tpm_device_t", "chr_file", perm),
+               "broker_cutover_unexpected_postfix_tpm_allow")
+    print("LMR365_BROKER_CUTOVER_POLICY=read_enforcing_no_tpm_or_setenforce", flush=True)
+
+
 def run_fixture(F, P, config, queue, baseline, snapshot, stopped, broker):
     F.disposable()
     F.need(os.environ.get("LMR365_KVM_TPM_BROKER_INSTALL_ACCEPTANCE") == "true" and
@@ -100,6 +122,7 @@ def run_fixture(F, P, config, queue, baseline, snapshot, stopped, broker):
 
     maintenance()
     F.need(snapshot(config) == baseline, "broker_cutover_initial_config_changed")
+    verify_client_policy(F)
     # Build the exact old primary route in this synthetic guest only.
     for key, value in (("default_transport", "m365xoauth2:"),
                        ("relay_transport", "m365xoauth2:"),
@@ -211,6 +234,11 @@ def run_fixture(F, P, config, queue, baseline, snapshot, stopped, broker):
                            b":postfix_master_t:" in (proc / "attr/current").read_bytes() and
                            not any(os.path.lexists(str(proc / "root/dev" / name))
                                    for name in ("tpm0", "tpmrm0")), "broker_cutover_postfix_sandbox")
+                    # Root reads the actual master's mount namespace. A
+                    # missing/hidden selinuxfs is distinct from a domain denial.
+                    F.need((proc / "root/sys/fs/selinux/enforce").read_bytes().strip() == b"1",
+                           "broker_cutover_postfix_enforce_namespace_unverified")
+                    print("LMR365_BROKER_CUTOVER_ENFORCE_NAMESPACE=visible_to_root", flush=True)
                     nonce = uuid.uuid4().hex
                     started = int(time.time()) - 2
                     message = ("From: " + F.W.MAILBOX + "\nTo: " + F.W.RECIPIENT +

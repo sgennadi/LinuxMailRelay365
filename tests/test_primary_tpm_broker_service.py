@@ -178,9 +178,12 @@ class BrokerServiceTests(unittest.TestCase):
                 self.assertNotIn("secret fixture", str(log.call_args_list))
 
     def test_client_process_check_refuses_unreadable_enforce_or_context(self):
-        with patch.object(B.Path, "read_bytes", side_effect=PermissionError("private")):
-            with self.assertRaisesRegex(B.BrokerError, "^broker_enforce_unreadable$"):
-                B.require_process(self.accounts, signer=False)
+        for error, code in ((PermissionError("private"), "broker_enforce_denied"),
+                            (FileNotFoundError("private"), "broker_enforce_missing"),
+                            (OSError("private"), "broker_enforce_unreadable")):
+            with patch.object(B.Path, "read_bytes", side_effect=error):
+                with self.assertRaisesRegex(B.BrokerError, "^" + code + "$"):
+                    B.require_process(self.accounts, signer=False)
         with patch.object(B.Path, "read_bytes", side_effect=[b"1\n", PermissionError("private")]), \
              patch.object(B.os, "getresuid", return_value=(self.accounts.mail_uid,) * 3), \
              patch.object(B.os, "getresgid", return_value=(self.accounts.mail_gid,) * 3), \

@@ -91,6 +91,10 @@ def require_process(accounts, signer):
     domain = SIGNER_DOMAIN if signer else MAIL_DOMAIN
     try:
         enforced = Path("/sys/fs/selinux/enforce").read_bytes().strip()
+    except FileNotFoundError:
+        raise BrokerError("broker_enforce_missing") from None
+    except PermissionError:
+        raise BrokerError("broker_enforce_denied") from None
     except (OSError, AttributeError):
         raise BrokerError("broker_enforce_unreadable") from None
     need(enforced == b"1", "broker_selinux_not_enforcing")
@@ -353,6 +357,8 @@ DIAGNOSTIC_CODES = frozenset((
     "broker_process_domain",
     "broker_process_unverified",
     "broker_enforce_unreadable",
+    "broker_enforce_missing",
+    "broker_enforce_denied",
     "broker_credentials_unreadable",
     "broker_context_unreadable",
     "broker_device_unreadable",

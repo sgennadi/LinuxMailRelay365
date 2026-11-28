@@ -47,14 +47,18 @@ class BrokerDeploymentTests(unittest.TestCase):
         self.assertEqual(unit["Unit"]["StartLimitBurst"], "5")
         self.assertEqual(dict(unit["Install"]), {"WantedBy": "multi-user.target"})
 
-    def test_policy_only_new_explicit_postfix_allow_is_connectto(self):
+    def test_policy_postfix_scope_is_ipc_and_read_only_enforcing_state(self):
         te = TE.read_text(encoding="ascii")
         self.assertIn("policy_module(lmr365_tpm_signer, 1.0.0)", te)
         self.assertIn("init_daemon_domain(lmr365_tpm_signer_t, lmr365_tpm_signer_exec_t)", te)
         self.assertIn("dev_rw_tpm(lmr365_tpm_signer_t)", te)
         self.assertEqual(re.findall(r"^allow postfix_\S+.*$", te, re.M),
             ["allow postfix_pipe_t lmr365_tpm_signer_t:unix_stream_socket connectto;"])
+        self.assertEqual(re.findall(r"^\w+\(postfix_pipe_t(?:,.*?)?\)$", te, re.M),
+                         ["selinux_get_enforce_mode(postfix_pipe_t)"])
+        self.assertNotRegex(te, r"(?m)^\s*(?:allow|allowxperm)\s+postfix_pipe_t\s+.*(?:tpm_device_t|:security\s+.*setenforce)")
         for forbidden in ("permissive ", "unconfined_service_t", "dev_rw_tpm(postfix",
+
                           "corenet_", "tcp_socket", "udp_socket"):
             self.assertNotIn(forbidden, te)
         self.assertEqual(FC.read_text(encoding="ascii").splitlines(), [

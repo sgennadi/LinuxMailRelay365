@@ -28,6 +28,11 @@ allow lmr365_tpm_signer_t self:file read_file_perms;
 allow lmr365_tpm_signer_t self:lnk_file read_lnk_file_perms;
 allow postfix_pipe_t lmr365_tpm_signer_t:unix_stream_socket connectto;
 
+# The confined client independently refuses non-Enforcing hosts. Use the
+# standard read-only SELinux interface, never setenforce or TPM access.
+# Scope: SELinux state files of type security_t (not a pathname-only ACL).
+selinux_get_enforce_mode(postfix_pipe_t)
+
 allow lmr365_tpm_signer_t postfix_etc_t:dir search_dir_perms;
 allow lmr365_tpm_signer_t postfix_etc_t:file read_file_perms;
 libs_use_ld_so(lmr365_tpm_signer_t)

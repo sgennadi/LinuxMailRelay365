@@ -414,6 +414,8 @@ BROKER_INSTALL
             done
             if test "${LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE:-false}" = true; then
                 for expected in \
+                    'LMR365_BROKER_CUTOVER_POLICY=read_enforcing_no_tpm_or_setenforce' \
+                    'LMR365_BROKER_CUTOVER_ENFORCE_NAMESPACE=visible_to_root' \
                     'LMR365_BROKER_CUTOVER_REVIEW=verified' \
                     'LMR365_BROKER_CUTOVER_APPLY=exact_client_and_master' \
                     'LMR365_BROKER_CUTOVER_IPC=confined_local_ps256' \

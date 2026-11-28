@@ -32,7 +32,9 @@ class NativeBrokerInstallContractTests(unittest.TestCase):
         fixture = (ROOT / "tests/rocky_vm_primary_broker_cutover.py").read_text()
         self.assertIn("LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE: " +
                       "${{ github.ref_name == 'feature/primary-tpm-broker-native-cutover' }}", workflow)
-        for marker in ("REVIEW=verified", "APPLY=exact_client_and_master",
+        for marker in ("POLICY=read_enforcing_no_tpm_or_setenforce",
+                       "ENFORCE_NAMESPACE=visible_to_root",
+                       "REVIEW=verified", "APPLY=exact_client_and_master",
                        "IPC=confined_local_ps256", "QUEUE=correlated_and_empty",
                        "ROLLBACK=exact_route_and_client", "BASELINE=restored",
                        "CLOUD_TESTED=no"):
@@ -43,7 +45,10 @@ class NativeBrokerInstallContractTests(unittest.TestCase):
         self.assertIn("core.apply(approval, C.APPLY)", fixture)
         self.assertIn("core.restore(approval, C.RESTORE)", fixture)
         self.assertIn("F.disposable()", fixture)
-        self.assertNotIn("setenforce", fixture)
+        self.assertIn('not rules("security_t", "security", "setenforce")', fixture)
+        self.assertIn('not rules("tpm_device_t", "chr_file", perm)', fixture)
+        self.assertNotIn('"/usr/sbin/setenforce"', fixture)
+        self.assertNotIn('"/usr/bin/setenforce"', fixture)
 
 
 if __name__ == "__main__":
