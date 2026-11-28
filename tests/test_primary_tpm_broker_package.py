@@ -11,6 +11,7 @@ from pathlib import Path
 import tarfile
 import tempfile
 import unittest
+from types import SimpleNamespace
 
 ROOT=Path(__file__).resolve().parents[1]
 spec=importlib.util.spec_from_file_location("builder",str(ROOT/"linux/build-primary-tpm-broker-package.py"))
@@ -188,6 +189,54 @@ class CandidatePackageTests(unittest.TestCase):
                         "--nonce","b"*64,"--stage-embedded-candidate"]), \
              contextlib.redirect_stderr(io.StringIO()):
             self.assertEqual(V.main(),1)
+
+    def test_managed_review_requires_verified_package_and_fixed_readonly_request(self):
+        with tempfile.TemporaryDirectory() as d:
+            parent=Path(d)
+            target=parent/V.ROOT.name
+            data=B.payloads(ROOT/"linux")
+            expected=V.sha(V.canonical(V.make_manifest(data)))
+            parent.chmod(0o755)
+            fd=os.open(d,V.DIR_FLAGS)
+            try:
+                V.stage(fd,data,expected,os.getuid(),os.getgid())
+            finally:
+                os.close(fd)
+            fd=os.open(str(target),V.DIR_FLAGS)
+            try:
+                # The native wrapper uses root ownership. Adapt only the
+                # verifier's owner args for an ordinary unprivileged test.
+                real_verify=V.verify
+                def local_verify(handle,sha):
+                    return real_verify(handle,sha,os.getuid(),os.getgid())
+                nonce="a"*64
+                receipt={"version":1,"nonce":nonce,"action":"review","state":"maintenance_reviewed",
+                    "maintenance":"b"*64,"approval":None,"journal":None,"uid":None,"gid":None,
+                    "journal_written":False,"system_state_verified":False,"kernel_exclusion_proven":False,
+                    "production_ready":False,"cloud_delivery_verified":False,
+                    "physical_tpm_verified":False,"automatic_retry":False}
+                requests=[]
+                def run(args,**kw):
+                    self.assertEqual(args,["/usr/bin/python3","-I","-B",
+                        str(target/"manage-primary-tpm-broker-candidate.py"),"--experimental-managed-json"])
+                    requests.append(json.loads(kw["input"]))
+                    return SimpleNamespace(stdout=V.canonical(receipt))
+                with patch.object(V,"ROOT",target),patch.object(V,"verify",side_effect=local_verify):
+                    output=V.managed_review(fd,expected,nonce,run)
+                    self.assertEqual(output["manifest_sha256"],expected)
+                    self.assertEqual(output["managed_review"],receipt)
+                    self.assertEqual(requests,[{"version":1,"nonce":nonce,"action":"review",
+                        "maintenance":None,"approval":None,"maintenance_confirmation":None,
+                        "confirmation":None,"uid":None,"gid":None}])
+                    receipt["journal_written"]=True
+                    with self.assertRaisesRegex(ValueError,"candidate_review_receipt"):
+                        V.managed_review(fd,expected,nonce,run)
+                    count=len(requests)
+                    with self.assertRaisesRegex(ValueError,"manifest_digest"):
+                        V.managed_review(fd,"0"*64,nonce,run)
+                    self.assertEqual(len(requests),count)
+            finally:
+                os.close(fd)
 
 
 if __name__=="__main__":

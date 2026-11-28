@@ -18,6 +18,7 @@ import os
 from pathlib import Path
 import re
 import stat
+import subprocess
 import sys
 import uuid
 
@@ -369,6 +370,51 @@ def staging_parent():
         os.close(root)
 
 
+def managed_review(fd, expected, nonce, runner=subprocess.run):
+    """Invoke only the fixed read-only review after independent verification.
+
+    Both observations must match the same root-owned bundle. This does not
+    exclude noncooperating root administrators from changing trusted code.
+    Never dispatch prepare/apply/rollback through this entrypoint.
+    """
+    need(type(nonce) is str and re.fullmatch(r"[a-f0-9]{64}", nonce),
+         "candidate_package_nonce")
+    before = verify(fd, expected)
+    anchor = stamp(os.fstat(fd))
+    def check_path():
+        need(stamp(os.stat(str(ROOT), follow_symlinks=False)) == anchor and
+             stamp(os.fstat(fd)) == anchor, "candidate_review_package_changed")
+    check_path()
+    request = {"version":1,"nonce":nonce,"action":"review","maintenance":None,
+               "approval":None,"maintenance_confirmation":None,
+               "confirmation":None,"uid":None,"gid":None}
+    result = runner(["/usr/bin/python3","-I","-B",
+                     str(ROOT/"manage-primary-tpm-broker-candidate.py"),
+                     "--experimental-managed-json"],
+                    input=canonical(request), stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, timeout=120, check=True,
+                    cwd="/", env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C"})
+    check_path()
+    need(verify(fd, expected) == before, "candidate_review_package_changed")
+    check_path()
+    need(type(result.stdout) is bytes and 0 < len(result.stdout) <= 4096,
+         "candidate_review_receipt_size")
+    value = json.loads(result.stdout.decode("ascii"), object_pairs_hook=unique)
+    flags = ("journal_written","system_state_verified","kernel_exclusion_proven",
+             "production_ready","cloud_delivery_verified","physical_tpm_verified",
+             "automatic_retry")
+    need(type(value) is dict and set(value) ==
+         {"version","nonce","action","state","maintenance","approval","journal","uid","gid"} | set(flags)
+         and type(value["version"]) is int and value["version"] == 1
+         and value["nonce"] == nonce and value["action"] == "review"
+         and value["state"] == "maintenance_reviewed"
+         and type(value["maintenance"]) is str and re.fullmatch(r"[a-f0-9]{64}",value["maintenance"])
+         and all(value[key] is None for key in ("approval","journal","uid","gid"))
+         and all(value[key] is False for key in flags), "candidate_review_receipt")
+    return {"schema":1,"nonce":nonce,"manifest_sha256":expected,
+            "managed_review":value}
+
+
 @contextmanager
 def trusted_root():
     need(os.geteuid()==os.getegid()==0,"candidate_package_root_required")
@@ -389,7 +435,9 @@ def main():
     parser = argparse.ArgumentParser(description="Read-only experimental package verification")
     parser.add_argument("--expected-manifest-sha",required=True)
     parser.add_argument("--nonce")
-    parser.add_argument("--stage-embedded-candidate", action="store_true")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--stage-embedded-candidate", action="store_true")
+    modes.add_argument("--review-managed-candidate", action="store_true")
     parser.add_argument("--confirm")
     args = parser.parse_args()
     try:
@@ -405,12 +453,18 @@ def main():
         else:
             need(args.confirm is None, "candidate_package_unexpected_confirmation")
             with trusted_root() as fd:
-                result = verify(fd,args.expected_manifest_sha)
+                if args.review_managed_candidate:
+                    need(os.geteuid() == os.getegid() == 0 and sys.flags.isolated and
+                         sys.dont_write_bytecode and args.nonce is not None,
+                         "candidate_review_root_required")
+                    result = managed_review(fd,args.expected_manifest_sha,args.nonce)
+                else:
+                    result = verify(fd,args.expected_manifest_sha)
         if args.nonce is not None:
             result["nonce"] = args.nonce
         print(canonical(result).decode("ascii"))
         return 0
-    except (OSError,ValueError,TypeError,KeyError,UnicodeError,OverflowError,RecursionError,binascii.Error):
+    except (OSError,ValueError,TypeError,KeyError,UnicodeError,OverflowError,RecursionError,binascii.Error,subprocess.SubprocessError):
         sys.stderr.write("candidate_package_unverified_or_stage_outcome_unknown\n")
         return 1
 

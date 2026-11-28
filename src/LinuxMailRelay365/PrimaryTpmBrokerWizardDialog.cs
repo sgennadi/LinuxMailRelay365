@@ -6,7 +6,8 @@ namespace LinuxMailRelay365;
 internal sealed class PrimaryTpmBrokerWizardDialog : Form
 {
     internal PrimaryTpmBrokerWizardDialog(string host, Size initial, Size minimum,
-        Func<Task<PrimaryTpmBrokerInventory>> discover, Func<Task<string>> checkPackage, Action guard,
+        Func<Task<PrimaryTpmBrokerInventory>> discover, Func<Task<string>> checkPackage,
+        Func<Task<string>> stagePackage, Func<Task<PrimaryTpmBrokerManagedReceipt>> reviewMaintenance, Action guard,
         Func<string,string,string,string> tr)
     {
         Text=tr("TPM Broker | Мастер установки и восстановления",
@@ -32,11 +33,13 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         var bar=new FlowLayoutPanel { Dock=DockStyle.Fill, AutoSize=true,WrapContents=true };
         var refresh=UiTheme.Action(tr("Проверить сервер","Inspect server","בדיקת שרת"),true,"check");
         var package=UiTheme.Action(tr("Проверить пакет","Verify package","אימות חבילה"));
+        var stage=UiTheme.Action(tr("Deploy (Preview)","Deploy (Preview)","פריסה (ניסיונית)"));
+        var maintenance=UiTheme.Action(tr("Проверить обслуживание","Maintenance review","בדיקת תחזוקה"));
         var back=UiTheme.Action(tr("Назад","Back","חזרה"));
         var next=UiTheme.Action(tr("Далее","Next","הבא"),true);
         var copy=UiTheme.Action(tr("Копировать отчёт","Copy report","העתקת דוח"));
         var close=UiTheme.Action(tr("Закрыть","Close","סגירה"));
-        bar.Controls.AddRange([refresh,package,back,next,copy,close]);
+        bar.Controls.AddRange([refresh,package,stage,maintenance,back,next,copy,close]);
         layout.Controls.Add(heading,0,0);layout.Controls.Add(endpoint,0,1);
         layout.Controls.Add(status,0,2);layout.Controls.Add(body,0,3);layout.Controls.Add(bar,0,4);
         Controls.Add(layout);
@@ -45,7 +48,8 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         int page=0;
         bool busy=false, failed=false;
         DateTimeOffset observed=default;
-        string? packageReport=null;
+        string? packageReport=null, maintenanceReport=null;
+        bool packageVerified=false, stageUnknown=false;
         string NL=Environment.NewLine;
 
         (string title,string guidance) Guidance(PrimaryTpmBrokerWizardPath path) => path switch
@@ -100,15 +104,20 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
                    "Inventory is incomplete, unsupported or conflicting. Reinspect and review the host before planning changes.",
                    "המצב חלקי, לא נתמך או סותר. יש לבדוק את השרת שוב לפני תכנון שינויים."))
         };
-        string PackageReport()=>packageReport ?? tr("Пакет ещё не проверен.","Package not checked.","החבילה טרם אומתה.");
+        string PackageReport()=>(packageReport ?? tr("Пакет ещё не проверен.","Package not checked.","החבילה טרם אומתה."))+
+            (maintenanceReport is null ? "" : NL+NL+maintenanceReport);
+        void InvalidateReports()
+        {
+            packageReport=null;maintenanceReport=null;packageVerified=false;
+        }
         string Summary(PrimaryTpmBrokerInventory i)
         {
             var g=Guidance(PrimaryTpmBrokerWizardPlan.Recommend(i));
             return host+NL+observed.ToString("u")+NL+NL+g.title+NL+g.guidance+NL+NL+
                 i.Report+NL+NL+PackageReport()+NL+NL+tr(
-                    "Только диагностика. Отчёт не является разрешением. Производственные Install / Apply / Rollback не подключены.",
-                    "Read-only. This report is not an approval. Production Install / Apply / Rollback are not connected.",
-                    "קריאה בלבד. הדוח אינו אישור. פעולות התקנה, החלה ושחזור בייצור אינן מחוברות.");
+                    "Deploy размещает только экспериментальные файлы. Отчёт не является разрешением. Install / Apply / Rollback не подключены.",
+                    "Deploy only places experimental package files. This report is not an approval. Install / Apply / Rollback are not connected.",
+                    "פריסה מציבה קבצים ניסיוניים בלבד. הדוח אינו אישור. פעולות התקנה, החלה ושחזור אינן מחוברות.");
         }
         void Render()
         {
@@ -119,23 +128,28 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
             });
             status.Text=busy ? tr("Выполняется проверка…","Inspecting…","מתבצעת בדיקה…") :
                 failed ? tr("Проверка не подтверждена. Повторите обнаружение.","Inspection not verified. Inspect again.","הבדיקה לא אומתה. יש לבדוק שוב.") :
-                tr("Только чтение — изменения заблокированы","Read-only — changes blocked","קריאה בלבד — שינויים חסומים");
+                tr("Preview — только размещение пакета и диагностика","Preview — package placement and diagnostics only","ניסוי — פריסת חבילה ובדיקות בלבד");
             if(evidence is { } i)
             {
                 var g=Guidance(PrimaryTpmBrokerWizardPlan.Recommend(i));
                 body.Text=page==0 ? i.Report+NL+NL+PackageReport() : page==1 ? g.title+NL+NL+g.guidance+NL+NL+
                     tr("До изменений необходимы остановленный Postfix, пустые очереди, исключительное обслуживание, проверенный пакет и отдельное разрешение.",
                        "Before changes: stopped Postfix, empty queues, exclusive maintenance, verified package and separate approval are required.",
-                       "לפני שינוי נדרשים Postfix כבוי, תורים ריקים, תחזוקה בלעדית, חבילה מאומתת ואישור נפרד.") :
+                       "לפני שינוי נדרשים Postfix כבוי, תורים ריקים, תחזוקה בלעדית, חבילה מאומתת ואישור נפרד.")+NL+NL+PackageReport() :
                     Summary(i);
             }
             else body.Text=failed ?
-                tr("Нет проверенного отчёта для текущего подключения.","No verified report for the current connection.","אין דוח מאומת עבור החיבור הנוכחי.") :
+                tr("Нет проверенного отчёта для текущего подключения.","No verified report for the current connection.","אין דוח מאומת עבור החיבור הנוכחי.")+NL+NL+PackageReport() :
                 tr("Начните с проверки Linux. Ничего не будет установлено или изменено.",
                    "Inspect Linux first. Nothing will be installed or changed.",
                    "יש לבדוק תחילה את Linux. דבר לא יותקן או ישתנה.");
             refresh.Enabled=close.Enabled=!busy;
             package.Enabled=!busy && evidence is not null;
+            stage.Visible=maintenance.Visible=page==1;
+            stage.Enabled=!busy && !stageUnknown && !packageVerified && evidence is { } stageEvidence &&
+                PrimaryTpmBrokerWizardPlan.CanStageCandidate(stageEvidence);
+            maintenance.Enabled=!busy && packageVerified && evidence is { } reviewEvidence &&
+                PrimaryTpmBrokerWizardPlan.CanReviewMaintenance(reviewEvidence);
             back.Enabled=!busy && page>0;
             next.Enabled=!busy && evidence is not null && page<2;
             copy.Enabled=!busy && evidence is not null && page==2;
@@ -143,13 +157,13 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         bool CheckContext()
         {
             try { guard();return true; }
-            catch { evidence=null;packageReport=null;failed=true;page=0;Render();return false; }
+            catch { evidence=null;InvalidateReports();failed=true;page=0;Render();return false; }
         }
         refresh.Click+=async (_,_)=>{
             if(busy) return;
             // Old observations are invalidated before every request, even if
             // the new SSH request is refused or loses the connection.
-            evidence=null;packageReport=null;failed=false;page=0;busy=true;Render();
+            evidence=null;InvalidateReports();failed=false;page=0;busy=true;Render();
             try
             {
                 guard();
@@ -162,19 +176,77 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         };
         package.Click+=async (_,_)=>{
             if(busy || evidence is null || !CheckContext())return;
-            packageReport=null;busy=true;page=0;Render();
+            InvalidateReports();busy=true;page=0;Render();
             try
             {
                 guard();
                 var report=await checkPackage();
                 guard();
                 packageReport=DateTimeOffset.UtcNow.ToString("u")+NL+report;
+                packageVerified=true;stageUnknown=false;
             }
             catch
             {
                 packageReport=tr("Пакет не подтверждён. Проверьте наличие и соответствие версии. Изменений не запрашивалось.",
                     "Package not verified. Check its presence and build version. No changes requested.",
                     "החבילה לא אומתה. יש לבדוק נוכחות וגרסה. לא התבקשו שינויים.");
+                CheckContext();
+            }
+            finally {busy=false;if(!IsDisposed)Render();}
+        };
+        stage.Click+=async (_,_)=>{
+            if(busy || stageUnknown || packageVerified || evidence is not { } i ||
+                !PrimaryTpmBrokerWizardPlan.CanStageCandidate(i) || !CheckContext())return;
+            string message=host+NL+NL+"/opt/linuxmailrelay365/primary-tpm-broker-candidate"+NL+NL+tr(
+                "Разместить экспериментальный неподписанный пакет из этого приложения? Существующие файлы не заменяются. Установка Broker и изменение служб не выполняются.",
+                "Place the experimental unsigned package from this application? Existing files will not be replaced. Broker installation and service changes are not requested.",
+                "לפרוס את החבילה הניסיונית הלא חתומה מיישום זה? קבצים קיימים לא יוחלפו. לא תבוצע התקנת Broker או שינוי שירותים.");
+            if(MessageBox.Show(this,message,Text,MessageBoxButtons.YesNo,MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
+            if(!CheckContext())return;
+            InvalidateReports();busy=true;stageUnknown=true;page=1;Render();
+            try
+            {
+                guard();
+                string result=await stagePackage();
+                guard();
+                var current=await discover();
+                guard();
+                var report=await checkPackage();
+                guard();
+                evidence=current;observed=DateTimeOffset.UtcNow;packageVerified=true;stageUnknown=false;
+                packageReport=result+NL+observed.ToString("u")+NL+report;
+            }
+            catch
+            {
+                evidence=null;failed=true;page=0;
+                InvalidateReports();
+                packageReport=tr("Размещение не подтверждено. Проверьте сервер и пакет; автоматического повтора нет.",
+                    "Placement not verified. Reinspect server and package; no automatic retry.",
+                    "הפריסה לא אומתה. יש לבדוק את השרת והחבילה; אין ניסיון חוזר אוטומטי.");
+            }
+            finally {busy=false;if(!IsDisposed)Render();}
+        };
+        maintenance.Click+=async (_,_)=>{
+            if(busy || !packageVerified || evidence is not { } i ||
+                !PrimaryTpmBrokerWizardPlan.CanReviewMaintenance(i) || !CheckContext())return;
+            maintenanceReport=null;busy=true;Render();
+            try
+            {
+                guard();
+                var receipt=await reviewMaintenance();
+                guard();
+                maintenanceReport=DateTimeOffset.UtcNow.ToString("u")+NL+"Maintenance SHA-256: "+receipt.Maintenance+NL+
+                    tr("Состояние обслуживания проверено. Требуется отдельное административное окно; это не разрешение на установку.",
+                       "Maintenance observed. An independent administrative maintenance window is required; this is not installation approval.",
+                       "מצב התחזוקה נבדק. נדרש חלון תחזוקה נפרד; זה אינו אישור התקנה.");
+            }
+            catch
+            {
+                InvalidateReports();
+                maintenanceReport=tr("Проверка обслуживания не подтверждена. Проверьте пакет и сервер снова.",
+                    "Maintenance not verified. Inspect package and server again.",
+                    "התחזוקה לא אומתה. יש לבדוק שוב את החבילה והשרת.");
                 CheckContext();
             }
             finally {busy=false;if(!IsDisposed)Render();}

@@ -121,7 +121,7 @@ internal static class PrimaryTpmBrokerPackageClient
         return new(expected,assets.Count,script);
     }
 
-    // Deliberately not dispatched by the GUI until staging/native acceptance.
+    // Experimental first placement only; no service or installer call.
     // The only payload is this application's fixed embedded asset set.
     internal static PrimaryTpmBrokerPackageCheck BuildStage(string nonce,string confirmation)
     {
@@ -137,6 +137,30 @@ internal static class PrimaryTpmBrokerPackageClient
             " --nonce="+nonce+" --stage-embedded-candidate --confirm="+StageConfirmation+
             " <<'"+Boundary+"'\nEMBEDDED_PAYLOAD = '"+encoded+"'\n"+verifier+"\n"+Boundary+"\n";
         return new(expected,assets.Count,script);
+    }
+
+    internal static PrimaryTpmBrokerPackageCheck BuildReview(PrimaryTpmBrokerManagedRequest request)
+    {
+        Need(request.Valid() && request.Action=="review");
+        var verified=Build(request.Nonce);
+        string anchor=" <<'"+Boundary+"'";
+        Need(verified.Script.Contains(anchor,StringComparison.Ordinal));
+        return verified with {Script=verified.Script.Replace(anchor,
+            " --review-managed-candidate"+anchor,StringComparison.Ordinal)};
+    }
+
+    internal static PrimaryTpmBrokerManagedReceipt ParseReview(string raw,PrimaryTpmBrokerManagedRequest request,
+        PrimaryTpmBrokerPackageCheck expected)
+    {
+        Need(request.Valid() && request.Action=="review");
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        PrimaryMailboxDeliveryClient.Exact(root,"schema","nonce","manifest_sha256","managed_review");
+        Need(root.GetProperty("schema").GetInt32()==1 &&
+            PrimaryMailboxDeliveryClient.Read(root,"nonce")==request.Nonce &&
+            PrimaryMailboxOfflineClient.IsSha(expected.ManifestSha) &&
+            PrimaryMailboxDeliveryClient.Read(root,"manifest_sha256")==expected.ManifestSha);
+        return PrimaryTpmBrokerManagedClient.Parse(root.GetProperty("managed_review").GetRawText(),request);
     }
 
     internal static string DescribeStage(string raw,string nonce,PrimaryTpmBrokerPackageCheck expected)
@@ -217,6 +241,18 @@ internal static class PrimaryTpmBrokerPackageClient
         {
             try{DescribeStage(bad,nonce,staged);return false;}catch(InvalidDataException){}
         }
+        var request=new PrimaryTpmBrokerManagedRequest("review",nonce,null,null,null,null,null,null);
+        var review=BuildReview(request);
+        if(review.ManifestSha!=expected.ManifestSha || !review.Script.Contains("--review-managed-candidate",StringComparison.Ordinal))return false;
+        var managed=new {version=1,nonce,action="review",state="maintenance_reviewed",
+            maintenance=new string('b',64),approval=(string?)null,journal=(string?)null,uid=(int?)null,gid=(int?)null,
+            journal_written=false,system_state_verified=false,kernel_exclusion_proven=false,
+            production_ready=false,cloud_delivery_verified=false,physical_tpm_verified=false,automatic_retry=false};
+        string reviewed=JsonSerializer.Serialize(new {schema=1,nonce,manifest_sha256=review.ManifestSha,managed_review=managed});
+        if(ParseReview(reviewed,request,review).Maintenance!=new string('b',64))return false;
+        try{ParseReview(reviewed.Replace("\"journal_written\":false","\"journal_written\":true"),request,review);return false;}
+        catch(InvalidDataException){}
+        try{BuildReview(request with {Action="apply"});return false;}catch(InvalidDataException){}
         return true;
     }
 }

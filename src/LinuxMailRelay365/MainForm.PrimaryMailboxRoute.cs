@@ -75,12 +75,49 @@ internal sealed partial class MainForm
             WriteLine("TPM Broker candidate package integrity checked; no changes.");
             return report;
         }
+        async Task<string> StagePackage()
+        {
+            Guard();
+            var current=await Discover();
+            if(!PrimaryTpmBrokerWizardPlan.CanStageCandidate(current))
+                throw new InvalidOperationException("Fresh inventory does not permit first candidate placement.");
+            Guard();
+            string nonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+            var expected=PrimaryTpmBrokerPackageClient.BuildStage(nonce,PrimaryTpmBrokerPackageClient.StageConfirmation);
+            var result=endpoint.Username=="root"
+                ? await SshRemote.ExecuteAsync(endpoint,"bash -s",expected.Script,TimeSpan.FromMinutes(4))
+                : await SshRemote.RunRootScriptAsync(endpoint,expected.Script,TimeSpan.FromMinutes(4));
+            Guard();
+            if(result.ExitCode!=0)throw new InvalidDataException("Candidate placement refused or outcome unknown; inspect before retry.");
+            string state=PrimaryTpmBrokerPackageClient.DescribeStage(result.StdOut,nonce,expected);
+            WriteLine("Experimental candidate package placement: "+state+"; installer not invoked.");
+            return state;
+        }
+        async Task<PrimaryTpmBrokerManagedReceipt> ReviewMaintenance()
+        {
+            Guard();
+            var current=await Discover();
+            if(!PrimaryTpmBrokerWizardPlan.CanReviewMaintenance(current))
+                throw new InvalidOperationException("Fresh inventory does not permit maintenance review.");
+            Guard();
+            string nonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+            var request=new PrimaryTpmBrokerManagedRequest("review",nonce,null,null,null,null,null,null);
+            var expected=PrimaryTpmBrokerPackageClient.BuildReview(request);
+            var result=endpoint.Username=="root"
+                ? await SshRemote.ExecuteAsync(endpoint,"bash -s",expected.Script,TimeSpan.FromMinutes(3))
+                : await SshRemote.RunRootScriptAsync(endpoint,expected.Script,TimeSpan.FromMinutes(3));
+            Guard();
+            if(result.ExitCode!=0)throw new InvalidDataException("Maintenance review not verified.");
+            var receipt=PrimaryTpmBrokerPackageClient.ParseReview(result.StdOut,request,expected);
+            WriteLine("TPM Broker maintenance reviewed; no journal or service change requested.");
+            return receipt;
+        }
         var area=Screen.FromControl(this).WorkingArea.Size;
         using var dialog=new PrimaryTpmBrokerWizardDialog(
             endpoint.Username+"@"+endpoint.Host+":"+endpoint.Port,
             PreferredDialogSize(area,DeviceDpi,760,600),
             PreferredDialogSize(area,DeviceDpi,440,360),
-            Discover,CheckPackage,Guard,(ru,en,he)=>T(ru,en,he));
+            Discover,CheckPackage,StagePackage,ReviewMaintenance,Guard,(ru,en,he)=>T(ru,en,he));
         dialog.ShowDialog(this);
         return Task.CompletedTask;
     }

@@ -59,6 +59,15 @@ internal static class PrimaryTpmBrokerWizardPlan
         return PrimaryTpmBrokerWizardPath.ReviewInstalled;
     }
 
+    // First package placement is distinct from any broker/system mutation.
+    // Existing prepared or installed journals never authorize replacement.
+    internal static bool CanStageCandidate(PrimaryTpmBrokerInventory i) =>
+        Recommend(i)==PrimaryTpmBrokerWizardPath.ReviewInstall;
+
+    internal static bool CanReviewMaintenance(PrimaryTpmBrokerInventory i) =>
+        Recommend(i) is PrimaryTpmBrokerWizardPath.ReviewInstall or
+            PrimaryTpmBrokerWizardPath.ReviewPreparedInstall or PrimaryTpmBrokerWizardPath.ReviewSameBootRollback;
+
     // This receipt describes a live observation, never a persistent approval.
     internal static bool CanMutate(PrimaryTpmBrokerInventory _) => false;
 
@@ -94,6 +103,9 @@ internal static class PrimaryTpmBrokerWizardPlan
                 Recovery="recorded_complete", Remaining=0 },PrimaryTpmBrokerWizardPath.VerifyRecordedCompletion),
             (clean with { Recovery="unverified" },PrimaryTpmBrokerWizardPath.ResolveInventory)
         };
-        return tests.All(test=>Recommend(test.Item1)==test.Item2 && !CanMutate(test.Item1));
+        return tests.All(test=>Recommend(test.Item1)==test.Item2 && !CanMutate(test.Item1) &&
+            CanStageCandidate(test.Item1)==(test.Item2==PrimaryTpmBrokerWizardPath.ReviewInstall) &&
+            CanReviewMaintenance(test.Item1)==(test.Item2 is PrimaryTpmBrokerWizardPath.ReviewInstall or
+                PrimaryTpmBrokerWizardPath.ReviewPreparedInstall or PrimaryTpmBrokerWizardPath.ReviewSameBootRollback));
     }
 }
