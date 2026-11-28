@@ -1,5 +1,6 @@
 """Read-only broker status contract; no real service calls."""
 import importlib.util
+import os
 import pathlib
 import tempfile
 import unittest
@@ -19,7 +20,9 @@ class BrokerStatusTests(unittest.TestCase):
                 return "/etc/postfix\n"
             self.assertEqual(args, ("-M", "m365xoauth2/unix"))
             return S.NEW + "\n"
-        result = S.collect("a" * 64, run, lambda *args: "present", lambda: "enforcing")
+        result = S.collect("a" * 64, run, lambda *args: "present", lambda: "enforcing",
+                           lambda: S.inventory_result())
+        self.assertEqual(result["version"], 2)
         self.assertEqual(result["service"], "active_observed")
         self.assertEqual(result["route"], "broker")
         self.assertTrue(all(result[k] is False for k in ("runtime_verified", "write_allowed",
@@ -49,6 +52,68 @@ class BrokerStatusTests(unittest.TestCase):
             S.collect("a" * 64, lambda *args: "", lambda *args: "absent", lambda: next(modes))
         with self.assertRaisesRegex(ValueError, "nonce"):
             S.collect("invalid")
+
+    def test_read_only_recovery_inventory_and_wrong_boot(self):
+        with tempfile.TemporaryDirectory() as folder:
+            root = pathlib.Path(folder)
+            old_boot = "12345678-1234-4234-8234-123456789abc"
+            current = "22345678-1234-4234-8234-123456789abc"
+            third = "32345678-1234-4234-8234-123456789abc"
+            def write(path, value=None):
+                path.write_bytes(b"" if value is None else S.canonical(value))
+                path.chmod(0o600)
+            review = {"id": "a" * 32, "boot": old_boot}
+            plan = {"preview": S.digest(review), "stages": [
+                {"name": n, "before": "b" * 64, "after": "c" * 64} for n in S.STAGES]}
+            original = {"schema": 1, "id": review["id"], "plan": plan,
+                        "approval": S.digest(plan), "phase": "installed",
+                        "completed": 7, "pending": None, "revision": 15}
+            write(root / "transaction.lock")
+            write(root / "transaction.json", original)
+            write(root / "review.json", review)
+            fd = os.open(folder, S.DIR_FLAGS)
+            try:
+                def inspect(boot):
+                    return S.read_inventory(fd, boot, os.getuid(), os.getgid())
+                self.assertEqual(inspect(current)["recovery"], "not_recorded")
+                child = root / "reboot-rollback"
+                child.mkdir(mode=0o700)
+                write(child / "transaction.lock")
+                binding = {"id": original["id"], "install_approval": original["approval"],
+                           "install_state": S.digest(original), "install_review": S.digest(review),
+                           "previous_boot": old_boot, "current_boot": current}
+                new_plan = dict(plan, preview=S.digest(binding))
+                proposal = {"binding": binding, "plan": new_plan}
+                report = {"proposal": proposal, "digest": S.digest(proposal)}
+                write(child / "proposal.json", report)
+                self.assertEqual(inspect(current)["recovery"], "proposal_only")
+                reverse = dict(original, plan=new_plan, approval=S.digest(new_plan),
+                               phase="rollback", revision=0)
+                write(child / "transaction.json", reverse)
+                self.assertEqual(inspect(current)["recovery"], "recorded_prepared")
+                self.assertEqual(inspect(third)["recovery"], "different_boot_review_required")
+                reverse.update(completed=0, phase="rolled_back", revision=15)
+                write(child / "transaction.json", reverse)
+                self.assertEqual(inspect(third)["recovery"], "recorded_complete")
+                self.assertEqual(inspect(third)["remaining"], 0)
+                self.assertEqual((root / "transaction.json").read_bytes(), S.canonical(original))
+                (child / "transaction.json").unlink()
+                (child / "transaction.json").symlink_to(root / "transaction.json")
+                with self.assertRaises(OSError):
+                    inspect(current)
+            finally:
+                os.close(fd)
+
+    def test_inventory_never_creates_missing_lock(self):
+        with tempfile.TemporaryDirectory() as folder:
+            fd = os.open(folder, S.DIR_FLAGS)
+            try:
+                with self.assertRaises(FileNotFoundError):
+                    S.read_inventory(fd, "12345678-1234-4234-8234-123456789abc",
+                                     os.getuid(), os.getgid())
+                self.assertEqual(os.listdir(folder), [])
+            finally:
+                os.close(fd)
 
 
 if __name__ == "__main__":

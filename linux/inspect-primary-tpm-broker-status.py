@@ -5,6 +5,9 @@ A running unit, expected route or existing file is NOT proof of readiness.
 Output contains fixed classifications and a caller nonce only.
 """
 import argparse
+from contextlib import contextmanager
+import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -12,6 +15,7 @@ import re
 import stat
 import subprocess
 import sys
+import uuid
 
 UNIT = "linuxmailrelay365-primary-tpm-broker.service"
 KEYS = ("LoadState", "ActiveState", "SubState", "MainPID")
@@ -115,17 +119,247 @@ def route_state(run):
     except (OSError, ValueError, subprocess.SubprocessError):
         return "unverified"
 
+# Reserved diagnostic location for a future production journal. Never create
+# it, search other locations, or treat absence here as proof of no journal.
+JOURNAL = Path("/var/lib/linuxmailrelay365-primary-tpm-broker-recovery")
+STAGES = ("account", "runtime", "policy", "device", "udev_rule", "unit", "activation")
+DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
+READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 
-def collect(nonce, run=command, sampler=file_state, mode_reader=mode):
+
+def digest(value):
+    return hashlib.sha256(canonical(value)).hexdigest()
+
+
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=True).encode("ascii")
+
+
+def unique(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate")
+        result[key] = value
+    return result
+
+
+def sha(value):
+    return type(value) is str and re.fullmatch(r"[a-f0-9]{64}", value) is not None
+
+
+def boot(value):
+    if type(value) is not str or str(uuid.UUID(value)) != value:
+        raise ValueError("boot")
+    return value
+
+
+def stamp(st):
+    return (st.st_dev, st.st_ino, st.st_mode, st.st_uid, st.st_gid,
+            st.st_nlink, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def private(st, owner, group):
+    if (not stat.S_ISREG(st.st_mode) or st.st_uid != owner or st.st_gid != group or
+            st.st_nlink != 1 or stat.S_IMODE(st.st_mode) != 0o600):
+        raise ValueError("private_file")
+
+
+@contextmanager
+def read_lock(fd, owner, group):
+    # Never create or acquire a write lock; existing journal writers use flock.
+    handle = os.open("transaction.lock", READ_FLAGS, dir_fd=fd)
+    try:
+        info = os.fstat(handle)
+        private(info, owner, group)
+        if info.st_size:
+            raise ValueError("lock_size")
+        fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        if stamp(os.stat("transaction.lock", dir_fd=fd, follow_symlinks=False)) != stamp(info):
+            raise ValueError("lock_changed")
+        yield
+        if stamp(os.stat("transaction.lock", dir_fd=fd, follow_symlinks=False)) != stamp(info):
+            raise ValueError("lock_changed")
+    finally:
+        os.close(handle)
+
+
+def read_record(fd, name, maximum, owner, group):
+    handle = os.open(name, READ_FLAGS, dir_fd=fd)
+    with os.fdopen(handle, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        private(info, owner, group)
+        if not 0 < info.st_size <= maximum:
+            raise ValueError("record_size")
+        raw = stream.read(maximum + 1)
+        if (len(raw) != info.st_size or stamp(os.fstat(stream.fileno())) != stamp(info) or
+                stamp(os.stat(name, dir_fd=fd, follow_symlinks=False)) != stamp(info)):
+            raise ValueError("record_changed")
+    value = json.loads(raw.decode("ascii"), object_pairs_hook=unique)
+    if raw != canonical(value):
+        raise ValueError("record_noncanonical")
+    return value
+
+
+def state_record(value):
+    keys = {"schema", "id", "plan", "approval", "phase", "completed", "pending", "revision"}
+    if (type(value) is not dict or set(value) != keys or type(value["schema"]) is not int or
+            value["schema"] != 1 or type(value["id"]) is not str or
+            not re.fullmatch(r"[a-f0-9]{32}", value["id"]) or
+            type(value["revision"]) is not int or not 0 <= value["revision"] <= 10000):
+        raise ValueError("state")
+    plan = value["plan"]
+    if (type(plan) is not dict or set(plan) != {"preview", "stages"} or
+            not sha(plan["preview"]) or type(plan["stages"]) is not list or
+            len(plan["stages"]) != len(STAGES) or value["approval"] != digest(plan)):
+        raise ValueError("plan")
+    for name, step in zip(STAGES, plan["stages"]):
+        if (type(step) is not dict or set(step) != {"name", "before", "after"} or
+                step["name"] != name or not sha(step["before"]) or not sha(step["after"]) or
+                step["before"] == step["after"]):
+            raise ValueError("stage")
+    phase, count, pending = value["phase"], value["completed"], value["pending"]
+    if (phase not in ("install", "installed", "rollback", "rolled_back") or
+            type(count) is not int or not 0 <= count <= len(STAGES)):
+        raise ValueError("phase")
+    if pending is not None:
+        if phase == "install" and count < len(STAGES):
+            expected = {"name": STAGES[count], "direction": "install"}
+        elif phase == "rollback" and count > 0:
+            expected = {"name": STAGES[count - 1], "direction": "rollback"}
+        else:
+            raise ValueError("intent")
+        if pending != expected:
+            raise ValueError("intent")
+    if ((phase == "installed" and (count != len(STAGES) or pending is not None)) or
+            (phase == "rolled_back" and (count != 0 or pending is not None))):
+        raise ValueError("final")
+    return value
+
+
+def inventory_result(install="unverified", relation="unknown", recovery="unverified", remaining=None):
+    return {"install": install, "boot_relation": relation, "recovery": recovery,
+            "remaining": remaining}
+
+
+def directory(fd, owner, group):
+    info = os.fstat(fd)
+    if (not stat.S_ISDIR(info.st_mode) or info.st_uid != owner or info.st_gid != group or
+            stat.S_IMODE(info.st_mode) != 0o700):
+        raise ValueError("private_directory")
+    return (info.st_dev, info.st_ino, info.st_uid, info.st_gid, info.st_mode)
+
+
+def read_inventory(fd, current_boot, owner=0, group=0):
+    # Structural consistency of recorded state, not native TPM/SELinux or
+    # rollback approval. Never emit IDs, hashes, file content or boot IDs.
+    anchor = directory(fd, owner, group)
+    with read_lock(fd, owner, group):
+        original = state_record(read_record(fd, "transaction.json", 32768, owner, group))
+        review = read_record(fd, "review.json", 2 * 1024 * 1024, owner, group)
+        if (type(review) is not dict or review.get("id") != original["id"] or
+                original["plan"]["preview"] != digest(review)):
+            raise ValueError("review")
+        relation = "same_boot" if boot(review["boot"]) == boot(current_boot) else "different_boot"
+        try:
+            child = os.open("reboot-rollback", DIR_FLAGS, dir_fd=fd)
+        except FileNotFoundError:
+            result = inventory_result(original["phase"], relation, "not_recorded")
+        else:
+            try:
+                child_anchor = directory(child, owner, group)
+                with read_lock(child, owner, group):
+                    if not set(os.listdir(child)) <= {"transaction.lock", "proposal.json", "transaction.json"}:
+                        raise ValueError("recovery_artifacts")
+                    report = read_record(child, "proposal.json", 32768, owner, group)
+                    if type(report) is not dict or set(report) != {"proposal", "digest"}:
+                        raise ValueError("proposal")
+                    proposal = report["proposal"]
+                    binding = proposal["binding"]
+                    if (original["phase"] != "installed" or report["digest"] != digest(proposal) or
+                            binding["id"] != original["id"] or
+                            binding["install_approval"] != original["approval"] or
+                            binding["install_state"] != digest(original) or
+                            binding["install_review"] != digest(review) or
+                            binding["previous_boot"] != review["boot"] or
+                            boot(binding["current_boot"]) == review["boot"] or
+                            proposal["plan"]["preview"] != digest(binding)):
+                        raise ValueError("proposal_binding")
+                    try:
+                        reverse = state_record(read_record(child, "transaction.json", 32768, owner, group))
+                    except FileNotFoundError:
+                        result = inventory_result(original["phase"], relation, "proposal_only")
+                    else:
+                        if (reverse["phase"] not in ("rollback", "rolled_back") or
+                                reverse["id"] != original["id"] or reverse["plan"] != proposal["plan"]):
+                            raise ValueError("reverse")
+                        if reverse["phase"] == "rolled_back":
+                            label = "recorded_complete"
+                        elif binding["current_boot"] != current_boot:
+                            label = "different_boot_review_required"
+                        elif reverse["pending"] is not None:
+                            label = "recorded_pending"
+                        elif reverse["completed"] == len(STAGES):
+                            label = "recorded_prepared"
+                        else:
+                            label = "recorded_in_progress"
+                        result = inventory_result(original["phase"], relation, label, reverse["completed"])
+                current = os.stat("reboot-rollback", dir_fd=fd, follow_symlinks=False)
+                if directory(child, owner, group) != child_anchor or (current.st_dev, current.st_ino) != child_anchor[:2]:
+                    raise ValueError("child_changed")
+            finally:
+                os.close(child)
+        if directory(fd, owner, group) != anchor:
+            raise ValueError("directory_changed")
+        return result
+
+
+def recovery_inventory():
+    try:
+        # All parents must be real, trusted directories; no arbitrary paths
+        # from the caller or symlink following. Only the final path may be absent.
+        fd = os.open("/", DIR_FLAGS)
+        try:
+            for part in JOURNAL.parts[1:-1]:
+                next_fd = os.open(part, DIR_FLAGS, dir_fd=fd)
+                os.close(fd)
+                fd = next_fd
+                info = os.fstat(fd)
+                if info.st_uid != 0 or info.st_mode & 0o6022:
+                    raise ValueError("parent")
+            try:
+                journal = os.open(JOURNAL.name, DIR_FLAGS, dir_fd=fd)
+            except FileNotFoundError:
+                return inventory_result("not_at_reserved_path", "unknown", "not_at_reserved_path")
+            try:
+                current_boot = boot(Path("/proc/sys/kernel/random/boot_id").read_text().strip())
+                result = read_inventory(journal, current_boot)
+                current = os.stat(JOURNAL.name, dir_fd=fd, follow_symlinks=False)
+                info = os.fstat(journal)
+                if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
+                    raise ValueError("journal_changed")
+                return result
+            finally:
+                os.close(journal)
+        finally:
+            os.close(fd)
+    except (OSError, ValueError, KeyError, TypeError, AttributeError, OverflowError, RecursionError):
+        return inventory_result()
+
+
+def collect(nonce, run=command, sampler=file_state, mode_reader=mode,
+            recovery_reader=recovery_inventory):
     if type(nonce) is not str or not re.fullmatch(r"[a-f0-9]{64}", nonce):
         raise ValueError("nonce")
     def sample():
         return {"mode": mode_reader(), "service": service_state(run), "route": route_state(run),
-                "files": {key: sampler(*value) for key, value in FILES.items()}}
+                "files": {key: sampler(*value) for key, value in FILES.items()},
+                "recovery": recovery_reader()}
     observed = sample()
     if sample() != observed:
         raise ValueError("observation_changed")
-    return dict(observed, version=1, nonce=nonce, runtime_verified=False,
+    return dict(observed, version=2, nonce=nonce, runtime_verified=False,
                 write_allowed=False, changes_applied=False, mail_sent=False,
                 network_attempted=False)
 
