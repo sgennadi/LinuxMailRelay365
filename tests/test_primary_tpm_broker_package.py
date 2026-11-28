@@ -238,6 +238,32 @@ class CandidatePackageTests(unittest.TestCase):
             finally:
                 os.close(fd)
 
+    def test_prepared_review_receipt_requires_exact_reverse_independent_plan(self):
+        nonce="a"*64
+        expected="b"*64
+        plan={"preview":"c"*64,"stages":[{"name":n,"before":"d"*64,"after":"e"*64}
+              for n in V.PLAN_STAGES]}
+        receipt={"version":1,"nonce":nonce,"state":"prepared_plan_verified",
+            "maintenance":"f"*64,"approval":V.sha(V.canonical(plan)),"plan":plan,
+            "uid":850,"gid":851,"baseline_gid":0,"baseline_mode":0o600,
+            "target_mode":0o660,"policy_sha":"b"*64,"native_baseline_verified":True,
+            "operator_exclusion_required":True,"journal_written":False,
+            "changes_applied":False,"production_ready":False}
+        with patch.object(V,"invoke_readonly",return_value=receipt) as invoke:
+            result=V.prepared_review(1,expected,nonce)
+            self.assertEqual(result["prepared_review"],receipt)
+            self.assertEqual(invoke.call_args[0][:4],(1,expected,nonce,True))
+            for field,bad in (("approval","0"*64),("journal_written",True),
+                              ("target_mode",0o666),("native_baseline_verified",False)):
+                old=receipt[field]
+                receipt[field]=bad
+                with self.assertRaises(ValueError):
+                    V.prepared_review(1,expected,nonce)
+                receipt[field]=old
+            plan["stages"].reverse()
+            with self.assertRaises(ValueError):
+                V.prepared_review(1,expected,nonce)
+
 
 if __name__=="__main__":
     unittest.main()

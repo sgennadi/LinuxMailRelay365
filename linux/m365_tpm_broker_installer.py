@@ -6,6 +6,8 @@ must obtain a fresh maintenance receipt and explicitly approve each action.
 Never replace an existing journal or silently finish a partial transaction.
 """
 from contextlib import contextmanager
+import fcntl
+import json
 import os
 from pathlib import Path
 
@@ -72,6 +74,125 @@ def save_binding(record, expected):
                           os.getegid(), 0o600)
     os.fsync(record.fd)
     verify_binding(record, expected)
+
+
+class PreparedReader:
+    """Existing journal only, shared nonblocking lock; never create a file."""
+    def __init__(self, fd, handle, owner, group, parent_check):
+        self.fd, self.handle, self.owner, self.group = fd, handle, owner, group
+        self.parent_check = parent_check
+        self.anchor = C.files.directory_id(fd, owner, group, 0o700)
+        info = os.fstat(handle)
+        T.checked_private(info, owner)
+        need(info.st_gid == group and info.st_size == 0,
+             "broker_prepared_lock_unverified")
+        self.lock_stamp = T.metadata(info)
+        self.check()
+
+    def check(self):
+        self.parent_check()
+        need(C.files.directory_id(self.fd, self.owner, self.group, 0o700) == self.anchor and
+             T.metadata(os.fstat(self.handle)) == self.lock_stamp and
+             T.metadata(os.stat(T.LOCK, dir_fd=self.fd, follow_symlinks=False)) == self.lock_stamp,
+             "broker_prepared_journal_changed")
+        need(set(os.listdir(self.fd)) == {T.LOCK, C.REVIEW, C.POLICY_PACKAGE, BINDING},
+             "broker_prepared_artifacts_unverified")
+
+
+@contextmanager
+def read_prepared(fd, parent_check, owner=0, group=0):
+    C.files.directory_id(fd, owner, group, 0o700)
+    handle = os.open(T.LOCK, C.files.READ_FLAGS, dir_fd=fd)
+    try:
+        try:
+            fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise T.Refused("broker_prepared_journal_busy") from None
+        reader = PreparedReader(fd, handle, owner, group, parent_check)
+        yield reader
+        reader.check()
+    finally:
+        os.close(handle)
+
+
+def inspect_record(record, inspector, sampler):
+    """Reconstruct the exact saved plan and observe every initial stage.
+
+    This is fresh diagnostic evidence, not an approval, a maintenance
+    session, or a guarantee of future exclusion. No adapter mutation.
+    """
+    record.check()
+    raw = C.files.read_regular(record.fd, BINDING, record.owner, record.group,
+                               0o600, MAX_BINDING)
+    binding = json.loads(raw.decode("ascii"), object_pairs_hook=T.unique)
+    need(type(binding) is dict and set(binding) ==
+         {"schema", "maintenance", "approval", "review", "policy"} and
+         type(binding["schema"]) is int and binding["schema"] == 1 and
+         all(T.sha(binding[k]) for k in ("maintenance", "approval", "review", "policy")) and
+         raw == T.canonical(binding), "broker_prepared_binding_unverified")
+    maintenance, approval = binding["maintenance"], binding["approval"]
+    need(binding_bytes(record, maintenance, approval) == raw,
+         "broker_prepared_binding_unverified")
+    review, pp = C.read_review(record)
+    a, p, d, s = C.decode_review(review)
+
+    def guard(stage=None, direction=None):
+        record.check()
+        need(stage is None and direction is None,
+             "broker_prepared_mutation_refused")
+        need(inspector.platform() == review["boot"],
+             "broker_prepared_new_boot_review_required")
+        inspector.postfix_evidence()
+        verify_binding(record, raw)
+        record.check()
+
+    def sample():
+        receipt = sampler()
+        need(receipt["digest"] == maintenance and
+             receipt["kernel_exclusion_proven"] is False and
+             receipt["operator_exclusion_required"] is True,
+             "broker_prepared_maintenance_changed")
+
+    guard()
+    sample()
+    with C.native_coordinator(review, pp, guard, inspector) as coordinator:
+        plan = T.validate_plan(coordinator.plan())
+        need(T.digest(plan) == approval, "broker_prepared_plan_changed")
+        coordinator.global_guard()
+        for stage in plan["stages"]:
+            coordinator.global_guard()
+            need(coordinator.probe(stage["name"]) == stage["before"],
+                 "broker_prepared_initial_stage_changed")
+        coordinator.global_guard()
+        need(coordinator.plan() == plan, "broker_prepared_plan_changed")
+    sample()
+    guard()
+    need(C.read_review(record) == (review, pp), "broker_prepared_review_changed")
+    return {"state": "prepared_plan_verified", "maintenance": maintenance,
+            "approval": approval, "plan": plan, "uid": a.uid, "gid": a.gid,
+            "baseline_gid": d.baseline.gid, "baseline_mode": d.baseline.mode,
+            "target_mode": 0o660, "policy_sha": p.package_sha,
+            "native_baseline_verified": True, "journal_written": False,
+            "changes_applied": False, "production_ready": False,
+            "operator_exclusion_required": True}
+
+
+def inspect_prepared():
+    need(os.geteuid() == os.getegid() == 0, "broker_installer_root_required")
+    inspector = C.load_preview()
+    with C.files.open_trusted_directory(ROOT.parent) as parent:
+        fd = os.open(ROOT.name, C.files.DIR_FLAGS, dir_fd=parent)
+        try:
+            anchor = C.files.directory_id(fd, 0, 0, 0o700)
+            def check():
+                info = os.stat(ROOT.name, dir_fd=parent, follow_symlinks=False)
+                need(C.files.directory_id(fd, 0, 0, 0o700) == anchor and
+                     (info.st_dev, info.st_ino) == anchor[:2],
+                     "broker_prepared_journal_changed")
+            with read_prepared(fd, check) as record:
+                return inspect_record(record, inspector, lambda: M.native_review(inspector))
+        finally:
+            os.close(fd)
 
 
 def run(action, maintenance_sha, maintenance_confirmation, confirmation,

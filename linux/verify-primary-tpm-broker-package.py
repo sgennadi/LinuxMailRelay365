@@ -370,13 +370,8 @@ def staging_parent():
         os.close(root)
 
 
-def managed_review(fd, expected, nonce, runner=subprocess.run):
-    """Invoke only the fixed read-only review after independent verification.
-
-    Both observations must match the same root-owned bundle. This does not
-    exclude noncooperating root administrators from changing trusted code.
-    Never dispatch prepare/apply/rollback through this entrypoint.
-    """
+def invoke_readonly(fd, expected, nonce, prepared, runner):
+    """Independently verify the fixed package before and after a read-only call."""
     need(type(nonce) is str and re.fullmatch(r"[a-f0-9]{64}", nonce),
          "candidate_package_nonce")
     before = verify(fd, expected)
@@ -385,21 +380,29 @@ def managed_review(fd, expected, nonce, runner=subprocess.run):
         need(stamp(os.stat(str(ROOT), follow_symlinks=False)) == anchor and
              stamp(os.fstat(fd)) == anchor, "candidate_review_package_changed")
     check_path()
-    request = {"version":1,"nonce":nonce,"action":"review","maintenance":None,
-               "approval":None,"maintenance_confirmation":None,
-               "confirmation":None,"uid":None,"gid":None}
+    if prepared:
+        request = {"version":1,"nonce":nonce}
+        mode = "--experimental-prepared-json"
+    else:
+        request = {"version":1,"nonce":nonce,"action":"review","maintenance":None,
+                   "approval":None,"maintenance_confirmation":None,
+                   "confirmation":None,"uid":None,"gid":None}
+        mode = "--experimental-managed-json"
     result = runner(["/usr/bin/python3","-I","-B",
-                     str(ROOT/"manage-primary-tpm-broker-candidate.py"),
-                     "--experimental-managed-json"],
+                     str(ROOT/"manage-primary-tpm-broker-candidate.py"),mode],
                     input=canonical(request), stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL, timeout=120, check=True,
+                    stderr=subprocess.DEVNULL, timeout=300 if prepared else 120, check=True,
                     cwd="/", env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C"})
     check_path()
     need(verify(fd, expected) == before, "candidate_review_package_changed")
     check_path()
-    need(type(result.stdout) is bytes and 0 < len(result.stdout) <= 4096,
+    need(type(result.stdout) is bytes and 0 < len(result.stdout) <= 8192,
          "candidate_review_receipt_size")
-    value = json.loads(result.stdout.decode("ascii"), object_pairs_hook=unique)
+    return json.loads(result.stdout.decode("ascii"), object_pairs_hook=unique)
+
+
+def managed_review(fd, expected, nonce, runner=subprocess.run):
+    value = invoke_readonly(fd, expected, nonce, False, runner)
     flags = ("journal_written","system_state_verified","kernel_exclusion_proven",
              "production_ready","cloud_delivery_verified","physical_tpm_verified",
              "automatic_retry")
@@ -413,6 +416,40 @@ def managed_review(fd, expected, nonce, runner=subprocess.run):
          and all(value[key] is False for key in flags), "candidate_review_receipt")
     return {"schema":1,"nonce":nonce,"manifest_sha256":expected,
             "managed_review":value}
+
+
+PLAN_STAGES = ("account","runtime","policy","device","udev_rule","unit","activation")
+
+
+def prepared_review(fd, expected, nonce, runner=subprocess.run):
+    value = invoke_readonly(fd, expected, nonce, True, runner)
+    def is_sha(x):
+        return type(x) is str and re.fullmatch(r"[a-f0-9]{64}",x)
+    false_flags = ("journal_written","changes_applied","production_ready")
+    need(type(value) is dict and set(value) ==
+         {"version","nonce","state","maintenance","approval","plan","uid","gid",
+          "baseline_gid","baseline_mode","target_mode","policy_sha",
+          "native_baseline_verified","operator_exclusion_required"} | set(false_flags) and
+         type(value["version"]) is int and value["version"] == 1 and value["nonce"] == nonce and
+         value["state"] == "prepared_plan_verified" and
+         all(is_sha(value[k]) for k in ("maintenance","approval","policy_sha")) and
+         all(type(value[k]) is int and 201 <= value[k] <= 999 for k in ("uid","gid")) and
+         type(value["baseline_gid"]) is int and 0 <= value["baseline_gid"] < 4294967295 and
+         value["baseline_gid"] != value["gid"] and
+         type(value["baseline_mode"]) is int and value["baseline_mode"] in (0o600,0o660) and
+         type(value["target_mode"]) is int and value["target_mode"] == 0o660 and
+         value["native_baseline_verified"] is True and value["operator_exclusion_required"] is True and
+         all(value[k] is False for k in false_flags), "candidate_prepared_receipt")
+    plan = value["plan"]
+    need(type(plan) is dict and set(plan) == {"preview","stages"} and is_sha(plan["preview"]) and
+         type(plan["stages"]) is list and len(plan["stages"]) == len(PLAN_STAGES),
+         "candidate_prepared_plan")
+    for name, step in zip(PLAN_STAGES,plan["stages"]):
+        need(type(step) is dict and set(step) == {"name","before","after"} and
+             step["name"] == name and is_sha(step["before"]) and is_sha(step["after"]) and
+             step["before"] != step["after"], "candidate_prepared_plan")
+    need(sha(canonical(plan)) == value["approval"], "candidate_prepared_plan_digest")
+    return {"schema":1,"nonce":nonce,"manifest_sha256":expected,"prepared_review":value}
 
 
 @contextmanager
@@ -438,6 +475,7 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--stage-embedded-candidate", action="store_true")
     modes.add_argument("--review-managed-candidate", action="store_true")
+    modes.add_argument("--inspect-prepared-candidate", action="store_true")
     parser.add_argument("--confirm")
     args = parser.parse_args()
     try:
@@ -453,11 +491,12 @@ def main():
         else:
             need(args.confirm is None, "candidate_package_unexpected_confirmation")
             with trusted_root() as fd:
-                if args.review_managed_candidate:
+                if args.review_managed_candidate or args.inspect_prepared_candidate:
                     need(os.geteuid() == os.getegid() == 0 and sys.flags.isolated and
                          sys.dont_write_bytecode and args.nonce is not None,
                          "candidate_review_root_required")
-                    result = managed_review(fd,args.expected_manifest_sha,args.nonce)
+                    method = prepared_review if args.inspect_prepared_candidate else managed_review
+                    result = method(fd,args.expected_manifest_sha,args.nonce)
                 else:
                     result = verify(fd,args.expected_manifest_sha)
         if args.nonce is not None:

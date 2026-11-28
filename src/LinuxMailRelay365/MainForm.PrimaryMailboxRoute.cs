@@ -112,12 +112,30 @@ internal sealed partial class MainForm
             WriteLine("TPM Broker maintenance reviewed; no journal or service change requested.");
             return receipt;
         }
+        async Task<string> ReviewPrepared()
+        {
+            Guard();
+            var current=await Discover();
+            if(PrimaryTpmBrokerWizardPlan.Recommend(current)!=PrimaryTpmBrokerWizardPath.ReviewPreparedInstall)
+                throw new InvalidOperationException("Fresh inventory does not show a prepared current-boot installation.");
+            Guard();
+            string nonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+            var expected=PrimaryTpmBrokerPackageClient.BuildPreparedReview(nonce);
+            var result=endpoint.Username=="root"
+                ? await SshRemote.ExecuteAsync(endpoint,"bash -s",expected.Script,TimeSpan.FromMinutes(7))
+                : await SshRemote.RunRootScriptAsync(endpoint,expected.Script,TimeSpan.FromMinutes(7));
+            Guard();
+            if(result.ExitCode!=0)throw new InvalidDataException("Prepared plan not verified.");
+            string report=PrimaryTpmBrokerPackageClient.DescribePreparedReview(result.StdOut,nonce,expected);
+            WriteLine("Prepared TPM Broker plan independently verified; no changes requested.");
+            return report;
+        }
         var area=Screen.FromControl(this).WorkingArea.Size;
         using var dialog=new PrimaryTpmBrokerWizardDialog(
             endpoint.Username+"@"+endpoint.Host+":"+endpoint.Port,
             PreferredDialogSize(area,DeviceDpi,760,600),
             PreferredDialogSize(area,DeviceDpi,440,360),
-            Discover,CheckPackage,StagePackage,ReviewMaintenance,Guard,(ru,en,he)=>T(ru,en,he));
+            Discover,CheckPackage,StagePackage,ReviewMaintenance,ReviewPrepared,Guard,(ru,en,he)=>T(ru,en,he));
         dialog.ShowDialog(this);
         return Task.CompletedTask;
     }

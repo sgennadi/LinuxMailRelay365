@@ -163,6 +163,74 @@ internal static class PrimaryTpmBrokerPackageClient
         return PrimaryTpmBrokerManagedClient.Parse(root.GetProperty("managed_review").GetRawText(),request);
     }
 
+    private static readonly string[] PlanStages=["account","runtime","policy","device","udev_rule","unit","activation"];
+
+    internal static PrimaryTpmBrokerPackageCheck BuildPreparedReview(string nonce)
+    {
+        var verified=Build(nonce);
+        string anchor=" <<'"+Boundary+"'";
+        Need(verified.Script.Contains(anchor,StringComparison.Ordinal));
+        return verified with {Script=verified.Script.Replace(anchor,
+            " --inspect-prepared-candidate"+anchor,StringComparison.Ordinal)};
+    }
+
+    internal static string DescribePreparedReview(string raw,string nonce,PrimaryTpmBrokerPackageCheck expected)
+    {
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        PrimaryMailboxDeliveryClient.Exact(root,"schema","nonce","manifest_sha256","prepared_review");
+        Need(PrimaryMailboxOfflineClient.IsSha(nonce) && PrimaryMailboxOfflineClient.IsSha(expected.ManifestSha) &&
+            root.GetProperty("schema").GetInt32()==1 &&
+            PrimaryMailboxDeliveryClient.Read(root,"nonce")==nonce &&
+            PrimaryMailboxDeliveryClient.Read(root,"manifest_sha256")==expected.ManifestSha);
+        var value=root.GetProperty("prepared_review");
+        PrimaryMailboxDeliveryClient.Exact(value,"version","nonce","state","maintenance","approval","plan",
+            "uid","gid","baseline_gid","baseline_mode","target_mode","policy_sha",
+            "native_baseline_verified","operator_exclusion_required","journal_written","changes_applied","production_ready");
+        string Read(string key)=>PrimaryMailboxDeliveryClient.Read(value,key);
+        int uid=value.GetProperty("uid").GetInt32(),gid=value.GetProperty("gid").GetInt32();
+        uint baselineGid=value.GetProperty("baseline_gid").GetUInt32();
+        int baselineMode=value.GetProperty("baseline_mode").GetInt32(),targetMode=value.GetProperty("target_mode").GetInt32();
+        string approval=Read("approval"),maintenance=Read("maintenance"),policy=Read("policy_sha");
+        Need(value.GetProperty("version").GetInt32()==1 && Read("nonce")==nonce &&
+            Read("state")=="prepared_plan_verified" && new[]{approval,maintenance,policy}.All(PrimaryMailboxOfflineClient.IsSha) &&
+            uid is >=201 and <=999 && gid is >=201 and <=999 && baselineGid<uint.MaxValue &&
+            baselineGid!=(uint)gid && baselineMode is 384 or 432 && targetMode==432);
+        foreach(string key in new[]{"native_baseline_verified","operator_exclusion_required"})
+            Need(value.GetProperty(key).ValueKind==JsonValueKind.True);
+        foreach(string key in new[]{"journal_written","changes_applied","production_ready"})
+            Need(value.GetProperty(key).ValueKind==JsonValueKind.False);
+        var plan=value.GetProperty("plan");
+        PrimaryMailboxDeliveryClient.Exact(plan,"preview","stages");
+        string preview=PrimaryMailboxDeliveryClient.Read(plan,"preview");
+        var steps=plan.GetProperty("stages");
+        Need(PrimaryMailboxOfflineClient.IsSha(preview) && steps.ValueKind==JsonValueKind.Array &&
+            steps.GetArrayLength()==PlanStages.Length);
+        var canonicalStages=new List<object>();
+        int index=0;
+        foreach(var step in steps.EnumerateArray())
+        {
+            PrimaryMailboxDeliveryClient.Exact(step,"name","before","after");
+            string name=PrimaryMailboxDeliveryClient.Read(step,"name"),
+                before=PrimaryMailboxDeliveryClient.Read(step,"before"),after=PrimaryMailboxDeliveryClient.Read(step,"after");
+            Need(name==PlanStages[index++] && PrimaryMailboxOfflineClient.IsSha(before) &&
+                PrimaryMailboxOfflineClient.IsSha(after) && before!=after);
+            canonicalStages.Add(new {after,before,name});
+        }
+        Need(Sha(JsonSerializer.SerializeToUtf8Bytes(new {preview,stages=canonicalStages}))==approval);
+        return string.Join(Environment.NewLine,new[]{
+            "Prepared plan: seven native initial stages verified (current boot).",
+            "Plan SHA-256: "+approval,"Maintenance SHA-256: "+maintenance,"SELinux policy SHA-256: "+policy,
+            "Broker UID / GID: "+uid+" / "+gid,
+            "TPM resource manager: GID "+baselineGid+" -> "+gid+"; mode 0"+Convert.ToString(baselineMode,8)+
+                " -> 0"+Convert.ToString(targetMode,8),
+            "1. Dedicated account and group","2. Private runtime","3. SELinux policy",
+            "4. TPM resource-manager permissions","5. Dedicated udev rule","6. systemd unit",
+            "7. Service activation and startup signing check",
+            "No journal or system changes. Separate approval and administrative exclusion still required."
+        });
+    }
+
     internal static string DescribeStage(string raw,string nonce,PrimaryTpmBrokerPackageCheck expected)
     {
         using var doc=PrimaryMailboxDeliveryClient.Document(raw);
@@ -253,6 +321,24 @@ internal static class PrimaryTpmBrokerPackageClient
         try{ParseReview(reviewed.Replace("\"journal_written\":false","\"journal_written\":true"),request,review);return false;}
         catch(InvalidDataException){}
         try{BuildReview(request with {Action="apply"});return false;}catch(InvalidDataException){}
+        var prepared=BuildPreparedReview(nonce);
+        if(prepared.ManifestSha!=expected.ManifestSha || !prepared.Script.Contains("--inspect-prepared-candidate",StringComparison.Ordinal))return false;
+        var plan=new {preview=new string('c',64),stages=PlanStages.Select(name=>
+            new {after=new string('e',64),before=new string('d',64),name}).ToArray()};
+        var planSha=Sha(JsonSerializer.SerializeToUtf8Bytes(plan));
+        string preparedJson=JsonSerializer.Serialize(new {schema=1,nonce,manifest_sha256=prepared.ManifestSha,
+            prepared_review=new {version=1,nonce,state="prepared_plan_verified",
+                maintenance=new string('b',64),approval=planSha,plan,uid=850,gid=851,
+                baseline_gid=0,baseline_mode=384,target_mode=432,policy_sha=new string('f',64),
+                native_baseline_verified=true,operator_exclusion_required=true,
+                journal_written=false,changes_applied=false,production_ready=false}});
+        if(!DescribePreparedReview(preparedJson,nonce,prepared).Contains(planSha,StringComparison.Ordinal))return false;
+        foreach(string bad in new[]{preparedJson.Replace("\"uid\":850","\"uid\":0"),
+            preparedJson.Replace("\"journal_written\":false","\"journal_written\":true"),
+            preparedJson.Replace("\"approval\":\""+planSha+"\"","\"approval\":\""+new string('a',64)+"\"")})
+        {
+            try{DescribePreparedReview(bad,nonce,prepared);return false;}catch(InvalidDataException){}
+        }
         return true;
     }
 }

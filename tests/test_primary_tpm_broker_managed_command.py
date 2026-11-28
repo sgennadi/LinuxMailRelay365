@@ -84,6 +84,13 @@ class ManagedCommandTests(unittest.TestCase):
             P.dispatch(sample("apply"),M,I)
         self.assertEqual(I.run.call_count,1)
 
+    def test_prepared_review_envelope_does_not_accept_mutation_fields(self):
+        good={"version":1,"nonce":"a"*64}
+        self.assertEqual(P.prepared_request(json.dumps(good).encode()),good)
+        for bad in (dict(good,action="apply"),dict(good,nonce="invalid"),dict(good,version=True)):
+            with self.assertRaises(ValueError):
+                P.prepared_request(json.dumps(bad).encode())
+
 
 if __name__ == "__main__":
     unittest.main()

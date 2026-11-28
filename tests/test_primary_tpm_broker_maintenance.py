@@ -265,6 +265,74 @@ class InstallerTests(unittest.TestCase):
             with self.assertRaisesRegex(T.Refused,"maintenance_binding_changed"):
                 I.run("apply","a"*64,M.CONFIRM,T.APPLY,approval="b"*64)
 
+    def test_prepared_reader_existing_lock_only_and_refuses_writer(self):
+        with tempfile.TemporaryDirectory() as d:
+            fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with self.assertRaises(FileNotFoundError):
+                    with I.read_prepared(fd,lambda:None,os.getuid(),os.getgid()):
+                        self.fail("missing lock accepted")
+                self.assertEqual(os.listdir(d),[])
+                record=T.Journal(fd,owner=os.getuid())
+                with record.exclusive():
+                    for name in (I.C.REVIEW,I.C.POLICY_PACKAGE,I.BINDING):
+                        I.C.files.write_regular(fd,name,b"fixture",os.getuid(),os.getgid(),0o600)
+                    with self.assertRaisesRegex(T.Refused,"journal_busy"):
+                        with I.read_prepared(fd,lambda:None,os.getuid(),os.getgid()):
+                            self.fail("writer accepted")
+                before={n:(Path(d)/n).read_bytes() for n in os.listdir(d)}
+                with I.read_prepared(fd,lambda:None,os.getuid(),os.getgid()) as reader:
+                    reader.check()
+                self.assertEqual(before,{n:(Path(d)/n).read_bytes() for n in os.listdir(d)})
+                (Path(d)/T.STATE).write_bytes(b"unexpected state")
+                with self.assertRaisesRegex(T.Refused,"artifacts"):
+                    with I.read_prepared(fd,lambda:None,os.getuid(),os.getgid()):
+                        self.fail("existing transaction accepted")
+            finally:
+                os.close(fd)
+
+    def test_prepared_inspection_reconstructs_plan_and_refuses_changed_baseline(self):
+        review={"boot":"fixture"}
+        pp=b"fixture policy"
+        plan={"preview":T.digest(review),"stages":[{"name":n,"before":"a"*64,"after":"b"*64}
+              for n in T.STAGES]}
+        approval=T.digest(plan)
+        record=Mock(owner=0,group=0)
+        inspector=Mock()
+        inspector.platform.return_value="fixture"
+        sampler=Mock(return_value={"digest":"c"*64,"kernel_exclusion_proven":False,
+                                   "operator_exclusion_required":True})
+        a=Mock(uid=850,gid=851)
+        p=Mock(package_sha=I.C.policy.sha_bytes(pp))
+        d=Mock()
+        d.baseline.gid=0
+        d.baseline.mode=0o600
+        coord=Mock()
+        coord.plan.return_value=plan
+        coord.probe.return_value="a"*64
+        @contextmanager
+        def native(*args):
+            yield coord
+        with patch.object(I.C,"read_review",return_value=(review,pp)), \
+             patch.object(I.C,"decode_review",return_value=(a,p,d,Mock())), \
+             patch.object(I.C,"native_coordinator",side_effect=native):
+            raw=I.binding_bytes(record,"c"*64,approval)
+            with patch.object(I.C.files,"read_regular",return_value=raw):
+                result=I.inspect_record(record,inspector,sampler)
+                self.assertEqual(result["approval"],approval)
+                self.assertEqual(result["plan"],plan)
+                self.assertEqual(result["uid"],850)
+                self.assertFalse(result["changes_applied"])
+                self.assertEqual([c[0][0] for c in coord.probe.call_args_list],list(T.STAGES))
+                coord.mutate.assert_not_called()
+                coord.apply.assert_not_called()
+                coord.probe.return_value="b"*64
+                with self.assertRaisesRegex(T.Refused,"initial_stage_changed"):
+                    I.inspect_record(record,inspector,sampler)
+                inspector.platform.return_value="other"
+                with self.assertRaisesRegex(T.Refused,"new_boot"):
+                    I.inspect_record(record,inspector,sampler)
+
 
 if __name__ == "__main__":
     unittest.main()

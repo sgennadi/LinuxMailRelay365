@@ -127,15 +127,28 @@ def trusted_package():
     need(count > 0)
 
 
+def prepared_request(raw):
+    need(type(raw) is bytes and 0 < len(raw) <= MAX_REQUEST)
+    value = json.loads(raw.decode("ascii"), object_pairs_hook=unique)
+    need(type(value) is dict and set(value) == {"version","nonce"} and
+         type(value["version"]) is int and value["version"] == 1 and sha(value["nonce"]))
+    return value
+
+
 def main():
     try:
-        need(sys.argv[1:] == ["--experimental-managed-json"])
-        value = request(sys.stdin.buffer.read(MAX_REQUEST + 1))
+        mode = sys.argv[1:]
+        need(mode in (["--experimental-managed-json"],["--experimental-prepared-json"]))
+        raw = sys.stdin.buffer.read(MAX_REQUEST + 1)
+        value = prepared_request(raw) if mode == ["--experimental-prepared-json"] else request(raw)
         trusted_package()
         sys.path.insert(0, str(HERE))
         import m365_tpm_broker_maintenance as M
         import m365_tpm_broker_installer as I
-        result = dispatch(value, M, I)
+        if mode == ["--experimental-prepared-json"]:
+            result = dict(I.inspect_prepared(), version=1, nonce=value["nonce"])
+        else:
+            result = dispatch(value, M, I)
         sys.stdout.write(json.dumps(result, sort_keys=True, separators=(",", ":"),
                                     ensure_ascii=True, allow_nan=False) + "\n")
         return 0

@@ -7,7 +7,8 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
 {
     internal PrimaryTpmBrokerWizardDialog(string host, Size initial, Size minimum,
         Func<Task<PrimaryTpmBrokerInventory>> discover, Func<Task<string>> checkPackage,
-        Func<Task<string>> stagePackage, Func<Task<PrimaryTpmBrokerManagedReceipt>> reviewMaintenance, Action guard,
+        Func<Task<string>> stagePackage, Func<Task<PrimaryTpmBrokerManagedReceipt>> reviewMaintenance,
+        Func<Task<string>> reviewPrepared, Action guard,
         Func<string,string,string,string> tr)
     {
         Text=tr("TPM Broker | Мастер установки и восстановления",
@@ -35,11 +36,12 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         var package=UiTheme.Action(tr("Проверить пакет","Verify package","אימות חבילה"));
         var stage=UiTheme.Action(tr("Deploy (Preview)","Deploy (Preview)","פריסה (ניסיונית)"));
         var maintenance=UiTheme.Action(tr("Проверить обслуживание","Maintenance review","בדיקת תחזוקה"));
+        var prepared=UiTheme.Action(tr("Проверить план","Review prepared plan","בדיקת תכנית מוכנה"));
         var back=UiTheme.Action(tr("Назад","Back","חזרה"));
         var next=UiTheme.Action(tr("Далее","Next","הבא"),true);
         var copy=UiTheme.Action(tr("Копировать отчёт","Copy report","העתקת דוח"));
         var close=UiTheme.Action(tr("Закрыть","Close","סגירה"));
-        bar.Controls.AddRange([refresh,package,stage,maintenance,back,next,copy,close]);
+        bar.Controls.AddRange([refresh,package,stage,maintenance,prepared,back,next,copy,close]);
         layout.Controls.Add(heading,0,0);layout.Controls.Add(endpoint,0,1);
         layout.Controls.Add(status,0,2);layout.Controls.Add(body,0,3);layout.Controls.Add(bar,0,4);
         Controls.Add(layout);
@@ -146,6 +148,9 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
             refresh.Enabled=close.Enabled=!busy;
             package.Enabled=!busy && evidence is not null;
             stage.Visible=maintenance.Visible=page==1;
+            prepared.Visible=page==1 && evidence is { } preparedEvidence &&
+                PrimaryTpmBrokerWizardPlan.Recommend(preparedEvidence)==PrimaryTpmBrokerWizardPath.ReviewPreparedInstall;
+            prepared.Enabled=prepared.Visible && !busy && packageVerified;
             stage.Enabled=!busy && !stageUnknown && !packageVerified && evidence is { } stageEvidence &&
                 PrimaryTpmBrokerWizardPlan.CanStageCandidate(stageEvidence);
             maintenance.Enabled=!busy && packageVerified && evidence is { } reviewEvidence &&
@@ -247,6 +252,29 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
                 maintenanceReport=tr("Проверка обслуживания не подтверждена. Проверьте пакет и сервер снова.",
                     "Maintenance not verified. Inspect package and server again.",
                     "התחזוקה לא אומתה. יש לבדוק שוב את החבילה והשרת.");
+                CheckContext();
+            }
+            finally {busy=false;if(!IsDisposed)Render();}
+        };
+        prepared.Click+=async (_,_)=>{
+            if(busy || !packageVerified || evidence is not { } i ||
+                PrimaryTpmBrokerWizardPlan.Recommend(i)!=PrimaryTpmBrokerWizardPath.ReviewPreparedInstall ||
+                !CheckContext())return;
+            maintenanceReport=null;busy=true;Render();
+            try
+            {
+                guard();
+                string report=await reviewPrepared();
+                guard();
+                maintenanceReport=DateTimeOffset.UtcNow.ToString("u")+NL+report;
+                page=2;
+            }
+            catch
+            {
+                InvalidateReports();
+                maintenanceReport=tr("План не подтверждён. Не выполнять Apply; повторите диагностику.",
+                    "Prepared plan not verified. Do not Apply; reinspect the host.",
+                    "התכנית לא אומתה. אין לבצע החלה; יש לבדוק שוב.");
                 CheckContext();
             }
             finally {busy=false;if(!IsDisposed)Render();}
