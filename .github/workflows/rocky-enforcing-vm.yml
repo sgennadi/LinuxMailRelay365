@@ -21,6 +21,7 @@ on:
       - feature/primary-tpm-broker-integrated-acceptance
       - feature/primary-tpm-broker-reboot-native-acceptance
       - feature/primary-tpm-broker-managed-install-acceptance
+      - feature/primary-tpm-broker-managed-raw-device-review
     paths:
       - .github/workflows/rocky-enforcing-vm.yml
       - tests/rocky_vm_*.sh
@@ -163,7 +164,7 @@ jobs:
 
   kvm-native-tpm-broker-managed-install:
     name: Rocky 10.3 managed TPM Broker install and rollback (swtpm)
-    if: github.ref_name == 'feature/primary-tpm-broker-managed-install-acceptance'
+    if: github.ref_name == 'feature/primary-tpm-broker-managed-install-acceptance' || github.ref_name == 'feature/primary-tpm-broker-managed-raw-device-review'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:

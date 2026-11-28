@@ -104,6 +104,17 @@ def run_managed(F, T, C, A, D, S, selected, exclusive, inspector,
            os.environ.get("LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE") != "true" and
            not os.path.lexists(str(I.ROOT)), "broker_managed_disposable_scope")
     exclusive(None, None)
+    # Fixed diagnostic values from this disposable guest only. The test
+    # does not repair or change the raw TPM node to satisfy the guard.
+    raw = Path("/dev/tpm0").lstat()
+    try:
+        tss = pwd.getpwnam("tss")
+        owner_class = "root" if raw.st_uid == 0 else ("tss" if raw.st_uid == tss.pw_uid else "other")
+    except KeyError:
+        owner_class = "root" if raw.st_uid == 0 else "other"
+    print("LMR365_BROKER_MANAGED_RAW_OWNER=" + owner_class, flush=True)
+    print("LMR365_BROKER_MANAGED_RAW_MODE=" + format(stat.S_IMODE(raw.st_mode), "04o"), flush=True)
+    print("LMR365_BROKER_MANAGED_RAW_TYPE=" + ("char" if stat.S_ISCHR(raw.st_mode) else "other"), flush=True)
     # Only this dedicated swtpm guest. Hold the character-device descriptor
     # without issuing a TPM command; the real procfs check must refuse it.
     fd = os.open("/dev/tpmrm0", os.O_RDWR | os.O_CLOEXEC | os.O_NONBLOCK)

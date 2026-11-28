@@ -8,7 +8,9 @@ safety in other PID namespaces. Never stop/kill processes or mask services.
 """
 from contextlib import contextmanager
 import fcntl
+import grp
 import os
+import pwd
 from pathlib import Path
 import stat
 import time
@@ -59,6 +61,47 @@ def locked(directory, owner=0, group=0):
     finally:
         os.close(fd)
 
+def raw_owner(info):
+    """The raw TPM node is observed, not modified.
+
+    Standard package-managed tss:tss is supported only after checking the
+    fixed local account/group and corresponding NSS identity. This is not
+    authorization for tss or any other process to use the TPM concurrently.
+    """
+    if info.st_uid == 0:
+        return "root"
+    try:
+        user, group = pwd.getpwnam("tss"), grp.getgrnam("tss")
+        local, groups, _, _ = C.account.local_inventory()
+        row, group_row = local["tss"], groups["tss"]
+        need(0 < info.st_uid <= 999 and 0 < info.st_gid <= 999 and
+             (user.pw_uid, user.pw_gid, group.gr_gid) ==
+             (info.st_uid, info.st_gid, info.st_gid) and
+             pwd.getpwuid(info.st_uid) == user and grp.getgrgid(info.st_gid) == group and
+             C.account.numeric(row[1]) == info.st_uid and
+             C.account.numeric(row[2]) == info.st_gid and
+             C.account.numeric(group_row[1]) == info.st_gid and
+             sum(C.account.numeric(v[1]) == info.st_uid for v in local.values()) == 1 and
+             sum(C.account.numeric(v[1]) == info.st_gid for v in groups.values()) == 1 and
+             user.pw_shell in ("/sbin/nologin", "/usr/sbin/nologin", "/bin/false") and
+             row[-1] == user.pw_shell and
+             tuple(sorted(group.gr_mem)) == C.account.members(group_row[2]) and
+             set(group.gr_mem) <= {"tss"} and
+             all(name == "tss" or C.account.numeric(v[2]) != info.st_gid
+                 for name, v in local.items()),
+             "broker_maintenance_raw_tpm_owner_unverified")
+        return "tss"
+    except (OSError, KeyError, UnicodeError, OverflowError):
+        raise Refused("broker_maintenance_raw_tpm_owner_unverified") from None
+
+
+def raw_metadata(info):
+    need(stat.S_ISCHR(info.st_mode) and info.st_rdev > 0,
+         "broker_maintenance_raw_tpm_type_unverified")
+    need(stat.S_IMODE(info.st_mode) in (0o600, 0o660),
+         "broker_maintenance_raw_tpm_mode_unverified")
+    return raw_owner(info)
+
 
 def tpm_nodes():
     """One TPM only. Pin both the raw and resource-manager character nodes."""
@@ -67,18 +110,20 @@ def tpm_nodes():
          "broker_maintenance_single_tpm_required")
     raw = Path("/dev/tpm0")
     info = raw.lstat()
-    need(stat.S_ISCHR(info.st_mode) and info.st_uid == 0 and info.st_rdev > 0 and
-         not info.st_mode & 0o007,
-         "broker_maintenance_raw_tpm_unverified")
+    owner = raw_metadata(info)
+    label = D.node_label_and_acl(str(raw))
     number = "{}:{}".format(os.major(info.st_rdev), os.minor(info.st_rdev))
     sysfs = (Path("/sys/dev/char") / number).resolve(strict=True)
     need(sysfs.name == "tpm0" and (sysfs / "dev").read_text().strip() == number and
-         T.metadata(raw.lstat()) == T.metadata(info), "broker_maintenance_raw_tpm_changed")
+         T.metadata(raw.lstat()) == T.metadata(info) and
+         D.node_label_and_acl(str(raw)) == label and raw_owner(info) == owner,
+         "broker_maintenance_raw_tpm_changed")
     rm = D.observe_native()
     need(rm.rdev != info.st_rdev, "broker_maintenance_tpm_alias")
     return {"raw": {"fsdev": info.st_dev, "inode": info.st_ino,
                     "rdev": info.st_rdev, "uid": info.st_uid, "gid": info.st_gid,
-                    "mode": stat.S_IMODE(info.st_mode), "sysfs": str(sysfs)},
+                    "mode": stat.S_IMODE(info.st_mode), "sysfs": str(sysfs),
+                    "owner_class": owner, "label": label},
             # The dedicated adapter separately validates changing gid/mode.
             "rm": {key: getattr(rm, key) for key in
                    ("boot", "fsdev", "inode", "rdev", "sysfs", "label", "uid")}}

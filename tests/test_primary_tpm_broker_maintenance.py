@@ -1,7 +1,10 @@
 """Maintenance/installer candidate contracts; no host mutation in tests."""
 from contextlib import contextmanager
+import grp
 import os
 from pathlib import Path
+import pwd
+import stat
 import sys
 import tempfile
 import unittest
@@ -85,6 +88,37 @@ class MaintenanceTests(unittest.TestCase):
             with self.assertRaisesRegex(T.Refused, "foreign_tpm_holder"):
                 M.check_holders(nodes, Mock(return_value={"2":"0::/foreign.slice"}), show)
         M.check_holders(nodes, Mock(return_value={}), Mock(side_effect=AssertionError))
+
+
+    def test_raw_tpm_root_or_verified_local_tss_only(self):
+        info = Mock(st_mode=stat.S_IFCHR|0o660, st_rdev=123, st_uid=0, st_gid=59)
+        self.assertEqual(M.raw_metadata(info), "root")
+        info.st_uid = 59
+        user = pwd.struct_passwd(("tss","x",59,59,"TPM","/dev/null","/sbin/nologin"))
+        group = grp.struct_group(("tss","x",59,[]))
+        local = {"tss":("x","59","59","TPM","/dev/null","/sbin/nologin")}
+        groups = {"tss":("x","59","")}
+        with patch.object(M.pwd,"getpwnam",return_value=user), \
+             patch.object(M.pwd,"getpwuid",return_value=user), \
+             patch.object(M.grp,"getgrnam",return_value=group), \
+             patch.object(M.grp,"getgrgid",return_value=group), \
+             patch.object(M.C.account,"local_inventory",return_value=(local,groups,{},{})):
+            self.assertEqual(M.raw_metadata(info),"tss")
+            local["alias"]=("x","59","59","","/","/sbin/nologin")
+            with self.assertRaisesRegex(T.Refused,"raw_tpm_owner"):
+                M.raw_metadata(info)
+            del local["alias"]
+            info.st_uid=60
+            with self.assertRaisesRegex(T.Refused,"raw_tpm_owner"):
+                M.raw_metadata(info)
+        info.st_uid=0
+        for mode in (0o666,0o777,0o640,0o4755):
+            info.st_mode=stat.S_IFCHR|mode
+            with self.assertRaisesRegex(T.Refused,"raw_tpm_mode"):
+                M.raw_metadata(info)
+        info.st_mode=stat.S_IFREG|0o600
+        with self.assertRaisesRegex(T.Refused,"raw_tpm_type"):
+            M.raw_metadata(info)
 
     def test_review_is_not_kernel_exclusion(self):
         report = M.review(lambda: {"scope":"fixture"})
