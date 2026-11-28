@@ -255,5 +255,130 @@ class RebootReviewTests(unittest.TestCase):
                 self.rollback_preview()
 
 
+    def recovery_report(self):
+        # Simulate the already independently reviewed native target evidence.
+        report = self.rollback_preview()
+        proposal = report["proposal"]
+        proposal["native_target_verifier_implemented"] = True
+        proposal["udev_rule_semantics_verified"] = False
+        proposal["future_device_dac_verified"] = False
+        return {"proposal": proposal, "digest": T.digest(proposal)}
+
+    def test_recovery_journal_separate_durable_reverse_only(self):
+        import m365_tpm_broker_recovery_journal as J
+        with self.journal.exclusive():
+            self.installed()
+            original = self.journal.read()
+            review = C.read_review(self.journal)
+            report = self.recovery_report()
+            result = J.prepare(self.journal, self.approved, report["digest"],
+                               J.PREPARE, self.recovery_report, self.boot)
+            self.assertEqual(result["state"], "rollback_prepared")
+            self.assertFalse(result["rollback_supported"])
+            self.assertFalse(result["changes_applied"])
+            self.assertNotEqual(result["plan"], self.approved)
+            with J.open_recovery(self.journal, self.approved, report["digest"], self.boot) as r:
+                saved, state = r.read()
+                self.assertEqual(saved, report)
+                self.assertEqual(state["phase"], "rollback")
+                self.assertEqual(state["completed"], len(T.STAGES))
+                self.assertEqual(state["revision"], 0)
+                self.assertIsNone(state["pending"])
+                with self.assertRaises(T.Refused):
+                    T.resume_install(r.child, state["approval"], T.APPLY,
+                                     Mock(), Mock(), Mock())
+            # Repeated prepare is idempotent before any execution.
+            self.assertEqual(J.prepare(self.journal, self.approved, report["digest"],
+                                       J.PREPARE, self.recovery_report, self.boot), result)
+            self.assertEqual(self.journal.read(), original)
+            self.assertEqual(C.read_review(self.journal), review)
+        self.coordinator.mutate.assert_not_called()
+        self.coordinator.rollback.assert_not_called()
+
+    def test_recovery_journal_requires_explicit_distinct_approval(self):
+        import m365_tpm_broker_recovery_journal as J
+        with self.journal.exclusive():
+            self.installed()
+            report = self.recovery_report()
+            with self.assertRaisesRegex(T.Refused, "prepare_not_confirmed"):
+                J.prepare(self.journal, self.approved, report["digest"],
+                          T.ROLLBACK, self.recovery_report, self.boot)
+            with self.assertRaisesRegex(T.Refused, "proposal_approval_required"):
+                J.prepare(self.journal, self.approved, self.approved,
+                          J.PREPARE, self.recovery_report, self.boot)
+            with self.assertRaisesRegex(T.Refused, "proposal_unverified"):
+                J.prepare(self.journal, self.approved, "f" * 64,
+                          J.PREPARE, self.recovery_report, self.boot)
+            self.assertFalse(C.files.exists(self.journal.fd, J.DIRECTORY))
+
+    def test_recovery_journal_rejects_changed_plan_and_reboot(self):
+        import m365_tpm_broker_recovery_journal as J
+        with self.journal.exclusive():
+            self.installed()
+            report = self.recovery_report()
+            forged = C.plain(report)
+            forged["proposal"]["plan"]["stages"][0]["before"] = "f" * 64
+            forged["digest"] = T.digest(forged["proposal"])
+            with self.assertRaisesRegex(T.Refused, "plan_mismatch"):
+                J.prepare(self.journal, self.approved, forged["digest"], J.PREPARE,
+                          Mock(return_value=forged), self.boot)
+            J.prepare(self.journal, self.approved, report["digest"], J.PREPARE,
+                      self.recovery_report, self.boot)
+            self.boot.return_value = "32345678-1234-4234-8234-123456789abc"
+            with J.open_recovery(self.journal, self.approved, report["digest"], self.boot) as r:
+                with self.assertRaisesRegex(T.Refused, "boot_mismatch"):
+                    r.read()
+
+    def test_recovery_journal_refuses_symlink_and_unexpected_artifact(self):
+        import m365_tpm_broker_recovery_journal as J
+        with self.journal.exclusive():
+            self.installed()
+            report = self.recovery_report()
+            os.symlink("/tmp", J.DIRECTORY, dir_fd=self.journal.fd)
+            with self.assertRaises(OSError):
+                J.prepare(self.journal, self.approved, report["digest"], J.PREPARE,
+                          self.recovery_report, self.boot)
+            os.unlink(J.DIRECTORY, dir_fd=self.journal.fd)
+            os.mkdir(J.DIRECTORY, 0o700, dir_fd=self.journal.fd)
+            fd = os.open(J.DIRECTORY, C.files.DIR_FLAGS, dir_fd=self.journal.fd)
+            try:
+                C.files.write_regular(fd, ".proposal-orphan", b"orphan",
+                                      os.getuid(), os.getegid(), 0o600)
+            finally:
+                os.close(fd)
+            with self.assertRaisesRegex(T.Refused, "unexpected_artifact"):
+                J.prepare(self.journal, self.approved, report["digest"], J.PREPARE,
+                          self.recovery_report, self.boot)
+
+    def test_recovery_journal_resume_after_proposal_before_cursor(self):
+        import m365_tpm_broker_recovery_journal as J
+        with self.journal.exclusive():
+            self.installed()
+            report = self.recovery_report()
+            with J.open_recovery(self.journal, self.approved, report["digest"],
+                                 self.boot, create=True) as r:
+                C.files.write_regular(r.child.fd, J.PROPOSAL, T.canonical(report),
+                                      os.getuid(), os.getegid(), 0o600)
+                os.fsync(r.child.fd)
+                self.assertEqual(r.read(), (report, None))
+            result = J.prepare(self.journal, self.approved, report["digest"], J.PREPARE,
+                               self.recovery_report, self.boot)
+            self.assertEqual(result["completed"], len(T.STAGES))
+            self.assertFalse(result["changes_applied"])
+
+    def test_recovery_journal_refuses_changed_fresh_proposal(self):
+        import m365_tpm_broker_recovery_journal as J
+        with self.journal.exclusive():
+            self.installed()
+            first = self.recovery_report()
+            self.invocation.return_value = "4" * 32
+            second = self.recovery_report()
+            with self.assertRaisesRegex(T.Refused, "fresh_proposal_changed"):
+                J.prepare(self.journal, self.approved, first["digest"], J.PREPARE,
+                          Mock(side_effect=[first, second]), self.boot)
+            with J.open_recovery(self.journal, self.approved, first["digest"], self.boot) as r:
+                self.assertEqual(r.read(), (None, None))
+
+
 if __name__ == "__main__":
     unittest.main()
