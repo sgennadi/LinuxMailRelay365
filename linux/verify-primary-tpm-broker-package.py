@@ -141,7 +141,12 @@ def verify(fd, expected, owner=0, group=0):
     try:
         for name in dirs:
             child = os.open(name,DIR_FLAGS,dir_fd=fd)
-            children[name] = (child,directory(child,owner,group))
+            try:
+                initial = directory(child,owner,group)
+            except BaseException:
+                os.close(child)
+                raise
+            children[name] = (child,initial)
             need(set(os.listdir(child))=={p.split("/")[1] for p in FILES if p.startswith(name+"/")},
                  "candidate_package_extra_or_missing")
         data = {}

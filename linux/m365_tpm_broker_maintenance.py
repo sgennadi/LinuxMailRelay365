@@ -74,22 +74,31 @@ def raw_owner(info):
         user, group = pwd.getpwnam("tss"), grp.getgrnam("tss")
         local, groups, _, _ = C.account.local_inventory()
         row, group_row = local["tss"], groups["tss"]
-        need(0 < info.st_uid <= 999 and 0 < info.st_gid <= 999 and
-             (user.pw_uid, user.pw_gid, group.gr_gid) ==
-             (info.st_uid, info.st_gid, info.st_gid) and
-             pwd.getpwuid(info.st_uid) == user and grp.getgrgid(info.st_gid) == group and
-             C.account.numeric(row[1]) == info.st_uid and
+        # Keep the same conservative conditions, but identify which one
+        # failed without logging any names, password fields or numeric IDs.
+        need(0 < info.st_uid <= 999 and 0 < info.st_gid <= 999,
+             "broker_maintenance_raw_tpm_owner_system_range")
+        need((user.pw_uid, user.pw_gid, group.gr_gid) ==
+             (info.st_uid, info.st_gid, info.st_gid),
+             "broker_maintenance_raw_tpm_owner_device_mapping")
+        need(pwd.getpwuid(info.st_uid) == user and grp.getgrgid(info.st_gid) == group,
+             "broker_maintenance_raw_tpm_owner_nss_mapping")
+        need(C.account.numeric(row[1]) == info.st_uid and
              C.account.numeric(row[2]) == info.st_gid and
-             C.account.numeric(group_row[1]) == info.st_gid and
-             sum(C.account.numeric(v[1]) == info.st_uid for v in local.values()) == 1 and
-             sum(C.account.numeric(v[1]) == info.st_gid for v in groups.values()) == 1 and
-             user.pw_shell in ("/sbin/nologin", "/usr/sbin/nologin", "/bin/false") and
-             row[-1] == user.pw_shell and
-             tuple(sorted(group.gr_mem)) == C.account.members(group_row[2]) and
-             set(group.gr_mem) <= {"tss"} and
-             all(name == "tss" or C.account.numeric(v[2]) != info.st_gid
+             C.account.numeric(group_row[1]) == info.st_gid,
+             "broker_maintenance_raw_tpm_owner_local_mapping")
+        need(sum(C.account.numeric(v[1]) == info.st_uid for v in local.values()) == 1 and
+             sum(C.account.numeric(v[1]) == info.st_gid for v in groups.values()) == 1,
+             "broker_maintenance_raw_tpm_owner_alias")
+        need(user.pw_shell in ("/sbin/nologin", "/usr/sbin/nologin", "/bin/false") and
+             row[-1] == user.pw_shell,
+             "broker_maintenance_raw_tpm_owner_shell")
+        need(tuple(sorted(group.gr_mem)) == C.account.members(group_row[2]) and
+             set(group.gr_mem) <= {"tss"},
+             "broker_maintenance_raw_tpm_owner_membership")
+        need(all(name == "tss" or C.account.numeric(v[2]) != info.st_gid
                  for name, v in local.items()),
-             "broker_maintenance_raw_tpm_owner_unverified")
+             "broker_maintenance_raw_tpm_owner_primary_group")
         return "tss"
     except (OSError, KeyError, UnicodeError, OverflowError):
         raise Refused("broker_maintenance_raw_tpm_owner_unverified") from None

@@ -105,11 +105,19 @@ class MaintenanceTests(unittest.TestCase):
              patch.object(M.C.account,"local_inventory",return_value=(local,groups,{},{})):
             self.assertEqual(M.raw_metadata(info),"tss")
             local["alias"]=("x","59","59","","/","/sbin/nologin")
-            with self.assertRaisesRegex(T.Refused,"raw_tpm_owner"):
+            with self.assertRaisesRegex(T.Refused,"raw_tpm_owner_alias"):
                 M.raw_metadata(info)
             del local["alias"]
             info.st_uid=60
-            with self.assertRaisesRegex(T.Refused,"raw_tpm_owner"):
+            with self.assertRaisesRegex(T.Refused,"raw_tpm_owner_device_mapping"):
+                M.raw_metadata(info)
+            info.st_uid=59
+            local["another"]=("x","60","59","","/","/sbin/nologin")
+            with self.assertRaisesRegex(T.Refused,"raw_tpm_owner_primary_group"):
+                M.raw_metadata(info)
+            del local["another"]
+            groups["tss"]=("x","59","another")
+            with self.assertRaisesRegex(T.Refused,"raw_tpm_owner_membership"):
                 M.raw_metadata(info)
         info.st_uid=0
         for mode in (0o666,0o777,0o640,0o4755):
