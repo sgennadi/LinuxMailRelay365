@@ -76,7 +76,7 @@ class PrimaryBrokerDeliveryTests(unittest.TestCase):
             direct.assert_not_called()
 
     def test_opt_in_rejects_sidecar_staged_mapped_acceptance_and_mixed_actions(self):
-        adapter = Mock()
+        adapter = Mock(spec=B.PrimaryBroker)
         with contextlib.redirect_stderr(io.StringIO()):
             for args in (["--config", str(B.transport.SIDECAR_CONF_FILE), "--signing-check"],
                          ["--candidate-config", str(B.transport.STAGED_CONF_FILES[0]), "--signing-check"],
@@ -89,7 +89,7 @@ class PrimaryBrokerDeliveryTests(unittest.TestCase):
         adapter.assertion.assert_not_called()
 
     def test_broker_signing_check_no_network_and_no_direct_signer(self):
-        adapter = Mock()
+        adapter = Mock(spec=B.PrimaryBroker)
         adapter.load.return_value = self.config
         adapter.assertion.return_value = (self.endpoint, "opaque")
         output = io.StringIO()
@@ -105,7 +105,7 @@ class PrimaryBrokerDeliveryTests(unittest.TestCase):
         self.assertNotIn("opaque", output.getvalue())
 
     def test_explicit_pipe_delivery_uses_broker_provider(self):
-        adapter = Mock()
+        adapter = Mock(spec=B.PrimaryBroker)
         adapter.load.return_value = self.config
         raw = b"Subject: fixture\r\n\r\nbody\r\n"
         with patch.object(B.transport.sys, "stdin", Mock(buffer=io.BytesIO(raw))), \
