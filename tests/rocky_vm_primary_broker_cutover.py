@@ -8,6 +8,8 @@ the exact applied route, then exercise the candidate's own rollback.
 No external token request, SMTP submission or production acceptance.
 """
 import os
+import re
+import subprocess
 from pathlib import Path
 import stat
 import tempfile
@@ -38,6 +40,44 @@ def signing_receipt(F, rows, daemon, nonce):
                         for key in ("relay", "dsn", "status"))):
                 matches.append(line)
     return qid if len(matches) == 1 else None
+
+
+def client_failure_evidence(F, pipe):
+    """Only allowlisted client reason codes and native SELinux type summaries."""
+    F.disposable()
+    import m365_tpm_broker_postfix as client
+    import m365_tpm_broker_service as service
+    reasons = set()
+    for line in pipe:
+        for match in re.finditer(r"LMR365_BROKER_CLIENT=([a-z]+):([a-z_]+);", line):
+            if match[1] in client.CLIENT_PHASES and match[2] in client.CLIENT_DIAGNOSTIC_CODES:
+                reasons.add(match[1] + ":" + match[2])
+    for reason in sorted(reasons):
+        print("LMR365_BROKER_CUTOVER_CLIENT_REASON=" + reason, flush=True)
+    print("LMR365_BROKER_CUTOVER_CLIENT_REASON_COUNT=" + str(len(reasons)), flush=True)
+    avcs = set()
+    domains = {service.MAIL_DOMAIN, service.SIGNER_DOMAIN}
+    for argv in (("/usr/sbin/ausearch", "-m", "AVC,USER_AVC", "-ts", "recent", "--raw"),
+                 ("/usr/bin/journalctl", "-b", "-k", "--no-pager", "-n", "1000")):
+        try:
+            result = subprocess.run(argv, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                    timeout=15, check=False)
+            if len(result.stdout) > 2 * 1024 * 1024:
+                continue
+            raw = result.stdout.decode("utf-8", "replace")
+        except (OSError, subprocess.SubprocessError):
+            continue
+        for line in raw.splitlines():
+            perms = re.search(r"avc:\s+denied\s+\{\s*([a-z_ ]+)\s*\}", line, re.I)
+            source = re.search(r"\bscontext=[^:\s]+:[^:\s]+:([A-Za-z0-9_]+):", line)
+            target = re.search(r"\btcontext=[^:\s]+:[^:\s]+:([A-Za-z0-9_]+):", line)
+            cls = re.search(r"\btclass=([A-Za-z0-9_]+)\b", line)
+            if perms and source and target and cls and ({source[1], target[1]} & domains):
+                avcs.add(":".join((source[1], target[1], cls[1],
+                                  ",".join(sorted(set(perms[1].split()))))))
+    for value in sorted(avcs)[:30]:
+        print("LMR365_BROKER_CUTOVER_AVC=" + value, flush=True)
+    print("LMR365_BROKER_CUTOVER_AVC_DISTINCT=" + str(len(avcs)), flush=True)
 
 
 def run_fixture(F, P, config, queue, baseline, snapshot, stopped, broker):
@@ -199,6 +239,10 @@ def run_fixture(F, P, config, queue, baseline, snapshot, stopped, broker):
                                 ("success", F.W.SUCCESS)):
                             print("LMR365_BROKER_CUTOVER_PIPE_DIAG_" + label + "=" +
                                   str(sum(marker in line for line in pipe)), flush=True)
+                        try:
+                            client_failure_evidence(F, pipe)
+                        except Exception:
+                            print("LMR365_BROKER_CUTOVER_DIAGNOSTICS=unverified", flush=True)
                         print("LMR365_BROKER_CUTOVER_PIPE_FAILURE=receipt_unverified", flush=True)
                         raise RuntimeError("broker_cutover_native_ipc_unverified")
                     print("LMR365_BROKER_CUTOVER_IPC=confined_local_ps256", flush=True)

@@ -90,21 +90,35 @@ def require_process(accounts, signer):
     groups = {accounts.signer_gid, accounts.mail_gid} if signer else {accounts.mail_gid}
     domain = SIGNER_DOMAIN if signer else MAIL_DOMAIN
     try:
-        need(Path("/sys/fs/selinux/enforce").read_bytes().strip() == b"1",
-             "broker_selinux_not_enforcing")
+        enforced = Path("/sys/fs/selinux/enforce").read_bytes().strip()
+    except (OSError, AttributeError):
+        raise BrokerError("broker_enforce_unreadable") from None
+    need(enforced == b"1", "broker_selinux_not_enforcing")
+    try:
         need(os.getresuid() == (uid,) * 3 and os.getresgid() == (gid,) * 3 and
              set(os.getgroups()) | {gid} == groups and uid > 0 and gid > 0,
              "broker_process_credentials")
-        raw = Path("/proc/self/attr/current").read_bytes()
-        # procfs may append a newline, unlike SO_PEERSEC.
-        if raw.endswith(b"\n"):
-            raw = raw[:-1]
-        need(context_type(raw) == domain, "broker_process_domain")
-        if not signer:
-            need(not os.path.lexists("/dev/tpmrm0") and
-                 not os.path.lexists("/dev/tpm0"), "broker_mail_tpm_visible")
     except (OSError, AttributeError):
-        raise BrokerError("broker_process_unverified") from None
+        raise BrokerError("broker_credentials_unreadable") from None
+    try:
+        raw = Path("/proc/self/attr/current").read_bytes()
+    except (OSError, AttributeError):
+        raise BrokerError("broker_context_unreadable") from None
+    # procfs may append a newline, unlike SO_PEERSEC.
+    if raw.endswith(b"\n"):
+        raw = raw[:-1]
+    need(context_type(raw) == domain, "broker_process_domain")
+    if not signer:
+        # lexists returns False even on EACCES. Prove absence, not merely
+        # inability to inspect a TPM device. Keep the native sandbox strict.
+        for path in ("/dev/tpmrm0", "/dev/tpm0"):
+            try:
+                os.lstat(path)
+            except FileNotFoundError:
+                continue
+            except OSError:
+                raise BrokerError("broker_device_unreadable") from None
+            raise BrokerError("broker_mail_tpm_visible")
 
 
 def peer_identity(conn):
@@ -338,6 +352,11 @@ DIAGNOSTIC_CODES = frozenset((
     "broker_process_credentials",
     "broker_process_domain",
     "broker_process_unverified",
+    "broker_enforce_unreadable",
+    "broker_credentials_unreadable",
+    "broker_context_unreadable",
+    "broker_device_unreadable",
+    "broker_delivery_identity_changed",
     "broker_provider_not_managed_template",
     "broker_repeated_nonce",
     "broker_replay_capacity",

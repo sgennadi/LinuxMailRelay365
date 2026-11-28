@@ -61,10 +61,48 @@ class PrimaryBrokerDeliveryTests(unittest.TestCase):
              patch.object(B.transport, "make_client_assertion") as direct, \
              patch.object(B.transport.urllib.request, "urlopen") as network:
             with self.assertRaisesRegex(B.transport.TransientError,
-                                        "^Primary TPM broker assertion unavailable; no direct signing fallback$"):
+                                        "^LMR365_BROKER_CLIENT=ipc:unclassified; Primary TPM broker assertion unavailable; no direct signing fallback$"):
                 B.transport.acquire_token(self.config, assertion_provider=adapter.assertion)
             direct.assert_not_called()
             network.assert_not_called()
+
+    def test_load_diagnostics_distinguish_account_context_identity_and_schema(self):
+        scenarios = (
+            ("accounts", B.service, "lookup_accounts",
+             B.service.BrokerError("broker_account_scope"), "broker_account_scope"),
+            ("context", B.service, "require_process",
+             B.service.BrokerError("broker_enforce_unreadable"), "broker_enforce_unreadable"),
+            ("identity", B.identity, "read_primary_snapshot",
+             B.identity.IdentityError("broker_identity_file_unavailable"),
+             "broker_identity_file_unavailable"),
+            ("schema", B.protocol, "require_primary_identity",
+             B.protocol.BrokerProtocolError("synthetic private value"), "unclassified"),
+        )
+        for phase, module, name, error, code in scenarios:
+            adapter = B.PrimaryBroker()
+            with patch.object(B.service, "lookup_accounts"), \
+                 patch.object(B.service, "require_process"), \
+                 patch.object(B.identity, "read_primary_snapshot", return_value=self.snapshot), \
+                 patch.object(module, name, side_effect=error):
+                with self.assertRaises(B.transport.TransientError) as failure:
+                    adapter.load()
+            message = str(failure.exception)
+            self.assertTrue(message.startswith("LMR365_BROKER_CLIENT=" + phase + ":" + code + ";"))
+            self.assertNotIn("synthetic private value", message)
+            self.assertIsNone(adapter._snapshot)
+
+    def test_known_ipc_reason_is_bounded_and_no_sensitive_exception_text(self):
+        adapter = B.PrimaryBroker()
+        adapter._snapshot = self.snapshot
+        with patch.object(B.service, "request_primary_assertion",
+                          side_effect=B.service.BrokerError("broker_peer_mismatch")):
+            with self.assertRaises(B.transport.TransientError) as failure:
+                adapter.assertion(self.config)
+        self.assertTrue(str(failure.exception).startswith(
+            "LMR365_BROKER_CLIENT=ipc:broker_peer_mismatch;"))
+        for phase in B.CLIENT_PHASES:
+            for code in B.CLIENT_DIAGNOSTIC_CODES:
+                self.assertLess(len("LMR365_BROKER_CLIENT=" + phase + ":" + code + ";"), 90)
 
     def test_endpoint_mismatch_cannot_send_assertion_to_other_host(self):
         with patch.object(B.transport.urllib.request, "urlopen") as network, \

@@ -177,6 +177,34 @@ class BrokerServiceTests(unittest.TestCase):
                 self.assertEqual(log.call_args_list[1][0], ("LMR365_TPM_BROKER_FAILED",))
                 self.assertNotIn("secret fixture", str(log.call_args_list))
 
+    def test_client_process_check_refuses_unreadable_enforce_or_context(self):
+        with patch.object(B.Path, "read_bytes", side_effect=PermissionError("private")):
+            with self.assertRaisesRegex(B.BrokerError, "^broker_enforce_unreadable$"):
+                B.require_process(self.accounts, signer=False)
+        with patch.object(B.Path, "read_bytes", side_effect=[b"1\n", PermissionError("private")]), \
+             patch.object(B.os, "getresuid", return_value=(self.accounts.mail_uid,) * 3), \
+             patch.object(B.os, "getresgid", return_value=(self.accounts.mail_gid,) * 3), \
+             patch.object(B.os, "getgroups", return_value=[self.accounts.mail_gid]):
+            with self.assertRaisesRegex(B.BrokerError, "^broker_context_unreadable$"):
+                B.require_process(self.accounts, signer=False)
+
+    def test_client_device_absence_requires_enoent_not_denied_access(self):
+        with patch.object(B.Path, "read_bytes", side_effect=lambda *unused:
+                          b"1\n"), \
+             patch.object(B, "context_type", return_value=B.MAIL_DOMAIN), \
+             patch.object(B.os, "getresuid", return_value=(self.accounts.mail_uid,) * 3), \
+             patch.object(B.os, "getresgid", return_value=(self.accounts.mail_gid,) * 3), \
+             patch.object(B.os, "getgroups", return_value=[self.accounts.mail_gid]), \
+             patch.object(B.os, "lstat") as device:
+            device.side_effect = PermissionError("private")
+            with self.assertRaisesRegex(B.BrokerError, "^broker_device_unreadable$"):
+                B.require_process(self.accounts, signer=False)
+            device.side_effect = FileNotFoundError()
+            B.require_process(self.accounts, signer=False)
+            device.side_effect = None
+            with self.assertRaisesRegex(B.BrokerError, "^broker_mail_tpm_visible$"):
+                B.require_process(self.accounts, signer=False)
+
     def test_service_requires_enforcing_before_bind(self):
         with patch.object(B, "lookup_accounts", return_value=self.accounts), \
                 patch.object(B.Path, "read_bytes", return_value=b"0"), \
