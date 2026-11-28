@@ -80,6 +80,65 @@ class RouteTests(unittest.TestCase):
         with self.assertRaises(R.Refused):
             R.approved_plan(*args[:-1], changed)
 
+    def test_redundant_explicit_directory_is_canonical_not_ignored(self):
+        absent = copy.deepcopy(self.before)
+        present = copy.deepcopy(absent)
+        present["explicit"]["config_directory"] = "/etc/postfix"
+        self.assertEqual(R.canonical_directory(absent), R.canonical_directory(present))
+        self.assertNotIn("config_directory", absent["explicit"])
+        self.assertEqual(R.canonical_directory(absent)["explicit"]["config_directory"],
+                         "/etc/postfix")
+        for value in ("", "/etc/foreign", "$config_directory", "/etc/postfix/"):
+            changed = copy.deepcopy(present)
+            changed["explicit"]["config_directory"] = value
+            with self.assertRaisesRegex(R.Refused, "explicit_directory_unverified"):
+                R.canonical_directory(changed)
+        changed = copy.deepcopy(present)
+        changed["expanded"]["config_directory"] = "/etc/foreign"
+        with self.assertRaisesRegex(R.Refused, "native_directory_unverified"):
+            R.canonical_directory(changed)
+        changed = copy.deepcopy(present)
+        changed["explicit"]["mydestination"] = "other"
+        self.assertNotEqual(R.canonical_directory(present), R.canonical_directory(changed))
+
+    def test_live_native_snapshot_checks_real_directory_without_c_override(self):
+        primary = Mock()
+        primary.ROOT = pathlib.Path("/etc/postfix")
+        primary.native_snapshot.return_value = {
+            key: copy.deepcopy(value) for key, value in self.before.items() if key != "limits"}
+        def command(name, args):
+            self.assertEqual(name, "postconf")
+            if args == ("-h", "config_directory"):
+                return Mock(returncode=0, stderr=b"", stdout=b"/etc/postfix\n")
+            self.assertEqual(args[:3], ("-c", "/etc/postfix", "-h"))
+            return Mock(returncode=0, stderr=b"",
+                        stdout=self.before["limits"][args[-1]].encode("ascii") + b"\n")
+        primary.command.side_effect = command
+        result = R.native_snapshot(primary.ROOT, primary)
+        self.assertEqual(result, R.canonical_directory(self.before))
+        self.assertEqual(primary.command.call_args_list[0][0],
+                         ("postconf", ("-h", "config_directory")))
+        self.assertEqual(primary.command.call_args_list[-1][0],
+                         ("postconf", ("-h", "config_directory")))
+        primary.command.side_effect = None
+        primary.command.return_value = Mock(returncode=0, stderr=b"", stdout=b"/etc/other\n")
+        primary.native_snapshot.reset_mock()
+        with self.assertRaisesRegex(R.Refused, "live_directory_unverified"):
+            R.native_snapshot(primary.ROOT, primary)
+        primary.native_snapshot.assert_not_called()
+
+    def test_native_directory_drift_after_readback_is_refused(self):
+        primary = Mock()
+        primary.ROOT = pathlib.Path("/etc/postfix")
+        primary.native_snapshot.return_value = copy.deepcopy(self.before)
+        primary.command.side_effect = [
+            Mock(returncode=0, stderr=b"", stdout=b"/etc/postfix\n"),
+            Mock(returncode=0, stderr=b"", stdout=b"1\n"),
+            Mock(returncode=0, stderr=b"", stdout=b"2\n"),
+            Mock(returncode=0, stderr=b"", stdout=b"/etc/foreign\n")]
+        with self.assertRaisesRegex(R.Refused, "live_directory_unverified"):
+            R.native_snapshot(primary.ROOT, primary)
+
     def test_native_difference_codes_never_include_custom_names_or_values(self):
         changed = copy.deepcopy(self.before)
         changed["expanded"]["myhostname"] = "private-host.example.invalid"

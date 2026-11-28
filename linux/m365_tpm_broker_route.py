@@ -138,8 +138,41 @@ def approved_plan(raw, before, after, identity_digest, client_hashes):
     return {"plan": digest(evidence), "evidence": evidence, "candidate": candidate}
 
 
+def canonical_directory(result):
+    """Canonicalize only the redundant explicit config_directory entry.
+
+    postconf -n with -c can expose a command-selected directory in the
+    explicit map. The existing native helper has already verified the
+    expanded directory equals the actual queried directory and normalized
+    its private staging prefix. Accept only absent or the exact normalized
+    native default in the explicit map. Do not ignore any other setting.
+    """
+    need(type(result) is dict and type(result.get("explicit")) is dict and
+         type(result.get("expanded")) is dict and
+         result["expanded"].get("config_directory") == REQUIRED["config_directory"],
+         "broker_route_native_directory_unverified")
+    explicit = dict(result["explicit"])
+    need("config_directory" not in explicit or
+         explicit["config_directory"] == REQUIRED["config_directory"],
+         "broker_route_explicit_directory_unverified")
+    explicit["config_directory"] = REQUIRED["config_directory"]
+    return dict(result, explicit=explicit)
+
+
+def require_live_directory(primary):
+    # Independently observe the host-selected configuration, without -c.
+    # Never let an explicit command option hide a different live directory.
+    value = primary.command("postconf", ("-h", "config_directory"))
+    need(value.returncode == 0 and not value.stderr.strip() and
+         value.stdout in (b"/etc/postfix\n", b"/etc/postfix"),
+         "broker_route_live_directory_unverified")
+
+
 def native_snapshot(directory, primary):
-    result = primary.native_snapshot(directory)
+    directory = Path(directory)
+    if directory == primary.ROOT:
+        require_live_directory(primary)
+    result = canonical_directory(primary.native_snapshot(directory))
     limits = {}
     for key in ("m365xoauth2_destination_recipient_limit",
                 "m365xoauth2_destination_concurrency_limit"):
@@ -148,6 +181,8 @@ def native_snapshot(directory, primary):
              len(value.stdout) <= 64, "broker_route_native_limit_unverified")
         limits[key] = value.stdout.decode("ascii", "strict").strip()
     result["limits"] = limits
+    if directory == primary.ROOT:
+        require_live_directory(primary)
     return result
 
 
