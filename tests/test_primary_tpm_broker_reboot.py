@@ -160,5 +160,100 @@ class RebootReviewTests(unittest.TestCase):
             stage.probe()
 
 
+    def rollback_preview(self, authorize=None, observe=None):
+        from m365_tpm_broker_reboot_rollback import preview
+        return preview(self.journal, self.approved,
+                       self.assess if observe is None else observe,
+                       (lambda current, target: "7" * 64) if authorize is None else authorize)
+
+    def test_new_boot_rollback_preview_rebases_only_device(self):
+        with self.journal.exclusive():
+            self.installed()
+            before = self.journal.read()
+            files = C.read_review(self.journal)
+            authority = Mock(return_value="7" * 64)
+            result = self.rollback_preview(authority)
+            proposal = result["proposal"]
+            binding = proposal["binding"]
+            self.assertEqual(result["digest"], T.digest(proposal))
+            self.assertEqual(binding["install_state"], T.digest(before))
+            self.assertEqual(binding["install_approval"], self.approved)
+            self.assertEqual(binding["current_device"], self.current._asdict())
+            target = self.current._replace(gid=self.device.baseline.gid,
+                                           mode=self.device.baseline.mode)
+            self.assertEqual(binding["target_device"], target._asdict())
+            self.assertEqual(binding["current_boot"], self.new_boot)
+            self.assertEqual(binding["target_review"], "7" * 64)
+            self.assertEqual(proposal["rollback_order"], list(reversed(T.STAGES)))
+            self.assertEqual(proposal["plan"]["preview"], T.digest(binding))
+            for old, new in zip(self.plan["stages"], proposal["plan"]["stages"]):
+                if old["name"] == "device":
+                    self.assertNotEqual(old, new)
+                    self.assertEqual(new, D.DeviceStage(D.Spec(target, 812, 813),
+                                                        Mock()).stage_plan())
+                else:
+                    self.assertEqual(old, new)
+            self.assertNotEqual(T.digest(proposal["plan"]), self.approved)
+            self.assertFalse(proposal["rollback_supported"])
+            self.assertFalse(proposal["native_target_verifier_implemented"])
+            self.assertFalse(proposal["physical_tpm_verified"])
+            self.assertEqual(authority.call_count, 2)
+            authority.assert_called_with(self.current, target)
+            self.assertEqual(self.journal.read(), before)
+            self.assertEqual(C.read_review(self.journal), files)
+        self.coordinator.mutate.assert_not_called()
+        self.coordinator.apply.assert_not_called()
+        self.coordinator.rollback.assert_not_called()
+
+    def test_reboot_rollback_preview_refuses_missing_or_changing_target_review(self):
+        with self.journal.exclusive():
+            self.installed()
+            before = self.journal.read()
+            with self.assertRaisesRegex(B.Refused, "target_review_required"):
+                self.rollback_preview(Mock(return_value=None))
+            with self.assertRaisesRegex(B.Refused, "review_changed"):
+                self.rollback_preview(Mock(side_effect=["7" * 64, "8" * 64]))
+            self.assertEqual(self.journal.read(), before)
+
+    def test_reboot_rollback_preview_refuses_changed_invocation_or_recreated_node(self):
+        with self.journal.exclusive():
+            self.installed()
+            first = self.assess()
+            self.invocation.return_value = "4" * 32
+            second = self.assess()
+            with self.assertRaisesRegex(B.Refused, "review_changed"):
+                self.rollback_preview(observe=Mock(side_effect=[first, second]))
+            self.invocation.return_value = "3" * 32
+            self.current = self.current._replace(inode=999)
+            second = self.assess()
+            with self.assertRaisesRegex(B.Refused, "review_changed"):
+                self.rollback_preview(observe=Mock(side_effect=[first, second]))
+
+    def test_reboot_rollback_preview_refuses_forged_or_other_install_receipt(self):
+        with self.journal.exclusive():
+            self.installed()
+            receipt = self.assess()
+            receipt["evidence"]["install_approval"] = "8" * 64
+            receipt["digest"] = T.digest(receipt["evidence"])
+            with self.assertRaisesRegex(B.Refused, "receipt_unverified"):
+                self.rollback_preview(observe=Mock(return_value=receipt))
+            receipt = self.assess()
+            receipt["evidence"]["observed"]["persistent_stages"]["runtime"] = "0" * 64
+            receipt["digest"] = T.digest(receipt["evidence"])
+            with self.assertRaisesRegex(B.Refused, "persistent_stage_mismatch"):
+                self.rollback_preview(observe=Mock(return_value=receipt))
+
+    def test_reboot_rollback_preview_refuses_same_boot_and_drift(self):
+        with self.journal.exclusive():
+            self.installed()
+            self.boot.return_value = self.old_boot
+            with self.assertRaisesRegex(B.Refused, "new_boot_required"):
+                self.rollback_preview()
+            self.boot.return_value = self.new_boot
+            self.values["policy"] = self.before["policy"]
+            with self.assertRaisesRegex(B.Refused, "persistent_stage_changed"):
+                self.rollback_preview()
+
+
 if __name__ == "__main__":
     unittest.main()

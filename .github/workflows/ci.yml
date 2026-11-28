@@ -110,6 +110,7 @@ jobs:
           python3 -m unittest discover -v -s tests -p test_primary_tpm_broker_postfix_files.py
           python3 -m unittest discover -v -s tests -p test_primary_tpm_broker_cutover.py
           python3 -m unittest discover -v -s tests -p test_primary_tpm_broker_status.py
+          python3 -m py_compile linux/m365_tpm_broker_reboot_rollback.py
           python3 -m unittest discover -v -s tests -p test_primary_tpm_broker_reboot.py
           python3 -m unittest discover -v -s tests -p test_primary_xoauth2_installer_selinux.py
           python3 -m py_compile linux/export-hardware-oauth-cert.py
