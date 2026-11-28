@@ -378,53 +378,101 @@ ROCKY10_DATA_CONTEXT
                 linux/systemd/linuxmailrelay365-primary-tpm-broker.service \
                 linux/selinux/lmr365_tpm_signer.te linux/selinux/lmr365_tpm_signer.fc \
                 linux/udev/99-lmr365-primary-tpm-broker.rules \
-                tests/rocky_vm_primary_broker_install.py tests/rocky_vm_primary_broker_cutover.py \
+                tests/rocky_vm_primary_broker_install.py tests/rocky_vm_primary_broker_cutover.py tests/rocky_vm_primary_broker_reboot.py \
                 linux/preview-primary-mailbox-route.py linux/export-hardware-oauth-cert.py \
                 ci@127.0.0.1:/home/ci/
             case "${LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE:-false}" in
                 true|false) ;;
                 *) exit 1 ;;
             esac
-            ssh "${ssh_opts[@]}" ci@127.0.0.1 "bash -s -- ${LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE:-false}" <<'BROKER_INSTALL' | tee "$work/tpm-broker-install"
+            case "${LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE:-false}" in
+                true|false) ;;
+                *) exit 1 ;;
+            esac
+            if test "${LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE:-false}" = true && test "${LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE:-false}" = true; then
+                echo LMR365_BROKER_ACCEPTANCE_MODES_CONFLICT
+                exit 1
+            fi
+            ssh "${ssh_opts[@]}" ci@127.0.0.1 "bash -s -- ${LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE:-false} ${LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE:-false}" <<'BROKER_INSTALL' | tee "$work/tpm-broker-install"
 set -Eeuo pipefail
 test "$(hostname -s)" = rocky-selinux-ci
 test "$(getenforce)" = Enforcing
 root=/usr/local/libexec/lmr365-kvm-vtpm
 sudo install -d -o root -g root -m 0755 "$root/systemd" "$root/selinux" "$root/udev"
-sudo install -o root -g root -m 0644 /home/ci/m365_tpm_broker_*.py /home/ci/inspect-primary-tpm-broker-install.py /home/ci/rocky_vm_primary_broker_install.py /home/ci/rocky_vm_primary_broker_cutover.py /home/ci/preview-primary-mailbox-route.py /home/ci/export-hardware-oauth-cert.py "$root/"
+sudo install -o root -g root -m 0644 /home/ci/m365_tpm_broker_*.py /home/ci/inspect-primary-tpm-broker-install.py /home/ci/rocky_vm_primary_broker_install.py /home/ci/rocky_vm_primary_broker_cutover.py /home/ci/rocky_vm_primary_broker_reboot.py /home/ci/preview-primary-mailbox-route.py /home/ci/export-hardware-oauth-cert.py "$root/"
 sudo install -o root -g root -m 0644 /home/ci/linuxmailrelay365-primary-tpm-broker.service "$root/systemd/"
 sudo install -o root -g root -m 0644 /home/ci/lmr365_tpm_signer.te /home/ci/lmr365_tpm_signer.fc "$root/selinux/"
 sudo install -o root -g root -m 0644 /home/ci/99-lmr365-primary-tpm-broker.rules "$root/udev/"
 sudo restorecon -R "$root"
-sudo env LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE="$1" GITHUB_ACTIONS=true LMR365_KVM_TPM_BROKER_INSTALL_ACCEPTANCE=true timeout 1200 python3 -I -B "$root/rocky_vm_primary_tpm_pipe.py"
+sudo env LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE="$1" LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE="$2" GITHUB_ACTIONS=true LMR365_KVM_TPM_BROKER_INSTALL_ACCEPTANCE=true timeout 1200 python3 -I -B "$root/rocky_vm_primary_tpm_pipe.py"
 BROKER_INSTALL
-            for expected in \
-                'LMR365_BROKER_INSTALL_REVIEW=verified' \
-                'LMR365_BROKER_INSTALL_APPLY=all_seven_native_stages' \
-                'LMR365_BROKER_INSTALL_PS256=verified_startup' \
-                'LMR365_BROKER_INSTALL_RESTART=new_verified_invocation' \
-                'LMR365_BROKER_INSTALL_ROLLBACK=all_seven_native_stages' \
-                'LMR365_BROKER_INSTALL_BASELINE=restored' \
-                'LMR365_BROKER_INSTALL_CLOUD_TESTED=no' \
-                'LMR365_BROKER_INSTALL_REBOOT_TESTED=no' \
-                'LMR365_BROKER_INSTALL_PHYSICAL_TPM_TESTED=no' \
-                'LMR365_TPM_PIPE_BASELINE=restored' \
-                'LMR365_TPM_PIPE_DEVICE=original_metadata_restored'; do
-                grep -Fxq "$expected" "$work/tpm-broker-install"
-            done
-            if test "${LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE:-false}" = true; then
+            if test "${LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE:-false}" = true; then
                 for expected in \
-                    'LMR365_BROKER_CUTOVER_POLICY=read_enforcing_no_tpm_or_setenforce' \
-                    'LMR365_BROKER_CUTOVER_ENFORCE_NAMESPACE=visible_to_root' \
-                    'LMR365_BROKER_CUTOVER_REVIEW=verified' \
-                    'LMR365_BROKER_CUTOVER_APPLY=exact_client_and_master' \
-                    'LMR365_BROKER_CUTOVER_IPC=confined_local_ps256' \
-                    'LMR365_BROKER_CUTOVER_QUEUE=correlated_and_empty' \
-                    'LMR365_BROKER_CUTOVER_ROLLBACK=exact_route_and_client' \
-                    'LMR365_BROKER_CUTOVER_BASELINE=restored' \
-                    'LMR365_BROKER_CUTOVER_CLOUD_TESTED=no'; do
+                    'LMR365_BROKER_INSTALL_REVIEW=verified' \
+                    'LMR365_BROKER_INSTALL_APPLY=all_seven_native_stages' \
+                    'LMR365_BROKER_INSTALL_PS256=verified_startup' \
+                    'LMR365_BROKER_INSTALL_RESTART=new_verified_invocation' \
+                    'LMR365_BROKER_REBOOT_PREPARED=installed_durable_journal'; do
                     grep -Fxq "$expected" "$work/tpm-broker-install"
                 done
+                old_boot="$(ssh "${ssh_opts[@]}" ci@127.0.0.1 'cat /proc/sys/kernel/random/boot_id')"
+                [[ "$old_boot" =~ ^[0-9a-f-]{36}$ ]]
+                ssh "${ssh_opts[@]}" ci@127.0.0.1 'sudo systemctl reboot' >/dev/null 2>&1 || true
+                rebooted=no
+                for i in $(seq 1 100); do
+                    new_boot="$(ssh "${ssh_opts[@]}" ci@127.0.0.1 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null || true)"
+                    if [[ "$new_boot" =~ ^[0-9a-f-]{36}$ ]] && test "$new_boot" != "$old_boot"; then
+                        rebooted=yes
+                        break
+                    fi
+                    sudo kill -0 "$(sudo cat "$work/vm.pid")"
+                    sleep 5
+                done
+                test "$rebooted" = yes || { echo LMR365_BROKER_REBOOT_TIMEOUT; exit 1; }
+                # No manual start/restart or udev trigger after boot.
+                ssh "${ssh_opts[@]}" ci@127.0.0.1 \
+                    'state=$(sudo timeout 180 systemctl is-system-running --wait || true); case "$state" in running|degraded) ;; *) exit 1;; esac; sudo env GITHUB_ACTIONS=true LMR365_KVM_TPM_BROKER_INSTALL_ACCEPTANCE=true LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE=true timeout 300 python3 -I -B /usr/local/libexec/lmr365-kvm-vtpm/rocky_vm_primary_broker_reboot.py --verify-reboot' | tee "$work/tpm-broker-reboot"
+                for expected in \
+                    'LMR365_BROKER_REBOOT_BOOT=changed' \
+                    'LMR365_BROKER_REBOOT_AUTOSTART=current_boot_ps256' \
+                    'LMR365_BROKER_REBOOT_DEVICE=verified_udev_dac' \
+                    'LMR365_BROKER_REBOOT_JOURNAL=unchanged' \
+                    'LMR365_BROKER_REBOOT_POSTFIX=stopped_unchanged' \
+                    'LMR365_BROKER_REBOOT_ROLLBACK_SUPPORTED=no' \
+                    'LMR365_BROKER_REBOOT_CLOUD_TESTED=no' \
+                    'LMR365_BROKER_REBOOT_PHYSICAL_TPM_TESTED=no'; do
+                    grep -Fxq "$expected" "$work/tpm-broker-reboot"
+                done
+                echo LMR365_BROKER_REBOOT_GUEST=discard_after_acceptance
+            else
+                for expected in \
+                    'LMR365_BROKER_INSTALL_REVIEW=verified' \
+                    'LMR365_BROKER_INSTALL_APPLY=all_seven_native_stages' \
+                    'LMR365_BROKER_INSTALL_PS256=verified_startup' \
+                    'LMR365_BROKER_INSTALL_RESTART=new_verified_invocation' \
+                    'LMR365_BROKER_INSTALL_ROLLBACK=all_seven_native_stages' \
+                    'LMR365_BROKER_INSTALL_BASELINE=restored' \
+                    'LMR365_BROKER_INSTALL_CLOUD_TESTED=no' \
+                    'LMR365_BROKER_INSTALL_REBOOT_TESTED=no' \
+                    'LMR365_BROKER_INSTALL_PHYSICAL_TPM_TESTED=no' \
+                    'LMR365_TPM_PIPE_BASELINE=restored' \
+                    'LMR365_TPM_PIPE_DEVICE=original_metadata_restored'; do
+                    grep -Fxq "$expected" "$work/tpm-broker-install"
+                done
+                if test "${LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE:-false}" = true; then
+                    for expected in \
+                        'LMR365_BROKER_CUTOVER_POLICY=read_enforcing_no_tpm_or_setenforce' \
+                        'LMR365_BROKER_CUTOVER_ENFORCE_NAMESPACE=visible_to_root' \
+                        'LMR365_BROKER_CUTOVER_REVIEW=verified' \
+                        'LMR365_BROKER_CUTOVER_APPLY=exact_client_and_master' \
+                        'LMR365_BROKER_CUTOVER_IPC=confined_local_ps256' \
+                        'LMR365_BROKER_CUTOVER_QUEUE=correlated_and_empty' \
+                        'LMR365_BROKER_CUTOVER_ROLLBACK=exact_route_and_client' \
+                        'LMR365_BROKER_CUTOVER_BASELINE=restored' \
+                        'LMR365_BROKER_CUTOVER_CLOUD_TESTED=no'; do
+                        grep -Fxq "$expected" "$work/tpm-broker-install"
+                    done
+                fi
             fi
         elif test "${LMR365_KVM_TPM_BROKER_ACCEPTANCE:-false}" = true; then
             # Build tools are installed only inside the disposable broker guest.

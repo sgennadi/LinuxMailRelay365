@@ -142,7 +142,20 @@ def run_fixture(F, T, P, config, queue, baseline, snapshot, stopped):
                      if n not in occupied_uids and n not in occupied_gids), None)
     F.need(selected is not None and selected != mail.pw_uid and selected != gid,
            "broker_install_fixture_system_id_unavailable")
-    with tempfile.TemporaryDirectory(prefix="lmr365-install-acceptance-", dir="/run") as folder:
+    reboot = os.environ.get("LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE") == "true"
+    F.need(not reboot or os.environ.get("LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE") != "true",
+           "broker_acceptance_modes_conflict")
+    if reboot:
+        import rocky_vm_primary_broker_reboot as reboot_fixture
+        reboot_fixture.gate()
+        # Only in this disposable reboot test: keep the already stopped
+        # Postfix from starting on the next boot. Do not mask or edit it.
+        F.command("/usr/bin/systemctl", "disable", "postfix.service")
+        exclusive(None, None)
+        directory = reboot_fixture.prepare_directory()
+    else:
+        directory = tempfile.TemporaryDirectory(prefix="lmr365-install-acceptance-", dir="/run")
+    with directory as folder:
         fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:
             journal = C.tx.Journal(fd)
@@ -179,6 +192,13 @@ def run_fixture(F, T, P, config, queue, baseline, snapshot, stopped):
                                coordinator.activation.state(),
                                "broker_install_restart_unverified")
                         print("LMR365_BROKER_INSTALL_RESTART=new_verified_invocation", flush=True)
+                        if reboot:
+                            exclusive(None, None)
+                            reboot_fixture.seal(F, C, A, journal, approved,
+                                restarted["InvocationID"], baseline, handles)
+                            # Caller must preserve provisioned identity, device
+                            # and broker for the host-controlled real reboot.
+                            return True
                         if os.environ.get("LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE") == "true":
                             import rocky_vm_primary_broker_cutover as cutover
                             cutover.run_fixture(F, P, config, queue, baseline,
