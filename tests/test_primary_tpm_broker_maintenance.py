@@ -147,10 +147,38 @@ class MaintenanceTests(unittest.TestCase):
             with self.assertRaisesRegex(T.Refused,"password_not_locked"):
                 M.raw_metadata(info)
             shadow["tss"]=("!",)
-            for bad in (0,65534,65535,4294967295):
+            for bad in (65534,65535,4294967295):
                 info.st_gid=bad
                 with self.assertRaisesRegex(T.Refused,"reserved_id"):
                     M.raw_metadata(info)
+
+    def test_tss_root_device_group_does_not_grant_tss_root_membership(self):
+        info = Mock(st_mode=stat.S_IFCHR|0o660,st_rdev=123,st_uid=59,st_gid=0)
+        tss = pwd.struct_passwd(("tss","x",59,59,"TPM","/dev/null","/sbin/nologin"))
+        root = pwd.struct_passwd(("root","x",0,0,"root","/root","/bin/bash"))
+        tss_group = grp.struct_group(("tss","x",59,[]))
+        root_group = grp.struct_group(("root","x",0,[]))
+        local = {"tss":("x","59","59","TPM","/dev/null","/sbin/nologin"),
+                 "root":("x","0","0","root","/root","/bin/bash")}
+        groups = {"tss":("x","59",""),"root":("x","0","")}
+        shadow = {"tss":("!!",)}
+        with patch.object(M.pwd,"getpwnam",side_effect={"tss":tss,"root":root}.__getitem__), \
+             patch.object(M.pwd,"getpwuid",side_effect={59:tss,0:root}.__getitem__), \
+             patch.object(M.grp,"getgrnam",side_effect={"tss":tss_group,"root":root_group}.__getitem__), \
+             patch.object(M.grp,"getgrgid",side_effect={59:tss_group,0:root_group}.__getitem__), \
+             patch.object(M.C.account,"local_inventory",return_value=(local,groups,shadow,{})):
+            self.assertEqual(M.raw_metadata(info),"tss_root_group")
+            local["other"]=("x","1000","0","","/","/sbin/nologin")
+            with self.assertRaisesRegex(T.Refused,"root_group_unverified"):
+                M.raw_metadata(info)
+            del local["other"]
+            groups["root"]=("x","0","tss")
+            with self.assertRaisesRegex(T.Refused,"root_group_unverified"):
+                M.raw_metadata(info)
+            groups["root"]=("x","0","")
+            info.st_gid=60
+            with self.assertRaisesRegex(T.Refused,"device_mapping"):
+                M.raw_metadata(info)
 
     def test_review_is_not_kernel_exclusion(self):
         report = M.review(lambda: {"scope":"fixture"})

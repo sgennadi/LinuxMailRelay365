@@ -64,8 +64,8 @@ def locked(directory, owner=0, group=0):
 def raw_owner(info):
     """The raw TPM node is observed, not modified.
 
-    Standard package-managed tss:tss is supported only after checking the
-    fixed local account/group and corresponding NSS identity. This is not
+    Package-managed tss:tss and tss:root are supported only after checking
+    the fixed local account/group and corresponding NSS identity. This is not
     authorization for tss or any other process to use the TPM concurrently.
     """
     if info.st_uid == 0:
@@ -74,26 +74,27 @@ def raw_owner(info):
         user, group = pwd.getpwnam("tss"), grp.getgrnam("tss")
         local, groups, shadow, _ = C.account.local_inventory()
         row, group_row = local["tss"], groups["tss"]
-        # A numeric cutoff of 999 is not a portable proof of a service
-        # account. Accept the exact named local identity, including distro
-        # allocated high IDs, but not root, nobody, or invalid UID/GID.
+        # Check the service identity independently of the device group.
+        # Rocky can assign tss:root to the raw node without making tss
+        # a member of root. Only these two exact group mappings qualify.
         need(all(0 < value < 4294967295 and value not in (65534,65535)
-                 for value in (info.st_uid, info.st_gid)),
+                 for value in (info.st_uid, user.pw_gid, group.gr_gid)) and
+             0 <= info.st_gid < 4294967295 and info.st_gid not in (65534,65535),
              "broker_maintenance_raw_tpm_owner_reserved_id")
         need(row[0] == "x" and "tss" in shadow and
              shadow["tss"][0].startswith(("!", "*")),
              "broker_maintenance_raw_tpm_owner_password_not_locked")
-        need((user.pw_uid, user.pw_gid, group.gr_gid) ==
-             (info.st_uid, info.st_gid, info.st_gid),
+        need(user.pw_uid == info.st_uid and user.pw_gid == group.gr_gid and
+             info.st_gid in (0, group.gr_gid),
              "broker_maintenance_raw_tpm_owner_device_mapping")
-        need(pwd.getpwuid(info.st_uid) == user and grp.getgrgid(info.st_gid) == group,
+        need(pwd.getpwuid(info.st_uid) == user and grp.getgrgid(group.gr_gid) == group,
              "broker_maintenance_raw_tpm_owner_nss_mapping")
         need(C.account.numeric(row[1]) == info.st_uid and
-             C.account.numeric(row[2]) == info.st_gid and
-             C.account.numeric(group_row[1]) == info.st_gid,
+             C.account.numeric(row[2]) == group.gr_gid and
+             C.account.numeric(group_row[1]) == group.gr_gid,
              "broker_maintenance_raw_tpm_owner_local_mapping")
         need(sum(C.account.numeric(v[1]) == info.st_uid for v in local.values()) == 1 and
-             sum(C.account.numeric(v[1]) == info.st_gid for v in groups.values()) == 1,
+             sum(C.account.numeric(v[1]) == group.gr_gid for v in groups.values()) == 1,
              "broker_maintenance_raw_tpm_owner_alias")
         need(user.pw_shell in ("/sbin/nologin", "/usr/sbin/nologin", "/bin/false") and
              row[-1] == user.pw_shell,
@@ -101,9 +102,27 @@ def raw_owner(info):
         need(tuple(sorted(group.gr_mem)) == C.account.members(group_row[2]) and
              set(group.gr_mem) <= {"tss"},
              "broker_maintenance_raw_tpm_owner_membership")
-        need(all(name == "tss" or C.account.numeric(v[2]) != info.st_gid
+        need(all(name == "tss" or C.account.numeric(v[2]) != group.gr_gid
                  for name, v in local.items()),
              "broker_maintenance_raw_tpm_owner_primary_group")
+        if info.st_gid == 0:
+            root_group = grp.getgrnam("root")
+            root_user = pwd.getpwnam("root")
+            root_row = groups["root"]
+            need(root_group.gr_gid == 0 and grp.getgrgid(0) == root_group and
+                 root_user.pw_uid == root_user.pw_gid == 0 and
+                 pwd.getpwuid(0) == root_user and
+                 C.account.numeric(root_row[1]) == 0 and
+                 C.account.numeric(local["root"][1]) == 0 and
+                 C.account.numeric(local["root"][2]) == 0 and
+                 sum(C.account.numeric(v[1]) == 0 for v in groups.values()) == 1 and
+                 sum(C.account.numeric(v[1]) == 0 for v in local.values()) == 1 and
+                 tuple(sorted(root_group.gr_mem)) == C.account.members(root_row[2]) and
+                 set(root_group.gr_mem) <= {"root"} and
+                 all(name == "root" or C.account.numeric(v[2]) != 0
+                     for name, v in local.items()),
+                 "broker_maintenance_raw_tpm_root_group_unverified")
+            return "tss_root_group"
         return "tss"
     except (OSError, KeyError, UnicodeError, OverflowError):
         raise Refused("broker_maintenance_raw_tpm_owner_unverified") from None
