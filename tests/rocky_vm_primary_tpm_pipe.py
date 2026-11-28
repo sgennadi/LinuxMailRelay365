@@ -707,6 +707,9 @@ def main():
     F.disposable()
     broker=os.environ.get("LMR365_KVM_TPM_BROKER_ACCEPTANCE")=="true"
     install_candidate=os.environ.get("LMR365_KVM_TPM_BROKER_INSTALL_ACCEPTANCE")=="true"
+    reboot_mode=os.environ.get("LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE")=="true"
+    need(not reboot_mode or install_candidate,"broker_reboot_requires_install_fixture")
+    reboot_prepared=False
     need(not (broker and install_candidate),"exclusive_broker_fixture_mode_required")
     need("VERSION_ID=\"10.3\"" in Path("/etc/os-release").read_text().splitlines(),
          "rocky10_pipe_fixture_required")
@@ -793,7 +796,10 @@ def main():
                  ["app.json","hardware-app.crt","tpm2.cnf"],"unexpected_pem_material")
             if install_candidate:
                 candidate=load("primary_broker_install_fixture","rocky_vm_primary_broker_install.py")
-                candidate.run_fixture(F,T,P,config,queue,baseline,snapshot,stopped)
+                reboot_prepared=candidate.run_fixture(F,T,P,config,queue,baseline,snapshot,stopped) is True
+                if reboot_prepared:
+                    need(reboot_mode,"broker_reboot_unexpected_preserved_fixture")
+                    return
             else:
                 nonce,other=uuid.uuid4().hex,uuid.uuid4().hex
                 need(nonce!=other,"duplicate_nonce")
@@ -872,15 +878,16 @@ def main():
                 need(snapshot(config)==baseline,"fixture_restore_changed")
                 policy_matches()
         finally:
-            device()
-            os.chown(str(DEVICE),original.st_uid,original.st_gid,follow_symlinks=False)
-            os.chmod(str(DEVICE),stat.S_IMODE(original.st_mode))
-            after=device()
-            need((after.st_uid,after.st_gid,after.st_mode)==
-                 (original.st_uid,original.st_gid,original.st_mode) and
-                 os.getxattr(str(DEVICE),"security.selinux",follow_symlinks=False)==label,
-                 "fixture_device_restore_failed")
-            print("LMR365_TPM_PIPE_DEVICE=original_metadata_restored",flush=True)
+            if not reboot_prepared:
+                device()
+                os.chown(str(DEVICE),original.st_uid,original.st_gid,follow_symlinks=False)
+                os.chmod(str(DEVICE),stat.S_IMODE(original.st_mode))
+                after=device()
+                need((after.st_uid,after.st_gid,after.st_mode)==
+                     (original.st_uid,original.st_gid,original.st_mode) and
+                     os.getxattr(str(DEVICE),"security.selinux",follow_symlinks=False)==label,
+                     "fixture_device_restore_failed")
+                print("LMR365_TPM_PIPE_DEVICE=original_metadata_restored",flush=True)
         for path in (app,F.IDENTITY/"hardware-app.crt",F.IDENTITY/"tpm2.cnf",
                      F.PRODUCT,F.SIGNER,F.WORKER):
             path.unlink()
