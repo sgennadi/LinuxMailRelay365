@@ -76,6 +76,39 @@ class NativeBrokerInstallContractTests(unittest.TestCase):
             self.assertIn("'" + full + "'", shell)
             self.assertIn(full, fixture)
 
+    def test_native_recovery_requires_three_boots_and_durable_fixture_baseline(self):
+        workflow = (ROOT / ".github/workflows/rocky-enforcing-vm.yml").read_text()
+        shell = (ROOT / "tests/rocky_vm_boot_enforcing.sh").read_text()
+        fixture = (ROOT / "tests/rocky_vm_primary_broker_recovery.py").read_text()
+        install = (ROOT / "tests/rocky_vm_primary_broker_install.py").read_text()
+        self.assertIn("LMR365_KVM_TPM_BROKER_RECOVERY_ACCEPTANCE: " +
+                      "${{ github.ref_name == 'feature/primary-tpm-broker-reboot-native-acceptance' }}", workflow)
+        self.assertIn('test "$third_boot" != "$second_boot"', shell)
+        self.assertIn('test "$third_boot" != "$old_boot"', shell)
+        self.assertIn('recovery_fixture.baseline_rule(F, C, D, before_device)', install)
+        self.assertIn('98-lmr365-fixture-tpm-baseline.rules', fixture)
+        self.assertIn('J.native_prepare(', fixture)
+        self.assertIn('N.execute_native(', fixture)
+        self.assertIn('again["progressed"] is False', fixture)
+        self.assertIn('recovery.read()', fixture)
+        self.assertIn('"boot_mismatch" in str(exc)', fixture)
+        for marker in (
+            "BASELINE_RULE=explicit_fixture_only", "REVIEW=separate_native_target",
+            "PREPARE=durable_reverse_journal", "EXECUTE=all_seven_native_stages",
+            "CURRENT_DAC=exact_reviewed_node", "IDEMPOTENT=verified", "HISTORY=unchanged",
+            "PREPARED_THIRD_BOOT=durable_receipt", "THIRD_BOOT=changed",
+            "FUTURE_DAC=fixture_rule_verified",
+            "BASELINE=broker_absent_policy_identity_queue_unchanged",
+            "OLD_APPROVAL=refused", "CLOUD_TESTED=no", "PHYSICAL_TPM_TESTED=no"):
+            full = "LMR365_BROKER_RECOVERY_" + marker
+            self.assertIn("'" + full + "'", shell)
+            self.assertIn(full, fixture)
+        third = fixture.split("def verify_third():", 1)[1]
+        self.assertNotIn("os.chown(", third)
+        self.assertNotIn("os.chmod(", third)
+        self.assertNotIn('"--action=change"', third)
+        self.assertNotIn('N.execute_native(', third)
+
 
 if __name__ == "__main__":
     unittest.main()

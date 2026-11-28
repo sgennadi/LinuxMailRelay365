@@ -148,6 +148,9 @@ def run_fixture(F, T, P, config, queue, baseline, snapshot, stopped):
     if reboot:
         import rocky_vm_primary_broker_reboot as reboot_fixture
         reboot_fixture.gate()
+        if os.environ.get("LMR365_KVM_TPM_BROKER_RECOVERY_ACCEPTANCE") == "true":
+            import rocky_vm_primary_broker_recovery as recovery_fixture
+            recovery_fixture.baseline_rule(F, C, D, before_device)
         # Only in this disposable reboot test: keep the already stopped
         # Postfix from starting on the next boot. Do not mask or edit it.
         F.command("/usr/bin/systemctl", "disable", "postfix.service")

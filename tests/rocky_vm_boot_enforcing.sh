@@ -378,7 +378,7 @@ ROCKY10_DATA_CONTEXT
                 linux/systemd/linuxmailrelay365-primary-tpm-broker.service \
                 linux/selinux/lmr365_tpm_signer.te linux/selinux/lmr365_tpm_signer.fc \
                 linux/udev/99-lmr365-primary-tpm-broker.rules \
-                tests/rocky_vm_primary_broker_install.py tests/rocky_vm_primary_broker_cutover.py tests/rocky_vm_primary_broker_reboot.py \
+                tests/rocky_vm_primary_broker_install.py tests/rocky_vm_primary_broker_cutover.py tests/rocky_vm_primary_broker_reboot.py tests/rocky_vm_primary_broker_recovery.py \
                 linux/preview-primary-mailbox-route.py linux/export-hardware-oauth-cert.py \
                 ci@127.0.0.1:/home/ci/
             case "${LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE:-false}" in
@@ -393,18 +393,23 @@ ROCKY10_DATA_CONTEXT
                 echo LMR365_BROKER_ACCEPTANCE_MODES_CONFLICT
                 exit 1
             fi
-            ssh "${ssh_opts[@]}" ci@127.0.0.1 "bash -s -- ${LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE:-false} ${LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE:-false}" <<'BROKER_INSTALL' | tee "$work/tpm-broker-install"
+            case "${LMR365_KVM_TPM_BROKER_RECOVERY_ACCEPTANCE:-false}" in
+                true) test "${LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE:-false}" = true ;;
+                false) ;;
+                *) exit 1 ;;
+            esac
+            ssh "${ssh_opts[@]}" ci@127.0.0.1 "bash -s -- ${LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE:-false} ${LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE:-false} ${LMR365_KVM_TPM_BROKER_RECOVERY_ACCEPTANCE:-false}" <<'BROKER_INSTALL' | tee "$work/tpm-broker-install"
 set -Eeuo pipefail
 test "$(hostname -s)" = rocky-selinux-ci
 test "$(getenforce)" = Enforcing
 root=/usr/local/libexec/lmr365-kvm-vtpm
 sudo install -d -o root -g root -m 0755 "$root/systemd" "$root/selinux" "$root/udev"
-sudo install -o root -g root -m 0644 /home/ci/m365_tpm_broker_*.py /home/ci/inspect-primary-tpm-broker-install.py /home/ci/rocky_vm_primary_broker_install.py /home/ci/rocky_vm_primary_broker_cutover.py /home/ci/rocky_vm_primary_broker_reboot.py /home/ci/preview-primary-mailbox-route.py /home/ci/export-hardware-oauth-cert.py "$root/"
+sudo install -o root -g root -m 0644 /home/ci/m365_tpm_broker_*.py /home/ci/inspect-primary-tpm-broker-install.py /home/ci/rocky_vm_primary_broker_install.py /home/ci/rocky_vm_primary_broker_cutover.py /home/ci/rocky_vm_primary_broker_reboot.py /home/ci/rocky_vm_primary_broker_recovery.py /home/ci/preview-primary-mailbox-route.py /home/ci/export-hardware-oauth-cert.py "$root/"
 sudo install -o root -g root -m 0644 /home/ci/linuxmailrelay365-primary-tpm-broker.service "$root/systemd/"
 sudo install -o root -g root -m 0644 /home/ci/lmr365_tpm_signer.te /home/ci/lmr365_tpm_signer.fc "$root/selinux/"
 sudo install -o root -g root -m 0644 /home/ci/99-lmr365-primary-tpm-broker.rules "$root/udev/"
 sudo restorecon -R "$root"
-sudo env LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE="$1" LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE="$2" GITHUB_ACTIONS=true LMR365_KVM_TPM_BROKER_INSTALL_ACCEPTANCE=true timeout 1200 python3 -I -B "$root/rocky_vm_primary_tpm_pipe.py"
+sudo env LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE="$1" LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE="$2" LMR365_KVM_TPM_BROKER_RECOVERY_ACCEPTANCE="$3" GITHUB_ACTIONS=true LMR365_KVM_TPM_BROKER_INSTALL_ACCEPTANCE=true timeout 1200 python3 -I -B "$root/rocky_vm_primary_tpm_pipe.py"
 BROKER_INSTALL
             if test "${LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE:-false}" = true; then
                 for expected in \
@@ -443,6 +448,47 @@ BROKER_INSTALL
                     'LMR365_BROKER_REBOOT_PHYSICAL_TPM_TESTED=no'; do
                     grep -Fxq "$expected" "$work/tpm-broker-reboot"
                 done
+                if test "${LMR365_KVM_TPM_BROKER_RECOVERY_ACCEPTANCE:-false}" = true; then
+                    grep -Fxq 'LMR365_BROKER_RECOVERY_BASELINE_RULE=explicit_fixture_only' "$work/tpm-broker-install"
+                    ssh "${ssh_opts[@]}" ci@127.0.0.1 \
+                        'sudo env GITHUB_ACTIONS=true LMR365_KVM_TPM_BROKER_INSTALL_ACCEPTANCE=true LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE=true LMR365_KVM_TPM_BROKER_RECOVERY_ACCEPTANCE=true timeout 1500 python3 -I -B /usr/local/libexec/lmr365-kvm-vtpm/rocky_vm_primary_broker_recovery.py --rollback' | tee "$work/tpm-broker-recovery"
+                    for expected in \
+                        'LMR365_BROKER_RECOVERY_REVIEW=separate_native_target' \
+                        'LMR365_BROKER_RECOVERY_PREPARE=durable_reverse_journal' \
+                        'LMR365_BROKER_RECOVERY_EXECUTE=all_seven_native_stages' \
+                        'LMR365_BROKER_RECOVERY_CURRENT_DAC=exact_reviewed_node' \
+                        'LMR365_BROKER_RECOVERY_IDEMPOTENT=verified' \
+                        'LMR365_BROKER_RECOVERY_HISTORY=unchanged' \
+                        'LMR365_BROKER_RECOVERY_PREPARED_THIRD_BOOT=durable_receipt'; do
+                        grep -Fxq "$expected" "$work/tpm-broker-recovery"
+                    done
+                    second_boot="$new_boot"
+                    test "$(ssh "${ssh_opts[@]}" ci@127.0.0.1 'cat /proc/sys/kernel/random/boot_id')" = "$second_boot"
+                    ssh "${ssh_opts[@]}" ci@127.0.0.1 'sudo systemctl reboot' >/dev/null 2>&1 || true
+                    third_boot_verified=no
+                    for i in $(seq 1 100); do
+                        third_boot="$(ssh "${ssh_opts[@]}" ci@127.0.0.1 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null || true)"
+                        if [[ "$third_boot" =~ ^[0-9a-f-]{36}$ ]] && test "$third_boot" != "$second_boot" && test "$third_boot" != "$old_boot"; then
+                            third_boot_verified=yes
+                            break
+                        fi
+                        sudo kill -0 "$(sudo cat "$work/vm.pid")"
+                        sleep 5
+                    done
+                    test "$third_boot_verified" = yes || { echo LMR365_BROKER_RECOVERY_THIRD_BOOT_TIMEOUT; exit 1; }
+                    # No post-rollback device permission repair or service start.
+                    ssh "${ssh_opts[@]}" ci@127.0.0.1 \
+                        'state=$(sudo timeout 180 systemctl is-system-running --wait || true); case "$state" in running|degraded) ;; *) exit 1;; esac; sudo env GITHUB_ACTIONS=true LMR365_KVM_TPM_BROKER_INSTALL_ACCEPTANCE=true LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE=true LMR365_KVM_TPM_BROKER_RECOVERY_ACCEPTANCE=true timeout 300 python3 -I -B /usr/local/libexec/lmr365-kvm-vtpm/rocky_vm_primary_broker_recovery.py --verify-third-boot' | tee "$work/tpm-broker-recovery-third"
+                    for expected in \
+                        'LMR365_BROKER_RECOVERY_THIRD_BOOT=changed' \
+                        'LMR365_BROKER_RECOVERY_FUTURE_DAC=fixture_rule_verified' \
+                        'LMR365_BROKER_RECOVERY_BASELINE=broker_absent_policy_identity_queue_unchanged' \
+                        'LMR365_BROKER_RECOVERY_OLD_APPROVAL=refused' \
+                        'LMR365_BROKER_RECOVERY_CLOUD_TESTED=no' \
+                        'LMR365_BROKER_RECOVERY_PHYSICAL_TPM_TESTED=no'; do
+                        grep -Fxq "$expected" "$work/tpm-broker-recovery-third"
+                    done
+                fi
                 echo LMR365_BROKER_REBOOT_GUEST=discard_after_acceptance
             else
                 for expected in \

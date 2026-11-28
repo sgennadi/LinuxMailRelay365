@@ -19,6 +19,7 @@ on:
       - feature/primary-tpm-broker-native-cutover
       - feature/primary-tpm-broker-reboot-review
       - feature/primary-tpm-broker-integrated-acceptance
+      - feature/primary-tpm-broker-reboot-native-acceptance
     paths:
       - .github/workflows/rocky-enforcing-vm.yml
       - tests/rocky_vm_*.sh
@@ -131,10 +132,10 @@ jobs:
         run: bash tests/rocky_vm_boot_enforcing.sh
 
   kvm-native-tpm-broker-reboot:
-    name: Rocky 10.3 TPM Broker real reboot acceptance (swtpm)
-    if: github.ref_name == 'feature/primary-tpm-broker-reboot-review' || github.ref_name == 'feature/primary-tpm-broker-integrated-acceptance'
+    name: Rocky 10.3 TPM Broker real reboot and conditional recovery (swtpm)
+    if: github.ref_name == 'feature/primary-tpm-broker-reboot-review' || github.ref_name == 'feature/primary-tpm-broker-integrated-acceptance' || github.ref_name == 'feature/primary-tpm-broker-reboot-native-acceptance'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
         with:
@@ -143,7 +144,7 @@ jobs:
         shell: bash
         run: |
           bash -n tests/rocky_vm_boot_enforcing.sh
-          python3 -m py_compile tests/rocky_vm_primary_tpm_device.py linux/manage-tpm-oauth-key.py tests/rocky_vm_primary_tpm_pipe.py tests/rocky_vm_primary_pipe_worker.py tests/rocky_vm_primary_pipe_enforcing.py tests/rocky_vm_primary_broker_install.py tests/rocky_vm_primary_broker_cutover.py tests/rocky_vm_primary_broker_reboot.py
+          python3 -m py_compile tests/rocky_vm_primary_tpm_device.py linux/manage-tpm-oauth-key.py tests/rocky_vm_primary_tpm_pipe.py tests/rocky_vm_primary_pipe_worker.py tests/rocky_vm_primary_pipe_enforcing.py tests/rocky_vm_primary_broker_install.py tests/rocky_vm_primary_broker_cutover.py tests/rocky_vm_primary_broker_reboot.py tests/rocky_vm_primary_broker_recovery.py
           python3 -m py_compile linux/m365_tpm_broker_*.py linux/inspect-primary-tpm-broker-install.py
       - name: Boot Rocky 10.3 and require native TPM2 provider PS256
         shell: bash
@@ -156,4 +157,5 @@ jobs:
           LMR365_KVM_TPM_BROKER_INSTALL_ACCEPTANCE: 'true'
           LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE: 'false'
           LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE: 'true'
+          LMR365_KVM_TPM_BROKER_RECOVERY_ACCEPTANCE: ${{ github.ref_name == 'feature/primary-tpm-broker-reboot-native-acceptance' }}
         run: bash tests/rocky_vm_boot_enforcing.sh

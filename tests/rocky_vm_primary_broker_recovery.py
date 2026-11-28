@@ -1,0 +1,265 @@
+"""Three-boot native rollback acceptance, disposable Rocky 10.3 swtpm only.
+
+The first boot has an explicit fixture-only baseline udev rule, installed
+before the original broker review. The broker's later final assignment
+overrides it. After rollback, the host reboots without manually setting
+device DAC or starting a service. The third boot must independently show
+the original fixture baseline. This proves this rule configuration only,
+not arbitrary production udev rule semantics or physical TPM continuity.
+"""
+import json
+import os
+from pathlib import Path
+import sys
+
+# -I excludes the script directory. Verify the fixed root-owned package
+# before adding its path, exactly as the existing reboot fixture does.
+import stat
+HERE = Path(__file__).resolve().parent
+for directory in (HERE,) + tuple(HERE.parents):
+    meta = directory.lstat()
+    if not stat.S_ISDIR(meta.st_mode) or meta.st_uid != 0 or meta.st_mode & 0o6022:
+        raise RuntimeError("broker_recovery_untrusted_fixture")
+if str(HERE) not in sys.path:
+    sys.path.insert(0, str(HERE))
+import rocky_vm_primary_broker_reboot as Boot
+
+FLAG = "LMR365_KVM_TPM_BROKER_RECOVERY_ACCEPTANCE"
+BASELINE_RULE = "98-lmr365-fixture-tpm-baseline.rules"
+BASELINE_BYTES = (b'SUBSYSTEM=="tpmrm", KERNEL=="tpmrm0", '
+                  b'OWNER="root", GROUP="m365mailer", MODE="0660"\n')
+RECEIPT = "fixture-recovery.json"
+
+
+def gate():
+    Boot.gate()
+    if os.environ.get(FLAG) != "true":
+        raise RuntimeError("broker_recovery_disposable_gate")
+
+
+def baseline_rule(F, C, D, before):
+    gate()
+    F.disposable()
+    with C.files.open_trusted_directory(Path("/etc/udev/rules.d")) as fd:
+        C.files.write_regular(fd, BASELINE_RULE, BASELINE_BYTES, 0, 0, 0o644)
+        os.fsync(fd)
+    C.udev_command(["control", "--reload-rules"])
+    C.udev_command(["trigger", "--action=change", "--settle", before.sysfs])
+    F.need(D.observe_native() == before, "broker_recovery_fixture_baseline_dac")
+    print("LMR365_BROKER_RECOVERY_BASELINE_RULE=explicit_fixture_only", flush=True)
+
+
+def read_json(C, fd, name, maximum):
+    raw = C.files.read_regular(fd, name, 0, 0, 0o600, maximum)
+    value = json.loads(raw.decode("ascii"), object_pairs_hook=C.tx.unique)
+    C.need(raw == C.tx.canonical(value), "broker_recovery_fixture_noncanonical")
+    return value
+
+
+def proof(C, F, journal):
+    saved = read_json(C, journal.fd, Boot.PROOF, 8192)
+    review, pp = C.read_review(journal)
+    state = journal.read()
+    F.need(type(saved) is dict and set(saved) ==
+           {"schema", "boot", "approval", "invocation", "journal", "review",
+            "policy", "config", "handles"} and saved["schema"] == 1 and
+           state is not None and state["phase"] == "installed" and
+           state["approval"] == saved["approval"] and
+           C.tx.digest(state) == saved["journal"] and
+           C.tx.digest(review) == saved["review"] and review["boot"] == saved["boot"] and
+           C.policy.sha_bytes(pp) == saved["policy"] and
+           saved["handles"] == ["0x81010001", "0x81010002"],
+           "broker_recovery_fixture_original_changed")
+    return saved, review, pp, state
+
+
+def common(F, C, V, review, saved, config, queue):
+    F.disposable()
+    V.stopped(queue)
+    F.need(Boot.config_digest(C, V.snapshot(config)) == saved["config"] and
+           C.identity.read_primary_snapshot().approval_digest() == review["identity"] and
+           sorted(V.T.read_capabilities()) == saved["handles"],
+           "broker_recovery_fixture_baseline_changed")
+    with C.files.open_trusted_directory(Path("/etc/udev/rules.d")) as fd:
+        F.need(C.files.read_regular(fd, BASELINE_RULE, 0, 0, 0o644, 8192) ==
+               BASELINE_BYTES, "broker_recovery_fixture_rule_changed")
+
+
+def restored(F, C, V, N, review, target, config, queue, saved, current_boot):
+    common(F, C, V, review, saved, config, queue)
+    inspector = C.load_preview()
+    inspector.absent_install()
+    a, p, d, s = C.decode_review(review)
+    F.need(C.policy.inventory() == p.baseline and
+           C.account.observe_native(a) == "absent",
+           "broker_recovery_fixture_policy_or_account")
+    N.verify_route_free(inspector, N.Route.load_primary())
+    actual = C.device.observe_native()
+    expected = C.device.Evidence(**target)
+    F.need(actual.boot == current_boot and actual.sysfs == expected.sysfs and
+           (actual.label, actual.uid, actual.gid, actual.mode) ==
+           (expected.label, expected.uid, expected.gid, expected.mode),
+           "broker_recovery_fixture_restored_dac")
+    return actual
+
+
+def run():
+    gate()
+    import rocky_vm_primary_tpm_pipe as V
+    import m365_tpm_broker_recovery_native as N
+    C, J, E, F = N.C, N.J, N.E, V.F
+    F.disposable()  # first reboot verification has recreated the boot marker
+    boot = N.J.B.boot_id(F.BOOT.read_text().strip())
+    with C.files.open_trusted_directory(Boot.ROOT) as fd:
+        journal = C.tx.Journal(fd)
+        with journal.exclusive():
+            saved, review, pp, state = proof(C, F, journal)
+            F.need(boot != saved["boot"] and not C.files.exists(fd, RECEIPT),
+                   "broker_recovery_fixture_second_boot_required")
+            config = V.P.open_directory(V.P.CONFIG)
+            try:
+                queue = V.P.open_directory(V.P.QUEUE, strict=False)
+                try:
+                    def exclusive(stage, direction):
+                        F.disposable()
+                        V.stopped(queue)
+                        F.need(Boot.config_digest(C, V.snapshot(config)) == saved["config"],
+                               "broker_recovery_fixture_postfix_changed")
+                    common(F, C, V, review, saved, config, queue)
+                    print("LMR365_BROKER_RECOVERY_STAGE=target_review", flush=True)
+                    target = J.V.native_review(journal, saved["approval"], exclusive)
+                    target_approval = target["digest"]
+                    F.need(target_approval == C.tx.digest(target["evidence"]),
+                           "broker_recovery_fixture_target_unverified")
+                    proposal = J.V.native_preview(journal, saved["approval"],
+                                                  target_approval, exclusive)
+                    approval = proposal["digest"]
+                    F.need(approval == C.tx.digest(proposal["proposal"]),
+                           "broker_recovery_fixture_proposal_unverified")
+                    print("LMR365_BROKER_RECOVERY_REVIEW=separate_native_target", flush=True)
+                    prepared = J.native_prepare(journal, saved["approval"],
+                        target_approval, approval, J.PREPARE, exclusive)
+                    F.need(prepared["state"] == "rollback_prepared" and
+                           prepared["completed"] == len(C.tx.STAGES) and
+                           prepared["changes_applied"] is False,
+                           "broker_recovery_fixture_prepare_unverified")
+                    print("LMR365_BROKER_RECOVERY_PREPARE=durable_reverse_journal", flush=True)
+                    print("LMR365_BROKER_RECOVERY_STAGE=execute", flush=True)
+                    result = N.execute_native(journal, saved["approval"], approval,
+                                              E.EXECUTE, exclusive)
+                    F.need(result["state"] == "rollback_verified_current_boot" and
+                           result["completed"] == 0 and result["progressed"] is True and
+                           result["original_journal_unchanged"] is True,
+                           "broker_recovery_fixture_execution_unverified")
+                    binding = proposal["proposal"]["binding"]
+                    actual = restored(F, C, V, N, review, binding["target_device"],
+                                      config, queue, saved, boot)
+                    F.need(actual._asdict() == binding["target_device"],
+                           "broker_recovery_fixture_current_inode_changed")
+                    again = N.execute_native(journal, saved["approval"], approval,
+                                             E.EXECUTE, exclusive)
+                    F.need(again["progressed"] is False and
+                           again["journal"] == result["journal"],
+                           "broker_recovery_fixture_idempotence")
+                    with J.open_recovery(journal, saved["approval"], approval,
+                                         lambda: boot) as recovery:
+                        original_report, final = recovery.read()
+                        F.need(original_report == proposal and
+                               final["phase"] == "rolled_back" and final["completed"] == 0 and
+                               final["pending"] is None and C.tx.digest(final) == result["journal"],
+                               "broker_recovery_fixture_final_cursor")
+                    F.need(journal.read() == state and C.read_review(journal) == (review, pp),
+                           "broker_recovery_fixture_history_changed")
+                    data = {"schema": 1, "boot": boot, "proposal": approval,
+                            "journal": result["journal"], "original": saved["journal"],
+                            "target": binding["target_device"]}
+                    C.files.write_regular(fd, RECEIPT, C.tx.canonical(data), 0, 0, 0o600)
+                    os.fsync(fd)
+                    print("LMR365_BROKER_RECOVERY_EXECUTE=all_seven_native_stages", flush=True)
+                    print("LMR365_BROKER_RECOVERY_CURRENT_DAC=exact_reviewed_node", flush=True)
+                    print("LMR365_BROKER_RECOVERY_IDEMPOTENT=verified", flush=True)
+                    print("LMR365_BROKER_RECOVERY_HISTORY=unchanged", flush=True)
+                    print("LMR365_BROKER_RECOVERY_PREPARED_THIRD_BOOT=durable_receipt", flush=True)
+                finally:
+                    os.close(queue)
+            finally:
+                os.close(config)
+
+
+def verify_third():
+    gate()
+    import rocky_vm_primary_tpm_pipe as V
+    import m365_tpm_broker_recovery_native as N
+    C, J, F = N.C, N.J, V.F
+    F.need(F.command("/usr/bin/hostname", "-s").strip() == b"rocky-selinux-ci",
+           "broker_recovery_fixture_hostname")
+    boot = J.B.boot_id(F.BOOT.read_text().strip())
+    with C.files.open_trusted_directory(Boot.ROOT) as fd:
+        journal = C.tx.Journal(fd)
+        with journal.exclusive():
+            saved, review, pp, state = proof(C, F, journal)
+            receipt = read_json(C, fd, RECEIPT, 8192)
+            F.need(set(receipt) == {"schema", "boot", "proposal", "journal",
+                                   "original", "target"} and receipt["schema"] == 1 and
+                   boot != saved["boot"] and boot != J.B.boot_id(receipt["boot"]) and
+                   receipt["original"] == saved["journal"] and
+                   C.tx.sha(receipt["proposal"]) and C.tx.sha(receipt["journal"]),
+                   "broker_recovery_fixture_third_boot_required")
+            # Inspect the old boot's journal as historical evidence only.
+            # The actual recovery API must refuse a new boot.
+            child = os.open(J.DIRECTORY, C.files.DIR_FLAGS, dir_fd=fd)
+            try:
+                C.files.directory_id(child, 0, 0, 0o700)
+                report = read_json(C, child, J.PROPOSAL, J.MAX_PROPOSAL)
+                final = C.tx.validate_state(read_json(C, child, C.tx.STATE, C.tx.MAX_STATE))
+                F.need(report["digest"] == receipt["proposal"] == C.tx.digest(report["proposal"]) and
+                       report["proposal"]["binding"]["target_device"] == receipt["target"] and
+                       final["phase"] == "rolled_back" and final["completed"] == 0 and
+                       final["pending"] is None and C.tx.digest(final) == receipt["journal"] and
+                       final["plan"] == report["proposal"]["plan"],
+                       "broker_recovery_fixture_durable_final_changed")
+            finally:
+                os.close(child)
+            try:
+                with J.open_recovery(journal, saved["approval"], receipt["proposal"],
+                                     lambda: boot) as recovery:
+                    recovery.read()
+            except C.tx.Refused as exc:
+                F.need("boot_mismatch" in str(exc), "broker_recovery_fixture_wrong_refusal")
+            else:
+                raise RuntimeError("broker_recovery_fixture_old_approval_reused")
+            F.need(not os.path.lexists(str(F.MARKER)), "broker_recovery_fixture_old_marker")
+            marker = os.open(str(F.MARKER), C.files.WRITE_FLAGS, 0o600)
+            with os.fdopen(marker, "wb") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(F.BOOT.read_bytes())
+                stream.flush()
+                os.fsync(stream.fileno())
+            F.disposable()
+            config = V.P.open_directory(V.P.CONFIG)
+            try:
+                queue = V.P.open_directory(V.P.QUEUE, strict=False)
+                try:
+                    restored(F, C, V, N, review, receipt["target"],
+                             config, queue, saved, boot)
+                    F.need(journal.read() == state and C.read_review(journal) == (review, pp),
+                           "broker_recovery_fixture_history_changed")
+                    print("LMR365_BROKER_RECOVERY_THIRD_BOOT=changed", flush=True)
+                    print("LMR365_BROKER_RECOVERY_FUTURE_DAC=fixture_rule_verified", flush=True)
+                    print("LMR365_BROKER_RECOVERY_BASELINE=broker_absent_policy_identity_queue_unchanged", flush=True)
+                    print("LMR365_BROKER_RECOVERY_OLD_APPROVAL=refused", flush=True)
+                    print("LMR365_BROKER_RECOVERY_CLOUD_TESTED=no", flush=True)
+                    print("LMR365_BROKER_RECOVERY_PHYSICAL_TPM_TESTED=no", flush=True)
+                finally:
+                    os.close(queue)
+            finally:
+                os.close(config)
+
+
+if __name__ == "__main__":
+    if sys.argv[1:] == ["--rollback"]:
+        run()
+    elif sys.argv[1:] == ["--verify-third-boot"]:
+        verify_third()
+    else:
+        sys.exit(2)
