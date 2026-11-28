@@ -23,12 +23,14 @@ import m365_tpm_broker_files as files
 import m365_tpm_broker_policy as policy
 import m365_tpm_broker_service as service
 import m365_tpm_broker_transaction as tx
+import m365_tpm_broker_systemd as systemd
 
 UNIT = files.UNIT
 UNIT_PATH = Path("/etc/systemd/system") / UNIT
 ENABLE_LINK = UNIT_PATH.parent / "multi-user.target.wants" / UNIT
 SYSTEMCTL = Path("/usr/bin/systemctl")
 JOURNALCTL = Path("/usr/bin/journalctl")
+BUSCTL = Path("/usr/bin/busctl")
 READY = "LMR365_TPM_BROKER_READY"
 WAIT_SECONDS = 150
 ENV = {"PATH": "/usr/sbin:/usr/bin:/sbin:/bin", "LC_ALL": "C", "HOME": "/nonexistent"}
@@ -58,7 +60,7 @@ def validate(spec):
 
 
 def command(tool, args):
-    need(os.geteuid() == 0 and tool in (SYSTEMCTL, JOURNALCTL),
+    need(os.geteuid() == 0 and tool in (SYSTEMCTL, JOURNALCTL, BUSCTL),
          "broker_activation_command_refused")
     with files.open_trusted_directory(tool.parent):
         meta = tool.lstat()
@@ -92,8 +94,23 @@ def properties(raw, keys):
 
 
 def show(run, keys):
-    return properties(run(SYSTEMCTL, ["show", "--all", UNIT] +
-                          ["-p" + key for key in keys]), keys)
+    arrays = tuple(key for key in keys if key in systemd.ARRAYS)
+    scalar = tuple(key for key in keys if key not in systemd.ARRAYS)
+    values = properties(run(SYSTEMCTL, ["show", "--all", UNIT] +
+                            ["-p" + key for key in scalar]), scalar)
+    # A genuinely absent unit may be unloaded between D-Bus calls. Do
+    # not invent empty arrays: use None solely for not-found observations.
+    # The absent branch also requires no installed fragment or enable link.
+    try:
+        for name in arrays:
+            if values.get("LoadState") == "not-found":
+                values[name] = None
+            else:
+                raw = run(BUSCTL, systemd.array_args(UNIT, name))
+                values[name] = systemd.parse_array(raw.decode("ascii"), name)
+    except (systemd.ArrayError, UnicodeError):
+        raise Refused("broker_activation_typed_array_unverified") from None
+    return values
 
 
 def unit_verified(spec):
@@ -126,7 +143,7 @@ def inactive(status):
 
 def loaded(status):
     return (status["LoadState"] == "loaded" and status["FragmentPath"] == str(UNIT_PATH) and
-            status["DropInPaths"] == "" and status["NeedDaemonReload"] == "no")
+            status["DropInPaths"] == () and status["NeedDaemonReload"] == "no")
 
 
 def active(status):
@@ -143,10 +160,11 @@ def active(status):
 def verify_sandbox(run):
     values = show(run, tuple(SANDBOX) + ("DeviceAllow", "BindPaths"))
     need(all(values[key] == expected for key, expected in SANDBOX.items()) and
-         values["DeviceAllow"] == "/dev/tpmrm0 rw" and
-         values["BindPaths"] in ("/dev/tpmrm0:/dev/tpmrm0",
-                                  "/dev/tpmrm0:/dev/tpmrm0:rbind",
-                                  "/dev/tpmrm0"), "broker_activation_sandbox_unverified")
+         values["DeviceAllow"] == (("/dev/tpmrm0", "rw"),) and
+         values["BindPaths"] in (
+             (("/dev/tpmrm0", "/dev/tpmrm0", "false", "0"),),
+             (("/dev/tpmrm0", "/dev/tpmrm0", "false", "16384"),)),
+         "broker_activation_sandbox_unverified")
 
 
 def process_fields(raw):
@@ -252,7 +270,7 @@ class ActivationStage:
             # installed and systemd has not been reloaded. No process is live.
             need((status["LoadState"] == "not-found" and not status["FragmentPath"]) or
                  (present and status["LoadState"] == "loaded" and
-                  status["FragmentPath"] == str(UNIT_PATH) and not status["DropInPaths"]),
+                  status["FragmentPath"] == str(UNIT_PATH) and status["DropInPaths"] == ()),
                  "broker_activation_inactive_unit_unverified")
             result = False
         elif present and enabled and status["UnitFileState"] == "enabled" and active(status):

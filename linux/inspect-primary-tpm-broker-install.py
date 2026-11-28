@@ -23,6 +23,7 @@ import sys
 import m365_tpm_broker_bootstrap as bootstrap
 import m365_tpm_broker_identity as identity
 import m365_tpm_broker_service as service
+import m365_tpm_broker_systemd as systemd
 
 HERE = Path(__file__).absolute().parent
 UNIT = "linuxmailrelay365-primary-tpm-broker.service"
@@ -56,6 +57,7 @@ ARTIFACTS = (
 )
 TOOLS = {
     "systemctl": "/usr/bin/systemctl",
+    "busctl": "/usr/bin/busctl",
     "semodule": "/usr/sbin/semodule",
     "postconf": "/usr/sbin/postconf",
     "openssl": "/usr/bin/openssl",
@@ -137,8 +139,17 @@ def parse_properties(raw, keys):
 
 
 def unit_status(unit, keys, run=command):
-    raw = run("systemctl", ["show", "--all", unit] + ["-p" + k for k in keys])
-    return parse_properties(raw, keys)
+    arrays = tuple(k for k in keys if k in systemd.ARRAYS)
+    scalar = tuple(k for k in keys if k not in systemd.ARRAYS)
+    raw = run("systemctl", ["show", "--all", unit] + ["-p" + k for k in scalar])
+    values = parse_properties(raw, scalar)
+    try:
+        for name in arrays:
+            values[name] = systemd.parse_array(
+                run("busctl", systemd.array_args(unit, name)), name)
+    except systemd.ArrayError:
+        raise Refused("broker_systemd_typed_array_unverified") from None
+    return values
 
 
 def require_postfix_baseline(values):
@@ -146,9 +157,9 @@ def require_postfix_baseline(values):
          all(values[k] == v for k, v in {
              "LoadState": "loaded", "ActiveState": "inactive", "SubState": "dead",
              "MainPID": "0", "PrivateDevices": "yes", "DevicePolicy": "closed"
-         }.items()) and not any(values[k] for k in
-         ("DeviceAllow", "BindPaths", "BindReadOnlyPaths", "RootDirectory",
-          "RootImage", "TemporaryFileSystem")), "broker_postfix_baseline_unverified")
+         }.items()) and all(values[k] == () for k in systemd.POSTFIX_ARRAYS) and
+         all(values[k] == "" for k in ("RootDirectory", "RootImage")),
+         "broker_postfix_baseline_unverified")
 
 
 def policy_inventory(raw):

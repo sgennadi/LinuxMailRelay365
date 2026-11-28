@@ -20,6 +20,7 @@ class InstallPreviewTests(unittest.TestCase):
             "LoadState": "loaded", "ActiveState": "inactive", "SubState": "dead",
             "MainPID": "0", "PrivateDevices": "yes", "DevicePolicy": "closed"
         })
+        result.update((name, ()) for name in B.systemd.POSTFIX_ARRAYS)
         return result
 
     def test_refuses_live_or_weakened_postfix(self):
@@ -31,6 +32,46 @@ class InstallPreviewTests(unittest.TestCase):
                            ("RootDirectory", "/other"), ("TemporaryFileSystem", "/tmp")):
             with self.assertRaises(B.Refused):
                 B.require_postfix_baseline(dict(baseline, **{key: value}))
+
+    def test_native_typed_arrays_even_when_systemctl_omits_empty_properties(self):
+        baseline = self.baseline()
+        def native(name, args):
+            if name == "systemctl":
+                return "".join(key[2:] + "=" + baseline[key[2:]] + "\n"
+                               for key in args[3:])
+            self.assertEqual(name, "busctl")
+            prop = args[-1]
+            self.assertEqual(args, B.systemd.array_args("postfix.service", prop))
+            return B.systemd.ARRAYS[prop][1] + " 0\n"
+        self.assertEqual(B.unit_status("postfix.service", B.POSTFIX_KEYS, native), baseline)
+
+        def malformed(name, args):
+            if name == "busctl":
+                return ""
+            return native(name, args)
+        with self.assertRaisesRegex(B.Refused, "typed_array_unverified"):
+            B.unit_status("postfix.service", B.POSTFIX_KEYS, malformed)
+
+        def nonempty(name, args):
+            if name == "busctl" and args[-1] == "DeviceAllow":
+                return 'a(ss) 1 "/dev/tpmrm0" "rw"\n'
+            return native(name, args)
+        observed = B.unit_status("postfix.service", B.POSTFIX_KEYS, nonempty)
+        with self.assertRaisesRegex(B.Refused, "baseline_unverified"):
+            B.require_postfix_baseline(observed)
+
+    def test_array_parser_requires_type_exact_count_and_valid_flags(self):
+        parse = B.systemd.parse_array
+        self.assertEqual(parse('a(ssbt) 1 "/dev/tpmrm0" "/dev/tpmrm0" false 16384\n',
+                               "BindPaths"),
+                         (("/dev/tpmrm0", "/dev/tpmrm0", "false", "16384"),))
+        for raw in ('', 'as 0', 'a(ssbt) 2 "/dev/tpmrm0" "/dev/tpmrm0" false 0',
+                    'a(ssbt) 1 "/dev/tpmrm0" "/dev/tpmrm0" invalid 0',
+                    'a(ssbt) 0 extra', 'a(ssbt) 0\nextra', 'a(ssbt) 129'):
+            with self.assertRaises(B.systemd.ArrayError):
+                parse(raw, "BindPaths")
+        with self.assertRaises(B.systemd.ArrayError):
+            B.systemd.array_args("foreign.service", "DeviceAllow")
 
     def test_policy_inventory_refuses_existing_module_at_any_priority(self):
         self.assertEqual(B.policy_inventory("100 base pp\n200 other cil\n"),

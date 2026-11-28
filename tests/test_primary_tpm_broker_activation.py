@@ -44,6 +44,17 @@ class ActivationTests(unittest.TestCase):
         self.calls.append((tool, args))
         if tool == A.JOURNALCTL:
             return json.dumps(self.journal_row()).encode("ascii") + b"\n" if self.received else b""
+        if tool == A.BUSCTL:
+            name = args[-1]
+            self.assertEqual(args, A.systemd.array_args(A.UNIT, name))
+            if name == "DropInPaths":
+                return b"as 0\n"
+            if name == "DeviceAllow":
+                value = self.sandbox[name].split()
+                return ('a(ss) 1 "{}" "{}"\n'.format(*value)).encode("ascii")
+            if name == "BindPaths":
+                return b'a(ssbt) 1 "/dev/tpmrm0" "/dev/tpmrm0" false 16384\n'
+            self.fail("unexpected D-Bus array")
         if args[0] == "show":
             values = dict(self.status(), **self.sandbox)
             return "".join(key[2:] + "=" + values[key[2:]] + "\n"
