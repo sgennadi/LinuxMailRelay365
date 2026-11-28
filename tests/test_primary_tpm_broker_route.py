@@ -2,7 +2,9 @@
 import copy
 import pathlib
 import sys
+import tempfile
 import unittest
+from unittest.mock import Mock, patch
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / "linux"))
 import m365_tpm_broker_route as R
@@ -77,6 +79,68 @@ class RouteTests(unittest.TestCase):
         del changed["launcher.py"]
         with self.assertRaises(R.Refused):
             R.approved_plan(*args[:-1], changed)
+
+    def test_native_difference_codes_never_include_custom_names_or_values(self):
+        changed = copy.deepcopy(self.before)
+        changed["expanded"]["myhostname"] = "private-host.example.invalid"
+        changed["explicit"]["private_parameter"] = "private-value"
+        changed["services"]["private_service/unix"] = ["private-command"]
+        changed["services"][R.PIPE_KEY] = R.NEW_TOKENS
+        self.assertEqual(R.difference_codes(self.before, changed),
+            ("explicit.other", "expanded.myhostname", "services.primary_pipe", "services.other"))
+        self.assertEqual(R.difference_codes(self.before, {"unknown": "private"}), ("shape",))
+
+    def test_verify_live_reports_file_drift_before_or_after_native_read(self):
+        primary = Mock()
+        raw = (self.main, self.master)
+        guard = Mock()
+        for values, calls, expected in (
+                ([(b"other\n", self.master)], 0, "main_cf"),
+                ([raw, (self.main, b"other\n")], 1, "master_cf")):
+            primary.config_bytes.side_effect = values
+            with patch.object(R, "native_snapshot", return_value=self.before) as sample:
+                with self.assertRaisesRegex(R.Refused,
+                        "live_bytes_changed:alternate_candidate:" + expected):
+                    R.verify_live(primary, raw, self.before, "alternate_candidate", guard)
+                self.assertEqual(sample.call_count, calls)
+
+    def test_verify_live_reports_native_drift_without_accepting_it(self):
+        primary = Mock()
+        primary.config_bytes.return_value = (self.main, self.master)
+        changed = copy.deepcopy(self.before)
+        changed["expanded"]["myhostname"] = "private.example.invalid"
+        with patch.object(R, "native_snapshot", return_value=changed):
+            with self.assertRaisesRegex(R.Refused,
+                    "^broker_route_live_native_changed:after_cleanup:expanded.myhostname$"):
+                R.verify_live(primary, primary.config_bytes.return_value,
+                              self.before, "after_cleanup", Mock())
+
+    def test_read_only_review_samples_live_at_each_boundary(self):
+        primary = Mock()
+        primary.ROOT = pathlib.Path("/etc/postfix")
+        primary.config_bytes.return_value = (self.main, self.master)
+        seen = []
+        # Real private stage files; native snapshots mocked deterministically.
+        original_temp = tempfile.TemporaryDirectory
+        with original_temp() as outer:
+            def private(*args, **kwargs):
+                return original_temp(dir=outer)
+            def sample(path, unused):
+                seen.append(path == primary.ROOT)
+                if path == primary.ROOT:
+                    return self.before
+                self.assertEqual((path / "main.cf").read_bytes(), self.main)
+                master = (path / "master.cf").read_bytes()
+                if master == self.master:
+                    return self.before
+                self.assertEqual(master, R.compile_candidate(self.main, self.master)[1])
+                return self.after
+            with patch.object(tempfile, "TemporaryDirectory", side_effect=private), \
+                 patch.object(R, "native_snapshot", side_effect=sample):
+                result = R.review_native("b" * 64, self.hashes, Mock(), primary)
+            self.assertEqual(seen, [True, True, False, True, False, True, True])
+            self.assertEqual(result, R.approved_plan((self.main, self.master),
+                             self.before, self.after, "b" * 64, self.hashes))
 
     def test_preserved_stock_override_only(self):
         before, after = copy.deepcopy(self.before), copy.deepcopy(self.after)

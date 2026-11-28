@@ -159,6 +159,73 @@ def load_primary():
     return primary
 
 
+# Diagnostic keys are fixed public Postfix parameter names, never arbitrary
+# configuration values, service names, paths, or exception messages.
+NATIVE_DIAGNOSTIC_KEYS = frozenset(REQUIRED) | frozenset(MAPS) | frozenset((
+    "data_directory", "myhostname", "mydomain", "myorigin", "mydestination",
+    "relay_domains", "virtual_alias_domains", "virtual_mailbox_domains",
+    "local_transport", "virtual_transport", "alias_maps", "local_recipient_maps",
+    "virtual_alias_maps", "virtual_mailbox_maps", "relay_recipient_maps",
+    "inet_interfaces", "inet_protocols", "mynetworks", "smtpd_relay_restrictions",
+    "smtpd_recipient_restrictions", "smtpd_sasl_auth_enable",
+    "smtpd_tls_security_level", "smtp_sasl_auth_enable", "smtp_tls_security_level",
+    "smtp_tls_policy_maps",
+))
+NATIVE_SECTIONS = ("explicit", "expanded", "services", "limits", "relay_overrides")
+REVIEW_PHASES = ("initial", "alternate_baseline", "alternate_candidate", "after_cleanup")
+
+
+def difference_codes(expected, actual):
+    """Describe a mismatch without disclosing any configuration content."""
+    if type(expected) is not dict or type(actual) is not dict:
+        return ("shape",)
+    if set(expected) != set(actual) or set(expected) - set(NATIVE_SECTIONS):
+        return ("shape",)
+    changed = []
+    for section in NATIVE_SECTIONS:
+        if section not in expected or expected[section] == actual[section]:
+            continue
+        before, after = expected[section], actual[section]
+        if section in ("explicit", "expanded", "limits") and type(before) is dict and type(after) is dict:
+            keys = set(before) | set(after)
+            differences = {key for key in keys
+                           if key not in before or key not in after or before[key] != after[key]}
+            known = sorted(differences & NATIVE_DIAGNOSTIC_KEYS)
+            changed.extend(section + "." + key for key in known)
+            if differences - NATIVE_DIAGNOSTIC_KEYS:
+                changed.append(section + ".other")
+        elif section == "services" and type(before) is dict and type(after) is dict:
+            if before.get(PIPE_KEY) != after.get(PIPE_KEY):
+                changed.append("services.primary_pipe")
+            if ({k: v for k, v in before.items() if k != PIPE_KEY} !=
+                    {k: v for k, v in after.items() if k != PIPE_KEY}):
+                changed.append("services.other")
+        else:
+            changed.append(section)
+    return tuple(changed) or ("other",)
+
+
+def verify_live(primary, raw, live, phase, guard):
+    """Require exact config bytes around a fresh independent native sample."""
+    need(phase in REVIEW_PHASES, "broker_route_review_phase")
+    guard()
+    observed_before = primary.config_bytes()
+    if observed_before != raw:
+        changed = tuple(name for i, name in enumerate(("main_cf", "master_cf"))
+                        if observed_before[i] != raw[i])
+        raise Refused("broker_route_live_bytes_changed:" + phase + ":" + ",".join(changed))
+    observed = native_snapshot(primary.ROOT, primary)
+    observed_after = primary.config_bytes()
+    if observed_after != raw:
+        changed = tuple(name for i, name in enumerate(("main_cf", "master_cf"))
+                        if observed_after[i] != raw[i])
+        raise Refused("broker_route_live_bytes_changed:" + phase + ":" + ",".join(changed))
+    if observed != live:
+        raise Refused("broker_route_live_native_changed:" + phase + ":" +
+                      ",".join(difference_codes(live, observed)))
+    guard()
+
+
 def review_native(identity_digest, client_hashes, guard, primary=None):
     """Read live bytes twice and use private alternate config postconf only.
 
@@ -175,6 +242,7 @@ def review_native(identity_digest, client_hashes, guard, primary=None):
     raw = primary.config_bytes()
     candidate = compile_candidate(*raw)
     live = native_snapshot(primary.ROOT, primary)
+    verify_live(primary, raw, live, "initial", guard)
     primary.E.trusted_directory(Path("/run"))
     with tempfile.TemporaryDirectory(prefix="lmr365-broker-route-", dir="/run") as folder:
         path = Path(folder)
@@ -188,14 +256,21 @@ def review_native(identity_digest, client_hashes, guard, primary=None):
                 fd = os.open(str(path / name), flags, 0o600)
                 with os.fdopen(fd, "wb") as stream:
                     stream.write(data)
+            need(tuple((path / name).read_bytes() for name in ("main.cf", "master.cf")) == pair,
+                 "broker_route_private_stage_write_unverified")
             observed = native_snapshot(path, primary)
+            need(tuple((path / name).read_bytes() for name in ("main.cf", "master.cf")) == pair,
+                 "broker_route_private_stage_changed")
             if i == 0:
-                need(observed == live, "broker_route_alternate_baseline_differs")
+                if observed != live:
+                    raise Refused("broker_route_alternate_baseline_differs:" +
+                                  ",".join(difference_codes(live, observed)))
+                verify_live(primary, raw, live, "alternate_baseline", guard)
             else:
                 after = observed
-    guard()
-    need(primary.config_bytes() == raw and native_snapshot(primary.ROOT, primary) == live
-         and primary.config_bytes() == raw, "broker_route_live_config_changed")
+                compare_native(live, after)
+                verify_live(primary, raw, live, "alternate_candidate", guard)
+    verify_live(primary, raw, live, "after_cleanup", guard)
     result = approved_plan(raw, live, after, identity_digest, client_hashes)
     guard()
     return result

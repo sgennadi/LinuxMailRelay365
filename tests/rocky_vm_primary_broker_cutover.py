@@ -179,6 +179,7 @@ def run_fixture(F, P, config, queue, baseline, snapshot, stopped, broker):
                     F.command("/usr/sbin/sendmail", "-i", "-f", "<>", "--", F.W.RECIPIENT,
                               data=message)
                     deadline = time.monotonic() + 120
+                    rows = []
                     while time.monotonic() < deadline:
                         rows = F.journal(started)
                         if signing_receipt(F, rows, "/usr/libexec/postfix", nonce) and not F.command(
@@ -186,6 +187,18 @@ def run_fixture(F, P, config, queue, baseline, snapshot, stopped, broker):
                             break
                         time.sleep(1)
                     else:
+                        # Fixed counters distinguish launcher/identity/IPC/
+                        # signature failure without dumping mail or JWT data.
+                        pipe = list(F.trusted_messages(rows, "pipe", "/usr/libexec/postfix"))
+                        print("LMR365_BROKER_CUTOVER_PIPE_ROWS=" + str(len(pipe)), flush=True)
+                        for label, marker in (
+                                ("launcher", "Primary TPM broker launcher unavailable"),
+                                ("identity", "Primary TPM broker identity or Postfix context unavailable"),
+                                ("assertion", "Primary TPM broker assertion unavailable"),
+                                ("certificate", "OAuth signer does not match public certificate"),
+                                ("success", F.W.SUCCESS)):
+                            print("LMR365_BROKER_CUTOVER_PIPE_DIAG_" + label + "=" +
+                                  str(sum(marker in line for line in pipe)), flush=True)
                         print("LMR365_BROKER_CUTOVER_PIPE_FAILURE=receipt_unverified", flush=True)
                         raise RuntimeError("broker_cutover_native_ipc_unverified")
                     print("LMR365_BROKER_CUTOVER_IPC=confined_local_ps256", flush=True)
