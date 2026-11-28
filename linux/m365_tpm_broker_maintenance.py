@@ -1,0 +1,209 @@
+"""Candidate primary TPM broker maintenance session.
+
+Cooperative host-local flock plus repeated native read-only evidence. An
+operator must independently exclude other administrators, TPM applications,
+udev events and mail submissions throughout the session. Sampling procfs
+does not establish kernel-wide exclusion, physical key provenance, or
+safety in other PID namespaces. Never stop/kill processes or mask services.
+"""
+from contextlib import contextmanager
+import fcntl
+import os
+from pathlib import Path
+import stat
+import time
+
+import m365_tpm_broker_coordinator as C
+import m365_tpm_broker_recovery_native as N
+
+T, A, D = C.tx, C.activation, C.device
+need, Refused = T.need, T.Refused
+CONFIRM = "EXCLUSIVE_PRIMARY_TPM_BROKER_MAINTENANCE"
+LOCK = "linuxmailrelay365-primary-tpm-broker.lock"
+BROKER_CGROUP = "0::/system.slice/" + A.UNIT
+MAX_PIDS = 32768
+MAX_FDS = 262144
+SCAN_SECONDS = 20
+
+
+def lock_identity(fd, owner=0, group=0):
+    info = os.fstat(fd)
+    need(stat.S_ISREG(info.st_mode) and info.st_uid == owner and
+         info.st_gid == group and info.st_nlink == 1 and info.st_size == 0 and
+         stat.S_IMODE(info.st_mode) == 0o600,
+         "broker_maintenance_unsafe_lock")
+    return T.metadata(info)
+
+
+@contextmanager
+def locked(directory, owner=0, group=0):
+    anchor = C.files.directory_id(directory, owner)
+    flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    fd = os.open(LOCK, flags, 0o600, dir_fd=directory)
+    try:
+        stamp = lock_identity(fd, owner, group)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise Refused("broker_maintenance_busy") from None
+
+        def check():
+            need(C.files.directory_id(directory, owner) == anchor and
+                 lock_identity(fd, owner, group) == stamp and
+                 T.metadata(os.stat(LOCK, dir_fd=directory, follow_symlinks=False)) == stamp,
+                 "broker_maintenance_lock_changed")
+
+        check()
+        yield check
+        check()
+    finally:
+        os.close(fd)
+
+
+def tpm_nodes():
+    """One TPM only. Pin both the raw and resource-manager character nodes."""
+    need(sorted(p.name for p in Path("/sys/class/tpm").iterdir()) == ["tpm0"] and
+         sorted(p.name for p in Path("/sys/class/tpmrm").iterdir()) == ["tpmrm0"],
+         "broker_maintenance_single_tpm_required")
+    raw = Path("/dev/tpm0")
+    info = raw.lstat()
+    need(stat.S_ISCHR(info.st_mode) and info.st_uid == 0 and info.st_rdev > 0 and
+         not info.st_mode & 0o007,
+         "broker_maintenance_raw_tpm_unverified")
+    number = "{}:{}".format(os.major(info.st_rdev), os.minor(info.st_rdev))
+    sysfs = (Path("/sys/dev/char") / number).resolve(strict=True)
+    need(sysfs.name == "tpm0" and (sysfs / "dev").read_text().strip() == number and
+         T.metadata(raw.lstat()) == T.metadata(info), "broker_maintenance_raw_tpm_changed")
+    rm = D.observe_native()
+    need(rm.rdev != info.st_rdev, "broker_maintenance_tpm_alias")
+    return {"raw": {"fsdev": info.st_dev, "inode": info.st_ino,
+                    "rdev": info.st_rdev, "uid": info.st_uid, "gid": info.st_gid,
+                    "mode": stat.S_IMODE(info.st_mode), "sysfs": str(sysfs)},
+            # The dedicated adapter separately validates changing gid/mode.
+            "rm": {key: getattr(rm, key) for key in
+                   ("boot", "fsdev", "inode", "rdev", "sysfs", "label", "uid")}}
+
+
+def holder_scan(numbers, proc=Path("/proc"), max_pids=MAX_PIDS, max_fds=MAX_FDS,
+                seconds=SCAN_SECONDS):
+    """Return only matching process IDs and their exact cgroup observations."""
+    need(type(numbers) is set and len(numbers) == 2 and
+         all(type(n) is int and n > 0 for n in numbers),
+         "broker_maintenance_tpm_numbers")
+    deadline = time.monotonic() + seconds
+    pids = descriptors = 0
+    holders = {}
+    try:
+        with os.scandir(str(proc)) as processes:
+            for entry in processes:
+                if not entry.name or any(ch not in '0123456789' for ch in entry.name):
+                    continue
+                pids += 1
+                need(pids <= max_pids and time.monotonic() < deadline,
+                     "broker_maintenance_proc_budget")
+                base = Path(entry.path)
+                found = False
+                try:
+                    with os.scandir(str(base / "fd")) as handles:
+                        for handle in handles:
+                            descriptors += 1
+                            need(descriptors <= max_fds and time.monotonic() < deadline,
+                                 "broker_maintenance_proc_budget")
+                            try:
+                                info = os.stat(handle.path)
+                            except (FileNotFoundError, ProcessLookupError):
+                                continue
+                            if stat.S_ISCHR(info.st_mode) and info.st_rdev in numbers:
+                                found = True
+                    if found:
+                        raw = (base / "cgroup").read_bytes()
+                        need(0 < len(raw) <= 16384, "broker_maintenance_cgroup_unverified")
+                        holders[entry.name] = raw.decode("ascii").strip()
+                except (FileNotFoundError, ProcessLookupError):
+                    # Only a genuinely departed process may disappear.
+                    need(not base.exists(), "broker_maintenance_proc_changed")
+    except (OSError, UnicodeError, OverflowError):
+        raise Refused("broker_maintenance_proc_unverified") from None
+    return holders
+
+
+def check_holders(nodes, scan=holder_scan, show=A.show):
+    numbers = {nodes["raw"]["rdev"], nodes["rm"]["rdev"]}
+    holders = scan(numbers)
+    if holders:
+        status = show(A.command, A.KEYS)
+        need(A.active(status) and all(cgroup == BROKER_CGROUP for cgroup in holders.values()),
+             "broker_maintenance_foreign_tpm_holder")
+        need(show(A.command, A.KEYS) == status, "broker_maintenance_broker_changed")
+    # An allowed broker cgroup is not independently a key-ownership proof.
+    # The install/recovery activation adapter verifies its unit/process/receipt.
+
+
+def sample(inspector, primary, nodes=tpm_nodes, holders=check_holders):
+    boot = inspector.platform()
+    N.verify_route_free(inspector, primary)
+    raw = primary.config_bytes()
+    identity = C.identity.read_primary_snapshot().approval_digest()
+    devices = nodes()
+    need(devices["rm"]["boot"] == boot, "broker_maintenance_boot_changed")
+    holders(devices)
+    need(inspector.platform() == boot and primary.config_bytes() == raw and
+         C.identity.read_primary_snapshot().approval_digest() == identity and
+         nodes() == devices, "broker_maintenance_evidence_changed")
+    N.verify_route_free(inspector, primary)
+    return {"schema": 1, "boot": boot, "postfix": [C.files.sha_bytes(x) for x in raw],
+            "identity": identity, "devices": devices}
+
+
+def review(sampler):
+    first = C.plain(sampler())
+    need(C.plain(sampler()) == first, "broker_maintenance_evidence_changed")
+    return {"evidence": first, "digest": T.digest(first),
+            "kernel_exclusion_proven": False, "operator_exclusion_required": True}
+
+
+class Session:
+    def __init__(self, check, sampler, expected):
+        self.check_lock, self.sampler = check, sampler
+        self.expected = expected
+        self.live = True
+
+    def guard(self, stage=None, direction=None):
+        need(self.live and (stage is None or stage in T.STAGES) and
+             direction in (None, "install", "rollback"),
+             "broker_maintenance_session_closed_or_scope")
+        self.check_lock()
+        need(T.digest(C.plain(self.sampler())) == self.expected,
+             "broker_maintenance_review_changed")
+        self.check_lock()
+
+
+@contextmanager
+def session(directory, sampler, expected, confirmation, owner=0, group=0):
+    need(confirmation == CONFIRM and T.sha(expected) and callable(sampler),
+         "broker_maintenance_explicit_review_required")
+    with locked(directory, owner, group) as check:
+        need(review(sampler)["digest"] == expected, "broker_maintenance_review_changed")
+        guard = Session(check, sampler, expected)
+        try:
+            yield guard
+            guard.guard()
+        finally:
+            guard.live = False
+
+
+def native_review(inspector=None, primary=None):
+    need(os.geteuid() == os.getegid() == 0, "broker_maintenance_root_required")
+    inspector = C.load_preview() if inspector is None else inspector
+    primary = N.Route.load_primary() if primary is None else primary
+    return review(lambda: sample(inspector, primary))
+
+
+@contextmanager
+def native_session(expected, confirmation, inspector=None, primary=None):
+    need(os.geteuid() == os.getegid() == 0, "broker_maintenance_root_required")
+    inspector = C.load_preview() if inspector is None else inspector
+    primary = N.Route.load_primary() if primary is None else primary
+    with C.files.open_trusted_directory(Path("/run")) as fd:
+        with session(fd, lambda: sample(inspector, primary), expected, confirmation) as active:
+            yield active

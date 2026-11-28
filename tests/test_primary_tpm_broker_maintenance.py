@@ -1,0 +1,134 @@
+"""Maintenance/installer candidate contracts; no host mutation in tests."""
+from contextlib import contextmanager
+import os
+from pathlib import Path
+import sys
+import tempfile
+import unittest
+from unittest.mock import Mock, patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "linux"))
+import m365_tpm_broker_maintenance as M
+import m365_tpm_broker_installer as I
+
+T = M.T
+
+
+class MaintenanceTests(unittest.TestCase):
+    def test_session_excludes_second_manager_and_revokes_callback(self):
+        sample = Mock(return_value={"boot": "fixture", "postfix": "unchanged"})
+        approved = M.review(sample)["digest"]
+        with tempfile.TemporaryDirectory() as d:
+            fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with M.session(fd, sample, approved, M.CONFIRM, os.getuid(), os.getgid()) as active:
+                    active.guard("runtime", "install")
+                    with self.assertRaisesRegex(T.Refused, "maintenance_busy"):
+                        with M.session(fd, sample, approved, M.CONFIRM, os.getuid(), os.getgid()):
+                            self.fail("second manager entered")
+                with self.assertRaisesRegex(T.Refused, "session_closed"):
+                    active.guard()
+            finally:
+                os.close(fd)
+
+    def test_changed_review_and_lock_replacement_refused(self):
+        sample = Mock(return_value={"boot": "fixture"})
+        approved = M.review(sample)["digest"]
+        with tempfile.TemporaryDirectory() as d:
+            fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with self.assertRaisesRegex(T.Refused, "review_changed"):
+                    with M.session(fd, sample, approved, M.CONFIRM, os.getuid(), os.getgid()) as active:
+                        sample.return_value = {"boot": "other"}
+                        active.guard()
+                sample.return_value = {"boot": "fixture"}
+                with self.assertRaisesRegex(T.Refused, "unsafe_lock|lock_changed"):
+                    with M.session(fd, sample, approved, M.CONFIRM, os.getuid(), os.getgid()) as active:
+                        os.unlink(M.LOCK, dir_fd=fd)
+                        new = os.open(M.LOCK, os.O_CREAT | os.O_WRONLY, 0o600, dir_fd=fd)
+                        os.close(new)
+                        active.guard()
+            finally:
+                os.close(fd)
+
+    def test_explicit_confirmation_and_stale_digest(self):
+        with tempfile.TemporaryDirectory() as d:
+            fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                with self.assertRaisesRegex(T.Refused, "explicit_review"):
+                    with M.session(fd, lambda: {}, "a"*64, "", os.getuid(), os.getgid()):
+                        self.fail()
+                self.assertEqual(os.listdir(d), [])
+                with self.assertRaisesRegex(T.Refused, "review_changed"):
+                    with M.session(fd, lambda: {}, "a"*64, M.CONFIRM, os.getuid(), os.getgid()):
+                        self.fail()
+            finally:
+                os.close(fd)
+
+    def test_proc_descriptor_matching_and_budgets(self):
+        with tempfile.TemporaryDirectory() as d:
+            proc = Path(d)
+            base = proc / "123"
+            (base / "fd").mkdir(parents=True)
+            (base / "fd" / "4").symlink_to("/dev/null")
+            (base / "cgroup").write_text("0::/foreign.slice\n")
+            a, b = os.stat("/dev/null").st_rdev, os.stat("/dev/zero").st_rdev
+            self.assertEqual(M.holder_scan({a,b}, proc), {"123":"0::/foreign.slice"})
+            with self.assertRaisesRegex(T.Refused, "proc_budget"):
+                M.holder_scan({a,b}, proc, max_fds=0)
+
+    def test_foreign_tpm_holder_refused_even_if_broker_active(self):
+        nodes = {"raw":{"rdev":1}, "rm":{"rdev":2}}
+        show = Mock(return_value={"active":"fixture"})
+        with patch.object(M.A, "active", return_value=True):
+            M.check_holders(nodes, Mock(return_value={"1":M.BROKER_CGROUP}), show)
+            with self.assertRaisesRegex(T.Refused, "foreign_tpm_holder"):
+                M.check_holders(nodes, Mock(return_value={"2":"0::/foreign.slice"}), show)
+        M.check_holders(nodes, Mock(return_value={}), Mock(side_effect=AssertionError))
+
+    def test_review_is_not_kernel_exclusion(self):
+        report = M.review(lambda: {"scope":"fixture"})
+        self.assertFalse(report["kernel_exclusion_proven"])
+        self.assertTrue(report["operator_exclusion_required"])
+        with self.assertRaisesRegex(T.Refused, "evidence_changed"):
+            M.review(Mock(side_effect=[{"boot":1},{"boot":2}]))
+
+
+class InstallerTests(unittest.TestCase):
+    def test_invalid_action_or_approval_fails_before_native_calls(self):
+        with patch.object(I.C, "load_preview", side_effect=AssertionError):
+            for action, confirmation, kwargs in (
+                ("install", T.APPLY, {}),
+                ("prepare", I.PREPARE, {"uid":0,"gid":0}),
+                ("apply", T.APPLY, {"approval":"wrong"}),
+                ("rollback", T.APPLY, {"approval":"a"*64})):
+                with self.assertRaises(T.Refused):
+                    I.run(action,"a"*64,M.CONFIRM,confirmation,**kwargs)
+
+    def test_prepare_is_separate_from_host_apply(self):
+        record = Mock()
+        record.read.return_value = None
+        active, check = Mock(), Mock()
+        @contextmanager
+        def session(*args):
+            yield active
+        @contextmanager
+        def journal(create=False):
+            self.assertTrue(create)
+            yield record, check
+        with patch.object(I.C,"load_preview",return_value=Mock()), \
+             patch.object(M,"native_session",side_effect=session), \
+             patch.object(I,"journal",side_effect=journal), \
+             patch.object(I.C.files,"exists",return_value=False), \
+             patch.object(I.C,"prepare_review",return_value="b"*64) as prepare, \
+             patch.object(I.C,"native_coordinator",side_effect=AssertionError):
+            result=I.run("prepare","a"*64,M.CONFIRM,I.PREPARE,uid=850,gid=850)
+            self.assertEqual(result["approval"],"b"*64)
+            self.assertFalse(result["changes_applied"])
+            self.assertFalse(result["production_ready"])
+            prepare.assert_called_once()
+            self.assertTrue(active.guard.called)
+
+
+if __name__ == "__main__":
+    unittest.main()

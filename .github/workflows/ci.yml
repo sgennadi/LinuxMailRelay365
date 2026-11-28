@@ -113,6 +113,8 @@ jobs:
           python3 -m unittest discover -v -s tests -p test_primary_tpm_broker_status.py
           python3 -m py_compile linux/m365_tpm_broker_reboot_rollback.py linux/m365_tpm_broker_reboot_target.py linux/m365_tpm_broker_recovery_journal.py linux/m365_tpm_broker_recovery_executor.py linux/m365_tpm_broker_recovery_native.py
           python3 -m unittest discover -v -s tests -p test_primary_tpm_broker_recovery_native.py
+          python3 -m py_compile linux/m365_tpm_broker_maintenance.py linux/m365_tpm_broker_installer.py
+          python3 -m unittest discover -v -s tests -p test_primary_tpm_broker_maintenance.py
           python3 -m unittest discover -v -s tests -p test_primary_tpm_broker_reboot_target.py
           python3 -m unittest discover -v -s tests -p test_primary_tpm_broker_reboot.py
           python3 -m unittest discover -v -s tests -p test_primary_xoauth2_installer_selinux.py
