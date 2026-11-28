@@ -101,6 +101,30 @@ class GroupEvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(T.Refused, "group_alias"):
             self.review()
 
+    def test_restored_mail_membership_normalizes_only_reviewed_signer_removal(self):
+        before = self.review()
+        A = C.account
+        self.users = [u for u in self.users if u.pw_name != A.SIGNER]
+        self.groups = [g for g in self.groups if g.gr_name != A.SIGNER]
+        self.groups = [grp.struct_group((A.MAIL, "x", 816, []))
+                       if g.gr_name == A.MAIL else g for g in self.groups]
+        passwd, groups, shadow, gshadow = self.local
+        passwd.pop(A.SIGNER)
+        groups.pop(A.SIGNER)
+        gshadow.pop(A.SIGNER)
+        groups[A.MAIL] = ("x", "816", "")
+        gshadow[A.MAIL] = ("!", "", "")
+        group = next(g for g in self.groups if g.gr_name == A.MAIL)
+        with patch.object(A, "classify_local", return_value="absent"):
+            after = V.group_evidence(self.spec, self.target, self.local,
+                                    group, group, self.users, self.groups,
+                                    account_state="absent")
+            self.assertEqual(before, after)
+            with self.assertRaises(T.Refused):
+                V.group_evidence(self.spec, self.target, self.local,
+                                 group, group, self.users, self.groups,
+                                 account_state="installed")
+
     def test_extra_primary_user_refused(self):
         self.users.append(pwd.struct_passwd(("other", "x", 1000, 816, "", "/", "/bin/bash")))
         with self.assertRaisesRegex(T.Refused, "primary_users"):

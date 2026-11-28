@@ -122,14 +122,16 @@ def broker_rule(inventory, expected_sha):
          "broker_reboot_target_broker_rule_unverified")
 
 
-def group_evidence(spec, target, inventory, nss_group, nss_named, nss_users, nss_groups):
+def group_evidence(spec, target, inventory, nss_group, nss_named, nss_users, nss_groups,
+                   account_state="installed"):
     """Local/NSS evidence; exclude aliases and unsupported historical groups."""
     A = C.account
     need(target.gid in (0, spec.mail_gid) and target.gid != spec.gid,
          "broker_reboot_target_historical_group_unverified")
     name = "root" if target.gid == 0 else A.MAIL
     passwd, groups, shadow, gshadow = inventory
-    need(A.classify_local(spec, inventory) == "installed" and
+    need(account_state in ("installed", "group_only", "absent") and
+         A.classify_local(spec, inventory) == account_state and
          name in groups and name in gshadow and
          A.numeric(groups[name][1]) == target.gid and
          groups[name][0] == "x" and gshadow[name][0] in A.LOCKED and
@@ -154,9 +156,13 @@ def group_evidence(spec, target, inventory, nss_group, nss_named, nss_users, nss
         need(members in ((), ("root",)), "broker_reboot_target_root_members")
         restored = members
     else:
-        need(members == tuple(sorted(spec.mail_members + (A.SIGNER,))),
-             "broker_reboot_target_mail_members")
+        installed_members = tuple(sorted(spec.mail_members + (A.SIGNER,)))
+        expected = installed_members if account_state == "installed" else spec.mail_members
+        need(members == expected, "broker_reboot_target_mail_members")
         restored = spec.mail_members
+        # Reconstruct only the verified, reviewed signer-membership change.
+        # This normalization is for comparison with the original target digest.
+        members = installed_members
     # No password or shadow fields are returned. The account stage separately
     # validates the complete installed signer/mail identity and NSS state.
     return {"name": name, "gid": target.gid,
@@ -209,9 +215,14 @@ def evidence(journal, approved, current, target, exclusive, inspector=None,
     first = sample()
     need(sample() == first and R.original(journal, approved) == (review, pp, state),
          "broker_reboot_target_evidence_changed")
+    return target_receipt(approved, review, state, current, target, first)
+
+
+def target_receipt(approved, review, state, current, target, observed):
+    """Canonical target evidence shared by preparation and inverse lifecycle."""
     result = {"schema": 1, "install_approval": approved, "install_state": T.digest(state),
               "install_review": T.digest(review), "current": current._asdict(),
-              "target": target._asdict(), "observed": first,
+              "target": target._asdict(), "observed": observed,
               "udev_rule_semantics_verified": False,
               "future_device_dac_verified": False, "rollback_supported": False}
     return {"evidence": result, "digest": T.digest(result)}
