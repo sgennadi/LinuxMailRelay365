@@ -524,6 +524,14 @@ internal static class EmbeddedAssets
         return script;
     }
 
+    internal static string BuildPrimaryTpmBrokerStatus(string nonce)
+    {
+        if(!PrimaryMailboxOfflineClient.IsSha(nonce)) throw new ArgumentException("Invalid diagnostic nonce.");
+        return "set -eu\n/usr/bin/python3 -I -B - --nonce="+nonce+" <<'LMR365_BROKER_STATUS'\n"+
+            Text("LinuxMailRelay365.linux.inspect-primary-tpm-broker-status.py")+
+            "\nLMR365_BROKER_STATUS\n";
+    }
+
     internal static string BuildPrimaryMailboxSelinuxReadiness(string nonce)
     {
         if(!PrimaryMailboxOfflineClient.IsSha(nonce)) throw new ArgumentException("Invalid diagnostic nonce.");

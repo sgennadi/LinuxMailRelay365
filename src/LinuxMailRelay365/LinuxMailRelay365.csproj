@@ -144,6 +144,7 @@
     <EmbeddedResource Include="../../linux/primary-mailbox-transaction.py" LogicalName="LinuxMailRelay365.linux.primary-mailbox-transaction.py" />
     <EmbeddedResource Include="../../linux/primary-mailbox-runtime.py" LogicalName="LinuxMailRelay365.linux.primary-mailbox-runtime.py" />
     <EmbeddedResource Include="../../linux/inspect-primary-mailbox-selinux.py" LogicalName="LinuxMailRelay365.linux.inspect-primary-mailbox-selinux.py" />
+    <EmbeddedResource Include="../../linux/inspect-primary-tpm-broker-status.py" LogicalName="LinuxMailRelay365.linux.inspect-primary-tpm-broker-status.py" />
     <EmbeddedResource Include="../../linux/probe-primary-mailbox-delivery.py" LogicalName="LinuxMailRelay365.linux.probe-primary-mailbox-delivery.py" />
     <EmbeddedResource Include="../../linux/stage-conditional-postfix-maps.py" LogicalName="LinuxMailRelay365.linux.stage-conditional-postfix-maps.py" />
     <EmbeddedResource Include="../../linux/conditional-postfix-transaction.py" LogicalName="LinuxMailRelay365.linux.conditional-postfix-transaction.py" />
