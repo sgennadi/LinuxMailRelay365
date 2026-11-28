@@ -8,7 +8,8 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
     internal PrimaryTpmBrokerWizardDialog(string host, Size initial, Size minimum,
         Func<Task<PrimaryTpmBrokerInventory>> discover, Func<Task<string>> checkPackage,
         Func<Task<string>> stagePackage, Func<Task<PrimaryTpmBrokerManagedReceipt>> reviewMaintenance,
-        Func<Task<PrimaryTpmBrokerAccountIds>> reviewAccountIds, Func<Task<string>> reviewPrepared, Action guard,
+        Func<Task<PrimaryTpmBrokerAccountIds>> reviewAccountIds, Func<Task<string>> reviewPrepared,
+        Func<string,int,Task<string>> prepareCandidate, Action guard,
         Func<string,string,string,string> tr)
     {
         Text=tr("TPM Broker | Мастер установки и восстановления",
@@ -39,12 +40,13 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         var idsLabel=new Label {AutoSize=true, Text=tr("UID / GID Broker","Broker UID / GID","UID / GID של Broker"),
             Margin=new Padding(8,10,4,0)};
         var ids=new ComboBox {DropDownStyle=ComboBoxStyle.DropDownList,Width=112};
+        var prepare=UiTheme.Action(tr("Подготовить (Preview)","Prepare (Preview)","הכנה (ניסיונית)"));
         var prepared=UiTheme.Action(tr("Проверить план","Review prepared plan","בדיקת תכנית מוכנה"));
         var back=UiTheme.Action(tr("Назад","Back","חזרה"));
         var next=UiTheme.Action(tr("Далее","Next","הבא"),true);
         var copy=UiTheme.Action(tr("Копировать отчёт","Copy report","העתקת דוח"));
         var close=UiTheme.Action(tr("Закрыть","Close","סגירה"));
-        bar.Controls.AddRange([refresh,package,stage,maintenance,idsLabel,ids,prepared,back,next,copy,close]);
+        bar.Controls.AddRange([refresh,package,stage,maintenance,idsLabel,ids,prepare,prepared,back,next,copy,close]);
         layout.Controls.Add(heading,0,0);layout.Controls.Add(endpoint,0,1);
         layout.Controls.Add(status,0,2);layout.Controls.Add(body,0,3);layout.Controls.Add(bar,0,4);
         Controls.Add(layout);
@@ -54,7 +56,7 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         bool busy=false, failed=false;
         DateTimeOffset observed=default;
         string? packageReport=null, maintenanceReport=null;
-        bool packageVerified=false, stageUnknown=false;
+        bool packageVerified=false, stageUnknown=false, prepareUnknown=false;
         PrimaryTpmBrokerAccountIds? accountIds=null;
         string NL=Environment.NewLine;
 
@@ -129,9 +131,9 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
             var g=Guidance(PrimaryTpmBrokerWizardPlan.Recommend(i));
             return host+NL+observed.ToString("u")+NL+NL+g.title+NL+g.guidance+NL+NL+
                 i.Report+NL+NL+PackageReport()+NL+NL+tr(
-                    "Deploy размещает только экспериментальные файлы. Отчёт не является разрешением. Install / Apply / Rollback не подключены.",
-                    "Deploy only places experimental package files. This report is not an approval. Install / Apply / Rollback are not connected.",
-                    "פריסה מציבה קבצים ניסיוניים בלבד. הדוח אינו אישור. פעולות התקנה, החלה ושחזור אינן מחוברות.");
+                    "Prepare сохраняет план; Apply / Rollback из мастера ещё недоступны. Отчёт не является разрешением.",
+                    "Prepare saves the plan; wizard Apply / Rollback are not available yet. The report is not an approval.",
+                    "ההכנה שומרת את התכנית; החלה ושחזור עדיין אינם זמינים באשף. הדוח אינו אישור.");
         }
         void Render()
         {
@@ -142,7 +144,7 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
             });
             status.Text=busy ? tr("Выполняется проверка…","Inspecting…","מתבצעת בדיקה…") :
                 failed ? tr("Проверка не подтверждена. Повторите обнаружение.","Inspection not verified. Inspect again.","הבדיקה לא אומתה. יש לבדוק שוב.") :
-                tr("Preview — только размещение пакета и диагностика","Preview — package placement and diagnostics only","ניסוי — פריסת חבילה ובדיקות בלבד");
+                tr("Preview — размещение пакета и подготовка плана","Preview — package placement and plan preparation","ניסוי — פריסת חבילה והכנת תכנית");
             if(evidence is { } i)
             {
                 var g=Guidance(PrimaryTpmBrokerWizardPlan.Recommend(i));
@@ -169,6 +171,9 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
                 PrimaryTpmBrokerWizardPlan.CanReviewMaintenance(reviewEvidence);
             idsLabel.Visible=ids.Visible=page==1 && accountIds is not null && accountIds.Candidates.Length>0;
             ids.Enabled=!busy && ids.Visible;
+            prepare.Visible=page==1 && evidence is { } prepareEvidence && PrimaryTpmBrokerWizardPlan.CanStageCandidate(prepareEvidence);
+            prepare.Enabled=prepare.Visible && !busy && !prepareUnknown && packageVerified &&
+                accountIds is { } selectedIds && ids.SelectedItem is int selectedId && selectedIds.Candidates.Contains(selectedId);
             back.Enabled=!busy && page>0;
             next.Enabled=!busy && evidence is not null && page<2;
             copy.Enabled=!busy && evidence is not null && page==2;
@@ -281,6 +286,41 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
                     "Maintenance not verified. Inspect package and server again.",
                     "התחזוקה לא אומתה. יש לבדוק שוב את החבילה והשרת.");
                 CheckContext();
+            }
+            finally {busy=false;if(!IsDisposed)Render();}
+        };
+        prepare.Click+=async (_,_)=>{
+            if(busy || prepareUnknown || !packageVerified || accountIds is not { } reviewedIds ||
+                ids.SelectedItem is not int selected || !reviewedIds.Candidates.Contains(selected) ||
+                evidence is not { } i || !PrimaryTpmBrokerWizardPlan.CanStageCandidate(i) || !CheckContext())return;
+            string message=host+NL+NL+"UID / GID: "+selected+NL+"Maintenance SHA-256: "+reviewedIds.Maintenance+NL+NL+tr(
+                "Создать защищённый журнал и скомпилировать политику SELinux для проверки плана? Подтвердите, что Postfix остановлен, окно обслуживания исключительное, внешние идентичности и владельцы файлов для этих ID проверены. Broker не устанавливается. Apply потребует отдельного разрешения.",
+                "Create the private journal and compile SELinux policy for plan review? Confirm stopped Postfix, an exclusive maintenance window, and independent file ownership/external identity review for these IDs. This does not install Broker. Apply needs separate approval.",
+                "ליצור יומן פרטי ולקמפל מדיניות SELinux לצורך בדיקת התכנית? יש לאשר ש-Postfix כבוי, חלון התחזוקה בלעדי, ובעלות הקבצים והזהויות החיצוניות עבור המזהים נבדקו. Broker לא יותקן. להחלה נדרש אישור נפרד.");
+            if(MessageBox.Show(this,message,Text,MessageBoxButtons.YesNo,MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2)!=DialogResult.Yes || !CheckContext())return;
+            InvalidateReports();busy=true;prepareUnknown=true;Render();
+            try
+            {
+                guard();
+                string report=await prepareCandidate(reviewedIds.Maintenance,selected);
+                guard();
+                var current=await discover();
+                guard();
+                if(PrimaryTpmBrokerWizardPlan.Recommend(current)!=PrimaryTpmBrokerWizardPath.ReviewPreparedInstall)
+                    throw new InvalidDataException("Prepared inventory not verified.");
+                var verified=await checkPackage();
+                guard();
+                evidence=current;observed=DateTimeOffset.UtcNow;packageVerified=true;
+                packageReport=verified;maintenanceReport=observed.ToString("u")+NL+report;
+                prepareUnknown=false;page=2;
+            }
+            catch
+            {
+                evidence=null;failed=true;page=0;InvalidateReports();
+                maintenanceReport=tr("Результат Prepare неизвестен. Проверьте журнал на сервере. Повторная подготовка в этом окне заблокирована.",
+                    "Prepare outcome unknown. Inspect the journal on the host. Repeat preparation in this dialog is blocked.",
+                    "תוצאת ההכנה אינה ידועה. יש לבדוק את היומן בשרת. הכנה חוזרת בחלון זה חסומה.");
             }
             finally {busy=false;if(!IsDisposed)Render();}
         };

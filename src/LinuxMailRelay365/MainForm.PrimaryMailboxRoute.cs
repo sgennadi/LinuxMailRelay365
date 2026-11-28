@@ -130,7 +130,7 @@ internal sealed partial class MainForm
             WriteLine("TPM Broker account ID candidates observed; no account reserved or created.");
             return receipt;
         }
-        async Task<string> ReviewPrepared()
+        async Task<string> ReviewPreparedCore(string? approval=null,string? maintenance=null,int? selected=null)
         {
             Guard();
             var current=await Discover();
@@ -144,8 +144,33 @@ internal sealed partial class MainForm
                 : await SshRemote.RunRootScriptAsync(endpoint,expected.Script,TimeSpan.FromMinutes(7));
             Guard();
             if(result.ExitCode!=0)throw new InvalidDataException("Prepared plan not verified.");
-            string report=PrimaryTpmBrokerPackageClient.DescribePreparedReview(result.StdOut,nonce,expected);
+            string report=PrimaryTpmBrokerPackageClient.DescribePreparedReview(result.StdOut,nonce,expected,approval,maintenance,selected);
             WriteLine("Prepared TPM Broker plan independently verified; no changes requested.");
+            return report;
+        }
+        Task<string> ReviewPrepared()=>ReviewPreparedCore();
+        async Task<string> PrepareCandidate(string maintenance,int selected)
+        {
+            Guard();
+            var current=await Discover();
+            if(!PrimaryTpmBrokerWizardPlan.CanStageCandidate(current))
+                throw new InvalidOperationException("First-install inventory changed before Prepare.");
+            Guard();
+            string nonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+            var request=new PrimaryTpmBrokerManagedRequest("prepare",nonce,maintenance,null,
+                PrimaryTpmBrokerManagedRequest.MaintenancePhrase,PrimaryTpmBrokerManagedRequest.PreparePhrase,
+                selected,selected);
+            var expected=PrimaryTpmBrokerPackageClient.BuildPrepare(request);
+            var result=endpoint.Username=="root"
+                ? await SshRemote.ExecuteAsync(endpoint,"bash -s",expected.Script,TimeSpan.FromMinutes(12))
+                : await SshRemote.RunRootScriptAsync(endpoint,expected.Script,TimeSpan.FromMinutes(12));
+            Guard();
+            if(result.ExitCode!=0)throw new InvalidDataException("Prepare refused or outcome unknown; inspect journal.");
+            var receipt=PrimaryTpmBrokerPackageClient.ParsePrepare(result.StdOut,request,expected);
+            WriteLine("TPM Broker Prepare receipt verified; independently reading persisted plan.");
+            string report=await ReviewPreparedCore(receipt.Approval,receipt.Maintenance,selected);
+            Guard();
+            WriteLine("TPM Broker saved plan verified; Apply not requested.");
             return report;
         }
         var area=Screen.FromControl(this).WorkingArea.Size;
@@ -153,7 +178,7 @@ internal sealed partial class MainForm
             endpoint.Username+"@"+endpoint.Host+":"+endpoint.Port,
             PreferredDialogSize(area,DeviceDpi,760,600),
             PreferredDialogSize(area,DeviceDpi,440,360),
-            Discover,CheckPackage,StagePackage,ReviewMaintenance,ReviewAccountIds,ReviewPrepared,Guard,(ru,en,he)=>T(ru,en,he));
+            Discover,CheckPackage,StagePackage,ReviewMaintenance,ReviewAccountIds,ReviewPrepared,PrepareCandidate,Guard,(ru,en,he)=>T(ru,en,he));
         dialog.ShowDialog(this);
         return Task.CompletedTask;
     }

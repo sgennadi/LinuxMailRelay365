@@ -31,7 +31,8 @@ def journal(create=False):
                 os.mkdir(ROOT.name, 0o700, dir_fd=parent)
                 os.fsync(parent)
             except FileExistsError:
-                pass
+                # First Prepare never adopts an existing partial/empty journal.
+                raise T.Refused("broker_installer_existing_journal") from None
         fd = os.open(ROOT.name, C.files.DIR_FLAGS, dir_fd=parent)
         try:
             anchor = C.files.directory_id(fd, 0, 0, 0o700)

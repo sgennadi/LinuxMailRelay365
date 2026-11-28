@@ -375,6 +375,7 @@ ROCKY10_DATA_CONTEXT
             scp -q -P 22222 -i "$work/guest-key" -o BatchMode=yes \
                 -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$work/known_hosts" \
                 linux/m365_tpm_broker_*.py linux/inspect-primary-tpm-broker-install.py \
+                linux/verify-primary-tpm-broker-package.py linux/manage-primary-tpm-broker-candidate.py linux/inspect-primary-tpm-broker-status.py \
                 linux/systemd/linuxmailrelay365-primary-tpm-broker.service \
                 linux/selinux/lmr365_tpm_signer.te linux/selinux/lmr365_tpm_signer.fc \
                 linux/udev/99-lmr365-primary-tpm-broker.rules \
@@ -412,7 +413,7 @@ test "$(hostname -s)" = rocky-selinux-ci
 test "$(getenforce)" = Enforcing
 root=/usr/local/libexec/lmr365-kvm-vtpm
 sudo install -d -o root -g root -m 0755 "$root/systemd" "$root/selinux" "$root/udev"
-sudo install -o root -g root -m 0644 /home/ci/m365_tpm_broker_*.py /home/ci/inspect-primary-tpm-broker-install.py /home/ci/rocky_vm_primary_broker_install.py /home/ci/rocky_vm_primary_broker_cutover.py /home/ci/rocky_vm_primary_broker_reboot.py /home/ci/rocky_vm_primary_broker_recovery.py /home/ci/preview-primary-mailbox-route.py /home/ci/export-hardware-oauth-cert.py "$root/"
+sudo install -o root -g root -m 0644 /home/ci/m365_tpm_broker_*.py /home/ci/inspect-primary-tpm-broker-install.py /home/ci/verify-primary-tpm-broker-package.py /home/ci/manage-primary-tpm-broker-candidate.py /home/ci/inspect-primary-tpm-broker-status.py /home/ci/rocky_vm_primary_broker_install.py /home/ci/rocky_vm_primary_broker_cutover.py /home/ci/rocky_vm_primary_broker_reboot.py /home/ci/rocky_vm_primary_broker_recovery.py /home/ci/preview-primary-mailbox-route.py /home/ci/export-hardware-oauth-cert.py "$root/"
 sudo install -o root -g root -m 0644 /home/ci/linuxmailrelay365-primary-tpm-broker.service "$root/systemd/"
 sudo install -o root -g root -m 0644 /home/ci/lmr365_tpm_signer.te /home/ci/lmr365_tpm_signer.fc "$root/selinux/"
 sudo install -o root -g root -m 0644 /home/ci/99-lmr365-primary-tpm-broker.rules "$root/udev/"
@@ -424,6 +425,9 @@ BROKER_INSTALL
                     'LMR365_BROKER_MANAGED_FOREIGN_TPM=refused' \
                     'LMR365_BROKER_MANAGED_CONCURRENT=refused' \
                     'LMR365_BROKER_MANAGED_PREPARE=durable_no_host_change' \
+                    'LMR365_BROKER_MANAGED_PACKAGE=verified_fixed_path' \
+                    'LMR365_BROKER_MANAGED_IDS=native_candidates' \
+                    'LMR365_BROKER_MANAGED_PREPARE_WRAPPER=verified' \
                     'LMR365_BROKER_MANAGED_PREPARED_REVIEW=seven_native_baselines_verified' \
                     'LMR365_BROKER_MANAGED_WRONG_APPROVAL=refused' \
                     'LMR365_BROKER_MANAGED_APPLY=all_seven_native_stages' \

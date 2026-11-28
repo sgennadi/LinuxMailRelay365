@@ -6,6 +6,7 @@ A failure leaves the transaction's fixed phase diagnostic for CI and the
 outer KVM runner discards the entire guest. No guessed partial rollback.
 """
 import grp
+import importlib.util
 import json
 import re
 import subprocess
@@ -151,13 +152,44 @@ def run_managed(F, T, C, A, D, S, selected, exclusive, inspector,
             raise RuntimeError("broker_managed_second_manager_entered")
     F.need(not os.path.lexists(str(I.ROOT)), "broker_managed_busy_created_journal")
     print("LMR365_BROKER_MANAGED_CONCURRENT=refused", flush=True)
-    print("LMR365_BROKER_MANAGED_STAGE=prepare", flush=True)
-    prepared = I.run("prepare", maintenance, M.CONFIRM, I.PREPARE,
-                     uid=selected, gid=selected)
-    approval = prepared["approval"]
-    F.need(prepared["state"] == "install_review_prepared" and
-           prepared["changes_applied"] is False and C.tx.sha(approval),
-           "broker_managed_prepare_unverified")
+
+    # Exercise the real pinned package, not the fixture directory's broad
+    # import namespace. All source bytes come from the independently staged
+    # disposable checkout; package inspection never imports the target.
+    spec=importlib.util.spec_from_file_location("managed_package_verifier",
+        str(HERE/"verify-primary-tpm-broker-package.py"))
+    V=importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(V)
+    payload={name:(HERE/name).read_bytes() for name in V.FILES}
+    expected=V.sha(V.canonical(V.make_manifest(payload)))
+    F.need(not os.path.lexists(str(V.ROOT)), "broker_managed_package_already_present")
+    with V.staging_parent() as (package_parent,parent_check):
+        staged=V.stage(package_parent,payload,expected,parent_check=parent_check)
+        F.need(staged["state"]=="candidate_package_staged" and staged["installer_executed"] is False,
+               "broker_managed_package_stage_unverified")
+    nonce="a"*64
+    with V.trusted_root() as package_fd:
+        F.need(V.verify(package_fd,expected)["manifest_sha256"]==expected,
+               "broker_managed_package_unverified")
+        print("LMR365_BROKER_MANAGED_PACKAGE=verified_fixed_path", flush=True)
+        found=V.account_ids_review(package_fd,expected,nonce)["account_ids_review"]
+        F.need(found["maintenance"]==maintenance and found["candidates"] and
+               found["reserved"] is False,"broker_managed_ids_unverified")
+        selected=found["candidates"][0]
+        print("LMR365_BROKER_MANAGED_IDS=native_candidates", flush=True)
+        print("LMR365_BROKER_MANAGED_STAGE=prepare", flush=True)
+        prepared=V.prepare_managed(package_fd,expected,nonce,maintenance,selected,
+                                    V.PREPARE_CONFIRM,V.MAINTENANCE_CONFIRM)["managed_prepare"]
+        approval=prepared["approval"]
+        F.need(prepared["state"]=="install_review_prepared" and
+               prepared["system_state_verified"] is False and C.tx.sha(approval),
+               "broker_managed_prepare_unverified")
+        wrapped=V.prepared_review(package_fd,expected,"b"*64)["prepared_review"]
+        F.need(wrapped["approval"]==approval and wrapped["maintenance"]==maintenance and
+               wrapped["uid"]==wrapped["gid"]==selected and
+               wrapped["native_baseline_verified"] is True,
+               "broker_managed_prepared_wrapper_unverified")
+        print("LMR365_BROKER_MANAGED_PREPARE_WRAPPER=verified", flush=True)
     with I.journal() as (record, check):
         F.need(record.read() is None, "broker_managed_prepared_mutated")
         original = C.read_review(record)

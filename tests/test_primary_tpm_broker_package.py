@@ -101,7 +101,7 @@ class CandidatePackageTests(unittest.TestCase):
             yield 42
         expected="b"*64
         fixed={"schema":1,"state":"candidate_package_verified","manifest_sha256":expected,
-               "files":39,"production_ready":False,"publisher_verified":False,"changes_applied":False}
+               "files":41,"production_ready":False,"publisher_verified":False,"changes_applied":False}
         with patch.object(V,"trusted_root",side_effect=fake_root), patch.object(V,"verify",return_value=fixed.copy()) as verify:
             for nonce in (None,"a"*64):
                 args=["verify","--expected-manifest-sha",expected]
@@ -284,6 +284,46 @@ class CandidatePackageTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     V.account_ids_review(1,expected,nonce)
                 receipt[key]=old
+
+    def test_prepare_wrapper_only_dispatches_matching_fresh_selected_id(self):
+        nonce,expected,maintenance="a"*64,"b"*64,"c"*64
+        observed={"account_ids_review":{"maintenance":maintenance,"candidates":[999,998,997]}}
+        receipt={"version":1,"nonce":nonce,"action":"prepare","state":"install_review_prepared",
+            "maintenance":maintenance,"approval":"d"*64,"journal":None,"uid":998,"gid":998,
+            "journal_written":True,"system_state_verified":False,"kernel_exclusion_proven":False,
+            "production_ready":False,"cloud_delivery_verified":False,"physical_tpm_verified":False,
+            "automatic_retry":False}
+        with patch.object(V,"account_ids_review",return_value=observed) as fresh, \
+             patch.object(V,"invoke_verified",return_value=receipt) as invoke:
+            def prepare(digest=maintenance,selected=998,confirmation=V.PREPARE_CONFIRM,
+                        exclusion=V.MAINTENANCE_CONFIRM):
+                return V.prepare_managed(1,expected,nonce,digest,selected,confirmation,exclusion)
+            self.assertEqual(prepare()["managed_prepare"],receipt)
+            request=invoke.call_args[0][4]
+            self.assertEqual(request["action"],"prepare")
+            self.assertEqual(request["uid"],998)
+            self.assertEqual(request["gid"],998)
+            self.assertIsNone(request["approval"])
+            self.assertEqual(invoke.call_args[0][3],"--experimental-managed-json")
+            invoke.reset_mock()
+            for args in ({"digest":"0"*64},{"selected":996},{"confirmation":"APPLY_PRIMARY_TPM_BROKER"},
+                         {"exclusion":""},{"selected":True}):
+                with self.assertRaises(ValueError):
+                    prepare(**args)
+            invoke.assert_not_called()
+            for key,bad in (("system_state_verified",True),("journal_written",False),
+                            ("uid",999),("action","apply"),("approval",None)):
+                old=receipt[key]
+                receipt[key]=bad
+                with self.assertRaises(ValueError):
+                    prepare()
+                receipt[key]=old
+
+    def test_package_contains_native_postfix_guard_import_closure(self):
+        self.assertEqual(len(V.FILES),41)
+        for name in ("inspect-conditional-postfix-activation.py",
+                     "conditional-postfix-transaction.py","stage-conditional-postfix-maps.py"):
+            self.assertIn(name,V.FILES)
 
 
 if __name__=="__main__":

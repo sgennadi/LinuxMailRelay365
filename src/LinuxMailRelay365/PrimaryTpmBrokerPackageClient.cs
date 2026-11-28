@@ -16,6 +16,7 @@ internal static class PrimaryTpmBrokerPackageClient
     // Same fixed scope as the independent Python verifier. Existing resources
     // keep their original names. No discovery of arbitrary embedded payloads.
     private static readonly (string Path,string Resource)[] Assets = [
+        ("conditional-postfix-transaction.py","LinuxMailRelay365.linux.conditional-postfix-transaction.py"),
         ("export-hardware-oauth-cert.py","LinuxMailRelay365.linux.entra-public-cert-export.py"),
         ("inspect-conditional-postfix-activation.py","LinuxMailRelay365.linux.inspect-conditional-postfix-activation.py"),
         ("inspect-primary-tpm-broker-install.py","LinuxMailRelay365.TpmBrokerCandidate.inspect-primary-tpm-broker-install.py"),
@@ -51,6 +52,7 @@ internal static class PrimaryTpmBrokerPackageClient
         ("manage-primary-tpm-broker-candidate.py","LinuxMailRelay365.TpmBrokerCandidate.manage-primary-tpm-broker-candidate.py"),
         ("preview-primary-mailbox-route.py","LinuxMailRelay365.linux.primary-mailbox-route-preview.py"),
         ("selinux/lmr365_tpm_signer.fc","LinuxMailRelay365.TpmBrokerCandidate.selinux/lmr365_tpm_signer.fc"),
+        ("stage-conditional-postfix-maps.py","LinuxMailRelay365.linux.stage-conditional-postfix-maps.py"),
         ("selinux/lmr365_tpm_signer.te","LinuxMailRelay365.TpmBrokerCandidate.selinux/lmr365_tpm_signer.te"),
         ("systemd/linuxmailrelay365-primary-tpm-broker.service","LinuxMailRelay365.TpmBrokerCandidate.systemd/linuxmailrelay365-primary-tpm-broker.service"),
         ("udev/99-lmr365-primary-tpm-broker.rules","LinuxMailRelay365.TpmBrokerCandidate.udev/99-lmr365-primary-tpm-broker.rules"),
@@ -164,6 +166,33 @@ internal static class PrimaryTpmBrokerPackageClient
         return PrimaryTpmBrokerManagedClient.Parse(root.GetProperty("managed_review").GetRawText(),request);
     }
 
+    internal static PrimaryTpmBrokerPackageCheck BuildPrepare(PrimaryTpmBrokerManagedRequest request)
+    {
+        Need(request.Valid() && request.Action=="prepare" && request.Uid==request.Gid);
+        var verified=Build(request.Nonce);
+        string anchor=" <<'"+Boundary+"'";
+        Need(verified.Script.Contains(anchor,StringComparison.Ordinal));
+        string args=" --prepare-managed-candidate --maintenance-sha="+request.Maintenance+
+            " --selected-id="+request.Uid!.Value.ToString(System.Globalization.CultureInfo.InvariantCulture)+
+            " --confirm="+PrimaryTpmBrokerManagedRequest.PreparePhrase+
+            " --maintenance-confirmation="+PrimaryTpmBrokerManagedRequest.MaintenancePhrase;
+        return verified with {Script=verified.Script.Replace(anchor,args+anchor,StringComparison.Ordinal)};
+    }
+
+    internal static PrimaryTpmBrokerManagedReceipt ParsePrepare(string raw,PrimaryTpmBrokerManagedRequest request,
+        PrimaryTpmBrokerPackageCheck expected)
+    {
+        Need(request.Valid() && request.Action=="prepare" && request.Uid==request.Gid);
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        PrimaryMailboxDeliveryClient.Exact(root,"schema","nonce","manifest_sha256","managed_prepare");
+        Need(root.GetProperty("schema").GetInt32()==1 &&
+            PrimaryMailboxDeliveryClient.Read(root,"nonce")==request.Nonce &&
+            PrimaryMailboxOfflineClient.IsSha(expected.ManifestSha) &&
+            PrimaryMailboxDeliveryClient.Read(root,"manifest_sha256")==expected.ManifestSha);
+        return PrimaryTpmBrokerManagedClient.Parse(root.GetProperty("managed_prepare").GetRawText(),request);
+    }
+
     internal static PrimaryTpmBrokerPackageCheck BuildAccountIds(string nonce)
     {
         var verified=Build(nonce);
@@ -218,7 +247,8 @@ internal static class PrimaryTpmBrokerPackageClient
             " --inspect-prepared-candidate"+anchor,StringComparison.Ordinal)};
     }
 
-    internal static string DescribePreparedReview(string raw,string nonce,PrimaryTpmBrokerPackageCheck expected)
+    internal static string DescribePreparedReview(string raw,string nonce,PrimaryTpmBrokerPackageCheck expected,
+        string? expectedApproval=null,string? expectedMaintenance=null,int? expectedId=null)
     {
         using var doc=PrimaryMailboxDeliveryClient.Document(raw);
         var root=doc.RootElement;
@@ -261,7 +291,10 @@ internal static class PrimaryTpmBrokerPackageClient
                 PrimaryMailboxOfflineClient.IsSha(after) && before!=after);
             canonicalStages.Add(new {after,before,name});
         }
-        Need(Sha(JsonSerializer.SerializeToUtf8Bytes(new {preview,stages=canonicalStages}))==approval);
+        Need(Sha(JsonSerializer.SerializeToUtf8Bytes(new {preview,stages=canonicalStages}))==approval &&
+            (expectedApproval is null || approval==expectedApproval) &&
+            (expectedMaintenance is null || maintenance==expectedMaintenance) &&
+            (expectedId is null || (uid==expectedId && gid==expectedId)));
         return string.Join(Environment.NewLine,new[]{
             "Prepared plan: seven native initial stages verified (current boot).",
             "Plan SHA-256: "+approval,"Maintenance SHA-256: "+maintenance,"SELinux policy SHA-256: "+policy,
@@ -324,14 +357,14 @@ internal static class PrimaryTpmBrokerPackageClient
             return false;
         string nonce=new('a',64);
         var expected=Build(nonce);
-        if(expected.Files!=39 || !expected.Script.Contains("--expected-manifest-sha="+expected.ManifestSha,StringComparison.Ordinal)
+        if(expected.Files!=41 || !expected.Script.Contains("--expected-manifest-sha="+expected.ManifestSha,StringComparison.Ordinal)
             || !expected.Script.Contains("--nonce="+nonce,StringComparison.Ordinal))return false;
         string good=JsonSerializer.Serialize(new {schema=1,state="candidate_package_verified",
             manifest_sha256=expected.ManifestSha,files=expected.Files,
             production_ready=false,publisher_verified=false,changes_applied=false,nonce});
         if(!Describe(good,nonce,expected).Contains("Integrity only",StringComparison.Ordinal))return false;
         foreach(string bad in new[]{
-            good.Replace("\"files\":39","\"files\":38"),
+            good.Replace("\"files\":41","\"files\":40"),
             good.Replace("\"publisher_verified\":false","\"publisher_verified\":true"),
             good.Replace("\"nonce\":\""+nonce+"\"","\"nonce\":\""+new string('b',64)+"\""),
             good.Replace("\"manifest_sha256\":\""+expected.ManifestSha+"\"","\"manifest_sha256\":\""+new string('c',64)+"\""),
@@ -397,6 +430,22 @@ internal static class PrimaryTpmBrokerPackageClient
         {
             try{ParseAccountIds(bad,nonce,idCheck);return false;}catch(InvalidDataException){}
         }
+        var prepareRequest=new PrimaryTpmBrokerManagedRequest("prepare",nonce,new string('b',64),null,
+            PrimaryTpmBrokerManagedRequest.MaintenancePhrase,PrimaryTpmBrokerManagedRequest.PreparePhrase,998,998);
+        var prepareCheck=BuildPrepare(prepareRequest);
+        if(prepareCheck.ManifestSha!=expected.ManifestSha ||
+           !prepareCheck.Script.Contains("--prepare-managed-candidate",StringComparison.Ordinal))return false;
+        string prepareJson=JsonSerializer.Serialize(new {schema=1,nonce,manifest_sha256=prepareCheck.ManifestSha,
+            managed_prepare=new {version=1,nonce,action="prepare",state="install_review_prepared",
+                maintenance=prepareRequest.Maintenance,approval=planSha,journal=(string?)null,uid=998,gid=998,
+                journal_written=true,system_state_verified=false,kernel_exclusion_proven=false,
+                production_ready=false,cloud_delivery_verified=false,physical_tpm_verified=false,automatic_retry=false}});
+        if(ParsePrepare(prepareJson,prepareRequest,prepareCheck).Approval!=planSha)return false;
+        try{ParsePrepare(prepareJson.Replace("\"uid\":998","\"uid\":999"),prepareRequest,prepareCheck);return false;}
+        catch(InvalidDataException){}
+        try{BuildPrepare(request);return false;}catch(InvalidDataException){}
+        try{DescribePreparedReview(preparedJson,nonce,prepared,planSha,new string('b',64),998);return false;}
+        catch(InvalidDataException){}
         return true;
     }
 }

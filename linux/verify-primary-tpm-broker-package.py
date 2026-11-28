@@ -25,6 +25,7 @@ import uuid
 ROOT = Path("/opt/linuxmailrelay365/primary-tpm-broker-candidate")
 MANIFEST = "manifest.json"
 FILES = (
+    "conditional-postfix-transaction.py",
     "export-hardware-oauth-cert.py",
     "inspect-conditional-postfix-activation.py",
     "inspect-primary-tpm-broker-install.py",
@@ -61,6 +62,7 @@ FILES = (
     "preview-primary-mailbox-route.py",
     "selinux/lmr365_tpm_signer.fc",
     "selinux/lmr365_tpm_signer.te",
+    "stage-conditional-postfix-maps.py",
     "systemd/linuxmailrelay365-primary-tpm-broker.service",
     "udev/99-lmr365-primary-tpm-broker.rules",
     "verify-primary-tpm-broker-package.py",
@@ -71,6 +73,8 @@ MAX_MANIFEST = 32768
 MAX_WIRE = 32 * 1024 * 1024
 STAGE_PREFIX = '.primary-tpm-broker-stage-'
 STAGE_CONFIRM = 'STAGE_EXPERIMENTAL_PRIMARY_TPM_BROKER_PACKAGE'
+PREPARE_CONFIRM = 'PREPARE_PRIMARY_TPM_BROKER_INSTALL'
+MAINTENANCE_CONFIRM = 'EXCLUSIVE_PRIMARY_TPM_BROKER_MAINTENANCE'
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
 
@@ -370,8 +374,8 @@ def staging_parent():
         os.close(root)
 
 
-def invoke_readonly(fd, expected, nonce, prepared, runner):
-    """Independently verify the fixed package before and after a read-only call."""
+def invoke_verified(fd, expected, nonce, mode, request, timeout, runner):
+    """Execute one fixed, independently verified package command."""
     need(type(nonce) is str and re.fullmatch(r"[a-f0-9]{64}", nonce),
          "candidate_package_nonce")
     before = verify(fd, expected)
@@ -380,6 +384,20 @@ def invoke_readonly(fd, expected, nonce, prepared, runner):
         need(stamp(os.stat(str(ROOT), follow_symlinks=False)) == anchor and
              stamp(os.fstat(fd)) == anchor, "candidate_review_package_changed")
     check_path()
+    result = runner(["/usr/bin/python3","-I","-B",
+                     str(ROOT/"manage-primary-tpm-broker-candidate.py"),mode],
+                    input=canonical(request), stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, timeout=timeout, check=True,
+                    cwd="/", env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C"})
+    check_path()
+    need(verify(fd, expected) == before, "candidate_review_package_changed")
+    check_path()
+    need(type(result.stdout) is bytes and 0 < len(result.stdout) <= 8192,
+         "candidate_review_receipt_size")
+    return json.loads(result.stdout.decode("ascii"), object_pairs_hook=unique)
+
+
+def invoke_readonly(fd, expected, nonce, prepared, runner):
     need(prepared is True or prepared is False or prepared == "ids",
          "candidate_readonly_scope")
     if prepared is True or prepared == "ids":
@@ -390,17 +408,7 @@ def invoke_readonly(fd, expected, nonce, prepared, runner):
                    "approval":None,"maintenance_confirmation":None,
                    "confirmation":None,"uid":None,"gid":None}
         mode = "--experimental-managed-json"
-    result = runner(["/usr/bin/python3","-I","-B",
-                     str(ROOT/"manage-primary-tpm-broker-candidate.py"),mode],
-                    input=canonical(request), stdout=subprocess.PIPE,
-                    stderr=subprocess.DEVNULL, timeout=300 if prepared else 120, check=True,
-                    cwd="/", env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C"})
-    check_path()
-    need(verify(fd, expected) == before, "candidate_review_package_changed")
-    check_path()
-    need(type(result.stdout) is bytes and 0 < len(result.stdout) <= 8192,
-         "candidate_review_receipt_size")
-    return json.loads(result.stdout.decode("ascii"), object_pairs_hook=unique)
+    return invoke_verified(fd, expected, nonce, mode, request, 300 if prepared else 120, runner)
 
 
 def managed_review(fd, expected, nonce, runner=subprocess.run):
@@ -472,6 +480,43 @@ def account_ids_review(fd, expected, nonce, runner=subprocess.run):
     return {"schema":1,"nonce":nonce,"manifest_sha256":expected,"account_ids_review":value}
 
 
+def prepare_managed(fd, expected, nonce, maintenance, selected, confirmation,
+                    maintenance_confirmation, runner=subprocess.run):
+    """Prepare the durable review only, never dispatch Apply or Rollback.
+
+    Re-observe the proposed ID and maintenance digest immediately before
+    invoking the existing root-only Prepare command. A refusal after
+    dispatch may have left a journal; callers must inspect, not retry.
+    """
+    need(type(nonce) is str and re.fullmatch(r"[a-f0-9]{64}", nonce) and
+         type(maintenance) is str and re.fullmatch(r"[a-f0-9]{64}", maintenance) and
+         type(selected) is int and 201 <= selected <= 999 and
+         confirmation == PREPARE_CONFIRM and maintenance_confirmation == MAINTENANCE_CONFIRM,
+         "candidate_prepare_confirmation")
+    fresh = account_ids_review(fd, expected, nonce, runner)["account_ids_review"]
+    need(fresh["maintenance"] == maintenance and selected in fresh["candidates"],
+         "candidate_prepare_review_changed")
+    request = {"version":1,"nonce":nonce,"action":"prepare","maintenance":maintenance,
+               "approval":None,"maintenance_confirmation":MAINTENANCE_CONFIRM,
+               "confirmation":PREPARE_CONFIRM,"uid":selected,"gid":selected}
+    value = invoke_verified(fd, expected, nonce, "--experimental-managed-json",
+                            request, 300, runner)
+    flags = ("system_state_verified","kernel_exclusion_proven","production_ready",
+             "cloud_delivery_verified","physical_tpm_verified","automatic_retry")
+    need(type(value) is dict and set(value) ==
+         {"version","nonce","action","state","maintenance","approval","journal","uid","gid",
+          "journal_written"} | set(flags) and
+         type(value["version"]) is int and value["version"] == 1 and
+         value["nonce"] == nonce and value["action"] == "prepare" and
+         value["state"] == "install_review_prepared" and value["maintenance"] == maintenance and
+         type(value["approval"]) is str and re.fullmatch(r"[a-f0-9]{64}",value["approval"]) and
+         type(value["uid"]) is int and type(value["gid"]) is int and
+         value["uid"] == value["gid"] == selected and value["journal"] is None and
+         value["journal_written"] is True and all(value[k] is False for k in flags),
+         "candidate_prepare_receipt")
+    return {"schema":1,"nonce":nonce,"manifest_sha256":expected,"managed_prepare":value}
+
+
 @contextmanager
 def trusted_root():
     need(os.geteuid()==os.getegid()==0,"candidate_package_root_required")
@@ -497,12 +542,26 @@ def main():
     modes.add_argument("--review-managed-candidate", action="store_true")
     modes.add_argument("--inspect-prepared-candidate", action="store_true")
     modes.add_argument("--review-account-ids", action="store_true")
+    modes.add_argument("--prepare-managed-candidate", action="store_true")
     parser.add_argument("--confirm")
+    parser.add_argument("--maintenance-sha")
+    parser.add_argument("--maintenance-confirmation")
+    parser.add_argument("--selected-id",type=int)
     args = parser.parse_args()
     try:
         need(args.nonce is None or re.fullmatch(r"[a-f0-9]{64}",args.nonce),
              "candidate_package_nonce")
-        if args.stage_embedded_candidate:
+        if not args.prepare_managed_candidate:
+            need(args.maintenance_sha is None and args.maintenance_confirmation is None and
+                 args.selected_id is None, "candidate_package_unexpected_prepare_fields")
+        if args.prepare_managed_candidate:
+            need(os.geteuid() == os.getegid() == 0 and sys.flags.isolated and
+                 sys.dont_write_bytecode and args.nonce is not None,
+                 "candidate_prepare_root_required")
+            with trusted_root() as fd:
+                result = prepare_managed(fd,args.expected_manifest_sha,args.nonce,
+                    args.maintenance_sha,args.selected_id,args.confirm,args.maintenance_confirmation)
+        elif args.stage_embedded_candidate:
             need(args.confirm == STAGE_CONFIRM and args.nonce is not None,
                  "candidate_stage_confirmation_required")
             data = decoded_payload(globals().get("EMBEDDED_PAYLOAD"),

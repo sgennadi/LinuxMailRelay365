@@ -122,6 +122,7 @@ class NativeBrokerInstallContractTests(unittest.TestCase):
         self.assertIn('I.verify_binding(record, binding)',fixture)
         for marker in ("FOREIGN_TPM=refused","CONCURRENT=refused",
                        "PREPARED_REVIEW=seven_native_baselines_verified",
+                       "PACKAGE=verified_fixed_path","IDS=native_candidates","PREPARE_WRAPPER=verified",
                        "PREPARE=durable_no_host_change","WRONG_APPROVAL=refused",
                        "APPLY=all_seven_native_stages","PS256=verified_startup",
                        "REPEAT_APPLY=refused","ROLLBACK=all_seven_native_stages",
