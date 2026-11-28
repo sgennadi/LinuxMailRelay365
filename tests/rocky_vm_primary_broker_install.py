@@ -179,6 +179,10 @@ def run_fixture(F, T, P, config, queue, baseline, snapshot, stopped):
                                coordinator.activation.state(),
                                "broker_install_restart_unverified")
                         print("LMR365_BROKER_INSTALL_RESTART=new_verified_invocation", flush=True)
+                        if os.environ.get("LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE") == "true":
+                            import rocky_vm_primary_broker_cutover as cutover
+                            cutover.run_fixture(F, P, config, queue, baseline,
+                                                snapshot, stopped, coordinator)
                         print("LMR365_BROKER_INSTALL_STAGE=rollback", flush=True)
                         rolled = coordinator.rollback(journal, approved, C.tx.ROLLBACK)
                         F.need(rolled["phase"] == "rolled_back" and rolled["completed"] == 0 and

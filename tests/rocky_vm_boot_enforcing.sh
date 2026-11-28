@@ -378,19 +378,25 @@ ROCKY10_DATA_CONTEXT
                 linux/systemd/linuxmailrelay365-primary-tpm-broker.service \
                 linux/selinux/lmr365_tpm_signer.te linux/selinux/lmr365_tpm_signer.fc \
                 linux/udev/99-lmr365-primary-tpm-broker.rules \
-                tests/rocky_vm_primary_broker_install.py ci@127.0.0.1:/home/ci/
-            ssh "${ssh_opts[@]}" ci@127.0.0.1 'bash -s' <<'BROKER_INSTALL' | tee "$work/tpm-broker-install"
+                tests/rocky_vm_primary_broker_install.py tests/rocky_vm_primary_broker_cutover.py \
+                linux/preview-primary-mailbox-route.py linux/export-hardware-oauth-cert.py \
+                ci@127.0.0.1:/home/ci/
+            case "${LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE:-false}" in
+                true|false) ;;
+                *) exit 1 ;;
+            esac
+            ssh "${ssh_opts[@]}" ci@127.0.0.1 "bash -s -- ${LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE:-false}" <<'BROKER_INSTALL' | tee "$work/tpm-broker-install"
 set -Eeuo pipefail
 test "$(hostname -s)" = rocky-selinux-ci
 test "$(getenforce)" = Enforcing
 root=/usr/local/libexec/lmr365-kvm-vtpm
 sudo install -d -o root -g root -m 0755 "$root/systemd" "$root/selinux" "$root/udev"
-sudo install -o root -g root -m 0644 /home/ci/m365_tpm_broker_*.py /home/ci/inspect-primary-tpm-broker-install.py /home/ci/rocky_vm_primary_broker_install.py "$root/"
+sudo install -o root -g root -m 0644 /home/ci/m365_tpm_broker_*.py /home/ci/inspect-primary-tpm-broker-install.py /home/ci/rocky_vm_primary_broker_install.py /home/ci/rocky_vm_primary_broker_cutover.py /home/ci/preview-primary-mailbox-route.py /home/ci/export-hardware-oauth-cert.py "$root/"
 sudo install -o root -g root -m 0644 /home/ci/linuxmailrelay365-primary-tpm-broker.service "$root/systemd/"
 sudo install -o root -g root -m 0644 /home/ci/lmr365_tpm_signer.te /home/ci/lmr365_tpm_signer.fc "$root/selinux/"
 sudo install -o root -g root -m 0644 /home/ci/99-lmr365-primary-tpm-broker.rules "$root/udev/"
 sudo restorecon -R "$root"
-sudo env GITHUB_ACTIONS=true LMR365_KVM_TPM_BROKER_INSTALL_ACCEPTANCE=true timeout 1200 python3 -I -B "$root/rocky_vm_primary_tpm_pipe.py"
+sudo env LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE="$1" GITHUB_ACTIONS=true LMR365_KVM_TPM_BROKER_INSTALL_ACCEPTANCE=true timeout 1200 python3 -I -B "$root/rocky_vm_primary_tpm_pipe.py"
 BROKER_INSTALL
             for expected in \
                 'LMR365_BROKER_INSTALL_REVIEW=verified' \
@@ -406,6 +412,18 @@ BROKER_INSTALL
                 'LMR365_TPM_PIPE_DEVICE=original_metadata_restored'; do
                 grep -Fxq "$expected" "$work/tpm-broker-install"
             done
+            if test "${LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE:-false}" = true; then
+                for expected in \
+                    'LMR365_BROKER_CUTOVER_REVIEW=verified' \
+                    'LMR365_BROKER_CUTOVER_APPLY=exact_client_and_master' \
+                    'LMR365_BROKER_CUTOVER_IPC=confined_local_ps256' \
+                    'LMR365_BROKER_CUTOVER_QUEUE=correlated_and_empty' \
+                    'LMR365_BROKER_CUTOVER_ROLLBACK=exact_route_and_client' \
+                    'LMR365_BROKER_CUTOVER_BASELINE=restored' \
+                    'LMR365_BROKER_CUTOVER_CLOUD_TESTED=no'; do
+                    grep -Fxq "$expected" "$work/tpm-broker-install"
+                done
+            fi
         elif test "${LMR365_KVM_TPM_BROKER_ACCEPTANCE:-false}" = true; then
             # Build tools are installed only inside the disposable broker guest.
             ssh "${ssh_opts[@]}" ci@127.0.0.1 \
