@@ -166,6 +166,23 @@ def run_managed(F, T, C, A, D, S, selected, exclusive, inspector,
         check()
     F.need(inspector.absent_install() and S.inventory() == inventory and
            D.observe_native() == before_device, "broker_managed_prepare_changed_host")
+    # Independently reconstruct and re-probe the prepared plan under a
+    # shared existing journal lock before any Apply confirmation.
+    prepared_review = I.inspect_prepared()
+    F.need(prepared_review["state"] == "prepared_plan_verified" and
+           prepared_review["approval"] == approval and
+           prepared_review["maintenance"] == maintenance and
+           C.tx.digest(prepared_review["plan"]) == approval and
+           prepared_review["uid"] == selected and prepared_review["gid"] == selected and
+           prepared_review["native_baseline_verified"] is True and
+           prepared_review["journal_written"] is False and
+           prepared_review["changes_applied"] is False,
+           "broker_managed_prepared_review_unverified")
+    with I.journal() as (record, check):
+        F.need(record.read() is None and C.read_review(record) == original,
+               "broker_managed_prepared_review_changed_history")
+        I.verify_binding(record, binding)
+    print("LMR365_BROKER_MANAGED_PREPARED_REVIEW=seven_native_baselines_verified", flush=True)
     # A syntactically valid but different plan must not enter the coordinator.
     wrong = "0" * 64 if approval != "0" * 64 else "1" * 64
     try:

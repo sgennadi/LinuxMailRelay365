@@ -424,6 +424,7 @@ BROKER_INSTALL
                     'LMR365_BROKER_MANAGED_FOREIGN_TPM=refused' \
                     'LMR365_BROKER_MANAGED_CONCURRENT=refused' \
                     'LMR365_BROKER_MANAGED_PREPARE=durable_no_host_change' \
+                    'LMR365_BROKER_MANAGED_PREPARED_REVIEW=seven_native_baselines_verified' \
                     'LMR365_BROKER_MANAGED_WRONG_APPROVAL=refused' \
                     'LMR365_BROKER_MANAGED_APPLY=all_seven_native_stages' \
                     'LMR365_BROKER_MANAGED_PS256=verified_startup' \

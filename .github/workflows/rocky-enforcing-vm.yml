@@ -26,6 +26,7 @@ on:
       - feature/primary-tpm-broker-candidate-staging
       - feature/primary-tpm-broker-managed-root-group
       - feature/primary-tpm-broker-legacy-root-accounts
+      - feature/primary-tpm-broker-prepare-scope
     paths:
       - .github/workflows/rocky-enforcing-vm.yml
       - tests/rocky_vm_*.sh
@@ -168,7 +169,7 @@ jobs:
 
   kvm-native-tpm-broker-managed-install:
     name: Rocky 10.3 managed TPM Broker install and rollback (swtpm)
-    if: github.ref_name == 'feature/primary-tpm-broker-managed-install-acceptance' || github.ref_name == 'feature/primary-tpm-broker-managed-raw-device-review' || github.ref_name == 'feature/primary-tpm-broker-managed-owner-diagnostics' || github.ref_name == 'feature/primary-tpm-broker-candidate-staging' || github.ref_name == 'feature/primary-tpm-broker-managed-root-group' || github.ref_name == 'feature/primary-tpm-broker-legacy-root-accounts'
+    if: github.ref_name == 'feature/primary-tpm-broker-managed-install-acceptance' || github.ref_name == 'feature/primary-tpm-broker-managed-raw-device-review' || github.ref_name == 'feature/primary-tpm-broker-managed-owner-diagnostics' || github.ref_name == 'feature/primary-tpm-broker-candidate-staging' || github.ref_name == 'feature/primary-tpm-broker-managed-root-group' || github.ref_name == 'feature/primary-tpm-broker-legacy-root-accounts' || github.ref_name == 'feature/primary-tpm-broker-prepare-scope'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:

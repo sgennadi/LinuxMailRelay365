@@ -34,6 +34,35 @@ class MaintenanceTests(unittest.TestCase):
             finally:
                 os.close(fd)
 
+    def test_prepare_compile_scope_is_disjoint_from_apply_and_rollback(self):
+        sample=Mock(return_value={"boot":"fixture"})
+        digest=M.review(sample)["digest"]
+        with tempfile.TemporaryDirectory() as d:
+            fd=os.open(d,os.O_RDONLY|os.O_DIRECTORY)
+            try:
+                for action, allowed in (("prepare",("policy","compile")),
+                                        ("apply",("runtime","install")),
+                                        ("rollback",("activation","rollback"))):
+                    with M.session(fd,sample,digest,M.CONFIRM,os.getuid(),os.getgid(),action=action) as active:
+                        active.guard()
+                        active.guard(*allowed)
+                        for pair in (("policy","compile"),("runtime","install"),
+                                     ("activation","rollback"),("runtime","compile"),
+                                     (None,"install"),("policy",None)):
+                            if pair==allowed:
+                                continue
+                            before=sample.call_count
+                            with self.assertRaisesRegex(T.Refused,"session_closed_or_scope"):
+                                active.guard(*pair)
+                            self.assertEqual(sample.call_count,before)
+                        if action=="prepare":
+                            sample.return_value={"boot":"changed"}
+                            with self.assertRaisesRegex(T.Refused,"review_changed"):
+                                active.guard("policy","compile")
+                            sample.return_value={"boot":"fixture"}
+            finally:
+                os.close(fd)
+
     def test_changed_review_and_lock_replacement_refused(self):
         sample = Mock(return_value={"boot": "fixture"})
         approved = M.review(sample)["digest"]
@@ -230,7 +259,8 @@ class InstallerTests(unittest.TestCase):
         record.read.return_value = None
         active, check = Mock(), Mock()
         @contextmanager
-        def session(*args):
+        def session(*args, **kwargs):
+            self.assertEqual(kwargs,{"action":"prepare"})
             yield active
         @contextmanager
         def journal(create=False):
@@ -275,7 +305,8 @@ class InstallerTests(unittest.TestCase):
     def test_apply_refuses_binding_before_native_mutation(self):
         record = Mock()
         @contextmanager
-        def session(*args):
+        def session(*args, **kwargs):
+            self.assertEqual(kwargs,{"action":"apply"})
             yield Mock()
         @contextmanager
         def journal(create=False):

@@ -210,7 +210,7 @@ def run(action, maintenance_sha, maintenance_confirmation, confirmation,
         need(T.sha(approval) and uid is None and gid is None,
              "broker_installer_exact_plan_required")
     inspector = C.load_preview()
-    with M.native_session(maintenance_sha, maintenance_confirmation, inspector) as active:
+    with M.native_session(maintenance_sha, maintenance_confirmation, inspector, action=action) as active:
         with journal(create=action == "prepare") as (record, check):
             bound = None
             def guard(stage=None, direction=None):

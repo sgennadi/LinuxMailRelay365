@@ -271,15 +271,32 @@ def review(sampler):
             "kernel_exclusion_proven": False, "operator_exclusion_required": True}
 
 
+ACTIONS = (None, "prepare", "apply", "rollback")
+
+
+def allowed_scope(action, stage, direction):
+    # A policy build creates only a temporary compile artifact. It is not
+    # a transaction mutation and must never authorize install/rollback.
+    if (stage, direction) == (None, None):
+        return action in ACTIONS
+    if action == "prepare":
+        return (stage, direction) == ("policy", "compile")
+    if action == "apply":
+        return stage in T.STAGES and direction == "install"
+    if action == "rollback":
+        return stage in T.STAGES and direction == "rollback"
+    # Compatibility for existing observation/fixture callers. No compile.
+    return action is None and stage in T.STAGES and direction in ("install","rollback")
+
+
 class Session:
-    def __init__(self, check, sampler, expected):
+    def __init__(self, check, sampler, expected, action=None):
         self.check_lock, self.sampler = check, sampler
-        self.expected = expected
+        self.expected, self.action = expected, action
         self.live = True
 
     def guard(self, stage=None, direction=None):
-        need(self.live and (stage is None or stage in T.STAGES) and
-             direction in (None, "install", "rollback"),
+        need(self.live and allowed_scope(self.action, stage, direction),
              "broker_maintenance_session_closed_or_scope")
         self.check_lock()
         need(T.digest(C.plain(self.sampler())) == self.expected,
@@ -288,12 +305,12 @@ class Session:
 
 
 @contextmanager
-def session(directory, sampler, expected, confirmation, owner=0, group=0):
-    need(confirmation == CONFIRM and T.sha(expected) and callable(sampler),
+def session(directory, sampler, expected, confirmation, owner=0, group=0, action=None):
+    need(confirmation == CONFIRM and T.sha(expected) and callable(sampler) and action in ACTIONS,
          "broker_maintenance_explicit_review_required")
     with locked(directory, owner, group) as check:
         need(review(sampler)["digest"] == expected, "broker_maintenance_review_changed")
-        guard = Session(check, sampler, expected)
+        guard = Session(check, sampler, expected, action)
         try:
             yield guard
             guard.guard()
@@ -309,10 +326,10 @@ def native_review(inspector=None, primary=None):
 
 
 @contextmanager
-def native_session(expected, confirmation, inspector=None, primary=None):
+def native_session(expected, confirmation, inspector=None, primary=None, action=None):
     need(os.geteuid() == os.getegid() == 0, "broker_maintenance_root_required")
     inspector = C.load_preview() if inspector is None else inspector
     primary = N.Route.load_primary() if primary is None else primary
     with C.files.open_trusted_directory(Path("/run")) as fd:
-        with session(fd, lambda: sample(inspector, primary), expected, confirmation) as active:
+        with session(fd, lambda: sample(inspector, primary), expected, confirmation, action=action) as active:
             yield active
