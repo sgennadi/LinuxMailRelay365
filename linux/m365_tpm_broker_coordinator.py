@@ -240,7 +240,19 @@ class Coordinator:
             self.guard(stage, direction)
             self.assert_device_installed()
         if stage in files.TARGETS:
+            if stage == "runtime" and direction == "install":
+                need(self.policy.probe() == self.policy.stage_plan()["before"] and
+                     self.files.probe(stage) == self.files.stage_plan(stage)["before"],
+                     "broker_coordinator_runtime_baseline_changed")
             self.files.mutate(stage, direction)
+            if stage == "runtime" and direction == "install":
+                # Only normalize a fresh publication under the pending runtime
+                # intent, after the exact installed file manifest is verified.
+                need(self.files.probe(stage) == self.files.stage_plan(stage)["after"],
+                     "broker_coordinator_runtime_publication_unverified")
+                self.policy.normalize_new_runtime()
+                need(self.files.probe(stage) == self.files.stage_plan(stage)["after"],
+                     "broker_coordinator_runtime_publication_changed")
             if stage == "unit" and direction == "rollback":
                 self.systemctl(["daemon-reload"])
         else:

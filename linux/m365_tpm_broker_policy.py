@@ -288,6 +288,33 @@ class PolicyStage:
     def probe(self):
         return self.fingerprint(self.classify())
 
+    def normalize_new_runtime(self):
+        """Only for the newly published, verified runtime during its install.
+
+        The staging directory may supply a different inherited SELinux type.
+        Restore the reviewed native baseline context before the transaction
+        commits the runtime stage. Never use this to repair an unknown or
+        already-installed policy, and never relabel the system interpreter.
+        """
+        self.guard("runtime", "install")
+        self.mode()
+        need(inventory(self.run) == self.spec.baseline and
+             expected_label(self.run) == self.spec.baseline_label,
+             "broker_policy_baseline_changed_before_runtime_label")
+        actual = self.read_label(self.spec.python_sha)
+        need(actual is not None and actual != LABEL, "broker_policy_new_runtime_label_unverified")
+        if actual != self.spec.baseline_label:
+            self.guard("runtime", "install")
+            need(inventory(self.run) == self.spec.baseline and
+                 expected_label(self.run) == self.spec.baseline_label and
+                 self.read_label(self.spec.python_sha) == actual,
+                 "broker_policy_baseline_changed_before_runtime_label")
+            self.run("restorecon", ["-F", str(EXECUTABLE)])
+        self.guard("runtime", "install")
+        need(self.classify() is False and
+             self.read_label(self.spec.python_sha) == self.spec.baseline_label,
+             "broker_policy_runtime_baseline_label_unverified")
+
     def mutate(self, direction):
         need(direction in ("install", "rollback"), "broker_policy_operation_refused")
         self.guard("policy", direction)

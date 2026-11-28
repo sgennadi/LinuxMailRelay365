@@ -78,6 +78,32 @@ class PolicyTests(unittest.TestCase):
                          [["-X", "400", "-i"], ["-X", "400", "-r"]])
         self.assertEqual(self.actual, self.old_label)
 
+    def test_new_runtime_inherited_label_normalized_before_policy(self):
+        self.actual = "system_u:object_r:usr_t:s0"
+        with self.assertRaisesRegex(P.Refused, "partial_label"):
+            self.stage.probe()
+        self.stage.normalize_new_runtime()
+        self.assertEqual(self.actual, self.old_label)
+        self.assertEqual(self.stage.probe(), self.stage.stage_plan()["before"])
+        self.assertEqual([args for name, args in self.calls if name == "restorecon"],
+                         [["-F", str(P.EXECUTABLE)]])
+        self.assertFalse(any(name == "semodule" and args[:1] == ["-X"]
+                             for name, args in self.calls))
+        self.stage.normalize_new_runtime()
+        self.assertEqual(sum(name == "restorecon" for name, args in self.calls), 1)
+
+    def test_runtime_label_normalization_refuses_missing_or_foreign_policy(self):
+        self.actual = None
+        with self.assertRaisesRegex(P.Refused, "new_runtime_label_unverified"):
+            self.stage.normalize_new_runtime()
+        self.actual = P.LABEL
+        with self.assertRaisesRegex(P.Refused, "new_runtime_label_unverified"):
+            self.stage.normalize_new_runtime()
+        self.installed = True
+        with self.assertRaisesRegex(P.Refused, "baseline_changed_before_runtime_label"):
+            self.stage.normalize_new_runtime()
+        self.assertFalse(any(name == "restorecon" for name, args in self.calls))
+
     def test_foreign_policy_or_partial_label_refused_without_mutation(self):
         self.installed = True
         # The module was loaded but the expected executable label is absent.

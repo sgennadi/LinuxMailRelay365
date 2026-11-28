@@ -72,6 +72,7 @@ class CoordinatorTests(unittest.TestCase):
         self.files = SimulatedFiles(self.events)
         self.account = SimulatedStage("account", self.a, self.events)
         self.policy = SimulatedStage("policy", self.p, self.events)
+        self.policy.normalize_new_runtime = Mock(side_effect=lambda: self.events.append(("label", "baseline")))
         self.device = SimulatedStage("device", self.d, self.events)
         self.activation = SimulatedStage("activation", self.s, self.events)
         self.guard = Mock()
@@ -113,6 +114,9 @@ class CoordinatorTests(unittest.TestCase):
         self.assertEqual(stage_events, [(n, "install") for n in C.tx.STAGES] +
                          [(n, "rollback") for n in reversed(C.tx.STAGES)])
         trigger = ("udev", ("trigger", "--action=change", "--settle", self.d.baseline.sysfs))
+        self.assertLess(self.events.index(("runtime", "install")), self.events.index(("label", "baseline")))
+        self.assertLess(self.events.index(("label", "baseline")), self.events.index(("policy", "install")))
+        self.policy.normalize_new_runtime.assert_called_once_with()
         self.assertLess(self.events.index(("device", "install")), self.events.index(trigger))
         self.assertLess(self.events.index(("udev_rule", "install")), self.events.index(trigger))
         self.assertLess(self.events.index(trigger), self.events.index(("activation", "install")))
@@ -134,6 +138,19 @@ class CoordinatorTests(unittest.TestCase):
             with self.assertRaisesRegex(C.Refused, "artifact_changed"):
                 self.coordinator.apply(self.journal, self.approve(), C.tx.APPLY)
         self.assertEqual(self.events, [])
+
+    def test_runtime_label_failure_leaves_pending_intent_and_never_loads_policy(self):
+        self.policy.normalize_new_runtime.side_effect = C.Refused("label_failed")
+        with self.journal.exclusive():
+            self.save()
+            with self.assertRaisesRegex(C.Refused, "label_failed"):
+                self.coordinator.apply(self.journal, self.approve(), C.tx.APPLY)
+            state = self.journal.read()
+            self.assertEqual(state["completed"], 1)
+            self.assertEqual(state["pending"], {"name": "runtime", "direction": "install"})
+            self.assertEqual(state["phase"], "install")
+        self.assertNotIn(("policy", "install"), self.events)
+        self.assertFalse(self.policy.installed)
 
     def test_rule_must_be_removed_before_device_rollback(self):
         self.files.stages["udev_rule"].installed = True
