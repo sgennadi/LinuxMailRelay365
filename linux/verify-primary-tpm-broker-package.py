@@ -192,10 +192,15 @@ def trusted_root():
 def main():
     parser = argparse.ArgumentParser(description="Read-only experimental package verification")
     parser.add_argument("--expected-manifest-sha",required=True)
+    parser.add_argument("--nonce")
     args = parser.parse_args()
     try:
+        need(args.nonce is None or re.fullmatch(r"[a-f0-9]{64}",args.nonce),
+             "candidate_package_nonce")
         with trusted_root() as fd:
             result = verify(fd,args.expected_manifest_sha)
+        if args.nonce is not None:
+            result["nonce"] = args.nonce
         print(canonical(result).decode("ascii"))
         return 0
     except (OSError,ValueError,TypeError,KeyError,UnicodeError,OverflowError,RecursionError):

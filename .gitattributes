@@ -5,3 +5,6 @@
 *.ipxe text eol=lf
 *.service text eol=lf
 *.timer text eol=lf
+*.te text eol=lf
+*.fc text eol=lf
+*.rules text eol=lf

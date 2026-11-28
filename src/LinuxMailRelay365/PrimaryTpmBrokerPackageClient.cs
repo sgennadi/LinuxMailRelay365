@@ -1,0 +1,169 @@
+using System.Security.Cryptography;
+using System.Text;
+using System.Text.Json;
+
+namespace LinuxMailRelay365;
+
+internal sealed record PrimaryTpmBrokerPackageCheck(string ManifestSha,int Files,string Script);
+
+internal static class PrimaryTpmBrokerPackageClient
+{
+    private const string Kind="primary-tpm-broker-experimental";
+    private const string Verifier="verify-primary-tpm-broker-package.py";
+    private const string Boundary="LMR365_PRIMARY_BROKER_PACKAGE_VERIFY";
+    // Same fixed scope as the independent Python verifier. Existing resources
+    // keep their original names. No discovery of arbitrary embedded payloads.
+    private static readonly (string Path,string Resource)[] Assets = [
+        ("export-hardware-oauth-cert.py","LinuxMailRelay365.linux.entra-public-cert-export.py"),
+        ("inspect-conditional-postfix-activation.py","LinuxMailRelay365.linux.inspect-conditional-postfix-activation.py"),
+        ("inspect-primary-tpm-broker-install.py","LinuxMailRelay365.TpmBrokerCandidate.inspect-primary-tpm-broker-install.py"),
+        ("inspect-primary-tpm-broker-status.py","LinuxMailRelay365.linux.inspect-primary-tpm-broker-status.py"),
+        ("m365_hardware_signer.py","LinuxMailRelay365.linux.hardware-signer.py"),
+        ("m365_tpm_broker_account.py","LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_account.py"),
+        ("m365_tpm_broker_activation.py","LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_activation.py"),
+        ("m365_tpm_broker_bootstrap.py","LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_bootstrap.py"),
+        ("m365_tpm_broker_coordinator.py","LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_coordinator.py"),
+        ("m365_tpm_broker_cutover.py","LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_cutover.py"),
+        ("m365_tpm_broker_device.py","LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_device.py"),
+        ("m365_tpm_broker_files.py","LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_files.py"),
+        ("m365_tpm_broker_identity.py","LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_identity.py"),
+        ("m365_tpm_broker_installer.py","LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_installer.py"),
+        ("m365_tpm_broker_maintenance.py","LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_maintenance.py"),
+        ("m365_tpm_broker_policy.py","LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_policy.py"),
+        ("m365_tpm_broker_postfix.py","LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_postfix.py"),
+        ("m365_tpm_broker_postfix_files.py","LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_postfix_files.py"),
+        ("m365_tpm_broker_postfix_launcher.py","LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_postfix_launcher.py"),
+        ("m365_tpm_broker_protocol.py","LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_protocol.py"),
+        ("m365_tpm_broker_reboot.py","LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_reboot.py"),
+        ("m365_tpm_broker_reboot_rollback.py","LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_reboot_rollback.py"),
+        ("m365_tpm_broker_reboot_target.py","LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_reboot_target.py"),
+        ("m365_tpm_broker_recovery_executor.py","LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_recovery_executor.py"),
+        ("m365_tpm_broker_recovery_journal.py","LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_recovery_journal.py"),
+        ("m365_tpm_broker_recovery_native.py","LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_recovery_native.py"),
+        ("m365_tpm_broker_route.py","LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_route.py"),
+        ("m365_tpm_broker_route_transaction.py","LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_route_transaction.py"),
+        ("m365_tpm_broker_service.py","LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_service.py"),
+        ("m365_tpm_broker_systemd.py","LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_systemd.py"),
+        ("m365_tpm_broker_transaction.py","LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_transaction.py"),
+        ("m365_xoauth2_transport.py","LinuxMailRelay365.linux.transport.py"),
+        ("manage-primary-tpm-broker-candidate.py","LinuxMailRelay365.TpmBrokerCandidate.manage-primary-tpm-broker-candidate.py"),
+        ("preview-primary-mailbox-route.py","LinuxMailRelay365.linux.primary-mailbox-route-preview.py"),
+        ("selinux/lmr365_tpm_signer.fc","LinuxMailRelay365.TpmBrokerCandidate.selinux/lmr365_tpm_signer.fc"),
+        ("selinux/lmr365_tpm_signer.te","LinuxMailRelay365.TpmBrokerCandidate.selinux/lmr365_tpm_signer.te"),
+        ("systemd/linuxmailrelay365-primary-tpm-broker.service","LinuxMailRelay365.TpmBrokerCandidate.systemd/linuxmailrelay365-primary-tpm-broker.service"),
+        ("udev/99-lmr365-primary-tpm-broker.rules","LinuxMailRelay365.TpmBrokerCandidate.udev/99-lmr365-primary-tpm-broker.rules"),
+        ("verify-primary-tpm-broker-package.py","LinuxMailRelay365.TpmBrokerCandidate.verify-primary-tpm-broker-package.py"),
+    ];
+
+    private static void Need(bool valid)
+    {
+        if(!valid)throw new InvalidDataException("Unverified TPM Broker candidate package.");
+    }
+
+    private static string Sha(byte[] bytes)=>Convert.ToHexString(SHA256.HashData(bytes)).ToLowerInvariant();
+
+    private static SortedDictionary<string,byte[]> ReadAssets()
+    {
+        var result=new SortedDictionary<string,byte[]>(StringComparer.Ordinal);
+        long total=0;
+        foreach(var item in Assets)
+        {
+            using var resource=typeof(PrimaryTpmBrokerPackageClient).Assembly.GetManifestResourceStream(item.Resource)
+                ?? throw new InvalidDataException("Candidate package resource missing.");
+            Need(resource.Length is >0 and <=2097152);
+            using var data=new MemoryStream();
+            resource.CopyTo(data);
+            var bytes=data.ToArray();
+            Need(bytes.Length==resource.Length && !bytes.Contains((byte)13));
+            total+=bytes.Length;
+            Need(total<=16777216);
+            result.Add(item.Path,bytes);
+        }
+        Need(result.Count==Assets.Length);
+        return result;
+    }
+
+    internal static byte[] Manifest(SortedDictionary<string,byte[]> assets)
+    {
+        // Match Python json.dumps(sort_keys=True,separators=(",",":"),ensure_ascii=True).
+        // All names are fixed ASCII relative paths, and only integer sizes and hex digests
+        // are emitted. Preserve original resource bytes, including final newlines.
+        using var output=new MemoryStream();
+        using(var writer=new Utf8JsonWriter(output))
+        {
+            writer.WriteStartObject();
+            writer.WritePropertyName("files");writer.WriteStartObject();
+            foreach(var item in assets.OrderBy(x=>x.Key,StringComparer.Ordinal))
+            {
+                writer.WritePropertyName(item.Key);writer.WriteStartObject();
+                writer.WriteNumber("bytes",item.Value.Length);
+                writer.WriteString("sha256",Sha(item.Value));writer.WriteEndObject();
+            }
+            writer.WriteEndObject();
+            writer.WriteString("kind",Kind);writer.WriteNumber("schema",1);
+            writer.WriteEndObject();writer.Flush();
+        }
+        return output.ToArray();
+    }
+
+    internal static PrimaryTpmBrokerPackageCheck Build(string nonce)
+    {
+        Need(PrimaryMailboxOfflineClient.IsSha(nonce));
+        var assets=ReadAssets();
+        string expected=Sha(Manifest(assets));
+        string verifier=new UTF8Encoding(false,true).GetString(assets[Verifier]);
+        Need(!verifier.Split('\n').Contains(Boundary) && !verifier.Contains('\0'));
+        // The independent verifier comes from the local application, not the
+        // untrusted directory. The remote candidate is never imported here.
+        string script="set -eu\n/usr/bin/python3 -I -B - --expected-manifest-sha="+expected+
+            " --nonce="+nonce+" <<'"+Boundary+"'\n"+verifier+"\n"+Boundary+"\n";
+        return new(expected,assets.Count,script);
+    }
+
+    internal static string Describe(string raw,string nonce,PrimaryTpmBrokerPackageCheck expected)
+    {
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        PrimaryMailboxDeliveryClient.Exact(root,"schema","state","manifest_sha256","files",
+            "production_ready","publisher_verified","changes_applied","nonce");
+        string Read(string key)=>PrimaryMailboxDeliveryClient.Read(root,key);
+        Need(PrimaryMailboxOfflineClient.IsSha(nonce) &&
+             PrimaryMailboxOfflineClient.IsSha(expected.ManifestSha) &&
+             root.GetProperty("schema").GetInt32()==1 &&
+             Read("state")=="candidate_package_verified" &&
+             Read("nonce")==nonce && Read("manifest_sha256")==expected.ManifestSha &&
+             root.GetProperty("files").GetInt32()==expected.Files && expected.Files==Assets.Length);
+        foreach(string name in new[]{"production_ready","publisher_verified","changes_applied"})
+            Need(root.GetProperty(name).ValueKind==JsonValueKind.False);
+        return "Candidate package matches this application build: "+expected.Files+" files.\n"+
+            "Manifest SHA-256: "+expected.ManifestSha+"\n"+
+            "Integrity only. Publisher signature and production readiness are not verified. No changes made.";
+    }
+
+    internal static bool SelfTest()
+    {
+        var fixture=new SortedDictionary<string,byte[]>(StringComparer.Ordinal){{"a.py",new byte[]{97,98,99}}};
+        string canonical=Encoding.ASCII.GetString(Manifest(fixture));
+        if(canonical!="{\"files\":{\"a.py\":{\"bytes\":3,\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"}},\"kind\":\"primary-tpm-broker-experimental\",\"schema\":1}")
+            return false;
+        string nonce=new('a',64);
+        var expected=Build(nonce);
+        if(expected.Files!=39 || !expected.Script.Contains("--expected-manifest-sha="+expected.ManifestSha,StringComparison.Ordinal)
+            || !expected.Script.Contains("--nonce="+nonce,StringComparison.Ordinal))return false;
+        string good=JsonSerializer.Serialize(new {schema=1,state="candidate_package_verified",
+            manifest_sha256=expected.ManifestSha,files=expected.Files,
+            production_ready=false,publisher_verified=false,changes_applied=false,nonce});
+        if(!Describe(good,nonce,expected).Contains("Integrity only",StringComparison.Ordinal))return false;
+        foreach(string bad in new[]{
+            good.Replace("\"files\":39","\"files\":38"),
+            good.Replace("\"publisher_verified\":false","\"publisher_verified\":true"),
+            good.Replace("\"nonce\":\""+nonce+"\"","\"nonce\":\""+new string('b',64)+"\""),
+            good.Replace("\"manifest_sha256\":\""+expected.ManifestSha+"\"","\"manifest_sha256\":\""+new string('c',64)+"\""),
+            good.Replace("\"schema\":1","\"schema\":1,\"schema\":1")})
+        {
+            try{Describe(bad,nonce,expected);return false;}catch(InvalidDataException){}
+        }
+        try{Build("invalid;echo injected");return false;}catch(InvalidDataException){}
+        return true;
+    }
+}

@@ -6,7 +6,7 @@ namespace LinuxMailRelay365;
 internal sealed class PrimaryTpmBrokerWizardDialog : Form
 {
     internal PrimaryTpmBrokerWizardDialog(string host, Size initial, Size minimum,
-        Func<Task<PrimaryTpmBrokerInventory>> discover, Action guard,
+        Func<Task<PrimaryTpmBrokerInventory>> discover, Func<Task<string>> checkPackage, Action guard,
         Func<string,string,string,string> tr)
     {
         Text=tr("TPM Broker | Мастер установки и восстановления",
@@ -31,11 +31,12 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
             ScrollBars=ScrollBars.Vertical,WordWrap=true,Font=new Font("Segoe UI",10f) };
         var bar=new FlowLayoutPanel { Dock=DockStyle.Fill, AutoSize=true,WrapContents=true };
         var refresh=UiTheme.Action(tr("Проверить сервер","Inspect server","בדיקת שרת"),true,"check");
+        var package=UiTheme.Action(tr("Проверить пакет","Verify package","אימות חבילה"));
         var back=UiTheme.Action(tr("Назад","Back","חזרה"));
         var next=UiTheme.Action(tr("Далее","Next","הבא"),true);
         var copy=UiTheme.Action(tr("Копировать отчёт","Copy report","העתקת דוח"));
         var close=UiTheme.Action(tr("Закрыть","Close","סגירה"));
-        bar.Controls.AddRange([refresh,back,next,copy,close]);
+        bar.Controls.AddRange([refresh,package,back,next,copy,close]);
         layout.Controls.Add(heading,0,0);layout.Controls.Add(endpoint,0,1);
         layout.Controls.Add(status,0,2);layout.Controls.Add(body,0,3);layout.Controls.Add(bar,0,4);
         Controls.Add(layout);
@@ -44,6 +45,7 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         int page=0;
         bool busy=false, failed=false;
         DateTimeOffset observed=default;
+        string? packageReport=null;
         string NL=Environment.NewLine;
 
         (string title,string guidance) Guidance(PrimaryTpmBrokerWizardPath path) => path switch
@@ -98,11 +100,12 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
                    "Inventory is incomplete, unsupported or conflicting. Reinspect and review the host before planning changes.",
                    "המצב חלקי, לא נתמך או סותר. יש לבדוק את השרת שוב לפני תכנון שינויים."))
         };
+        string PackageReport()=>packageReport ?? tr("Пакет ещё не проверен.","Package not checked.","החבילה טרם אומתה.");
         string Summary(PrimaryTpmBrokerInventory i)
         {
             var g=Guidance(PrimaryTpmBrokerWizardPlan.Recommend(i));
             return host+NL+observed.ToString("u")+NL+NL+g.title+NL+g.guidance+NL+NL+
-                i.Report+NL+NL+tr(
+                i.Report+NL+NL+PackageReport()+NL+NL+tr(
                     "Только диагностика. Отчёт не является разрешением. Производственные Install / Apply / Rollback не подключены.",
                     "Read-only. This report is not an approval. Production Install / Apply / Rollback are not connected.",
                     "קריאה בלבד. הדוח אינו אישור. פעולות התקנה, החלה ושחזור בייצור אינן מחוברות.");
@@ -120,7 +123,7 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
             if(evidence is { } i)
             {
                 var g=Guidance(PrimaryTpmBrokerWizardPlan.Recommend(i));
-                body.Text=page==0 ? i.Report : page==1 ? g.title+NL+NL+g.guidance+NL+NL+
+                body.Text=page==0 ? i.Report+NL+NL+PackageReport() : page==1 ? g.title+NL+NL+g.guidance+NL+NL+
                     tr("До изменений необходимы остановленный Postfix, пустые очереди, исключительное обслуживание, проверенный пакет и отдельное разрешение.",
                        "Before changes: stopped Postfix, empty queues, exclusive maintenance, verified package and separate approval are required.",
                        "לפני שינוי נדרשים Postfix כבוי, תורים ריקים, תחזוקה בלעדית, חבילה מאומתת ואישור נפרד.") :
@@ -132,6 +135,7 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
                    "Inspect Linux first. Nothing will be installed or changed.",
                    "יש לבדוק תחילה את Linux. דבר לא יותקן או ישתנה.");
             refresh.Enabled=close.Enabled=!busy;
+            package.Enabled=!busy && evidence is not null;
             back.Enabled=!busy && page>0;
             next.Enabled=!busy && evidence is not null && page<2;
             copy.Enabled=!busy && evidence is not null && page==2;
@@ -139,13 +143,13 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         bool CheckContext()
         {
             try { guard();return true; }
-            catch { evidence=null;failed=true;page=0;Render();return false; }
+            catch { evidence=null;packageReport=null;failed=true;page=0;Render();return false; }
         }
         refresh.Click+=async (_,_)=>{
             if(busy) return;
             // Old observations are invalidated before every request, even if
             // the new SSH request is refused or loses the connection.
-            evidence=null;failed=false;page=0;busy=true;Render();
+            evidence=null;packageReport=null;failed=false;page=0;busy=true;Render();
             try
             {
                 guard();
@@ -155,6 +159,25 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
             }
             catch { failed=true;evidence=null; }
             finally { busy=false;if(!IsDisposed) Render(); }
+        };
+        package.Click+=async (_,_)=>{
+            if(busy || evidence is null || !CheckContext())return;
+            packageReport=null;busy=true;page=0;Render();
+            try
+            {
+                guard();
+                var report=await checkPackage();
+                guard();
+                packageReport=DateTimeOffset.UtcNow.ToString("u")+NL+report;
+            }
+            catch
+            {
+                packageReport=tr("Пакет не подтверждён. Проверьте наличие и соответствие версии. Изменений не запрашивалось.",
+                    "Package not verified. Check its presence and build version. No changes requested.",
+                    "החבילה לא אומתה. יש לבדוק נוכחות וגרסה. לא התבקשו שינויים.");
+                CheckContext();
+            }
+            finally {busy=false;if(!IsDisposed)Render();}
         };
         back.Click+=(_,_)=>{if(!busy && page>0 && CheckContext()){page--;Render();}};
         next.Click+=(_,_)=>{if(!busy && evidence is not null && page<2 && CheckContext()){page++;Render();}};

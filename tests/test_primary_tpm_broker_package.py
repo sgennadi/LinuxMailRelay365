@@ -1,5 +1,9 @@
 """Test actual package assembly and independent verification, no host writes."""
 import importlib.util
+import contextlib
+import io
+import sys
+from unittest.mock import patch
 import os
 from pathlib import Path
 import tarfile
@@ -86,6 +90,29 @@ class CandidatePackageTests(unittest.TestCase):
             file.symlink_to(ROOT/"linux/verify-primary-tpm-broker-package.py")
             with self.assertRaises(OSError):
                 self.verify(target,expected)
+
+    def test_independent_command_nonce_is_bound_and_optional(self):
+        import json
+        @contextlib.contextmanager
+        def fake_root():
+            yield 42
+        expected="b"*64
+        fixed={"schema":1,"state":"candidate_package_verified","manifest_sha256":expected,
+               "files":39,"production_ready":False,"publisher_verified":False,"changes_applied":False}
+        with patch.object(V,"trusted_root",side_effect=fake_root), patch.object(V,"verify",return_value=fixed.copy()) as verify:
+            for nonce in (None,"a"*64):
+                args=["verify","--expected-manifest-sha",expected]
+                if nonce is not None:args+=["--nonce",nonce]
+                output=io.StringIO()
+                with patch.object(sys,"argv",args),contextlib.redirect_stdout(output):
+                    self.assertEqual(V.main(),0)
+                receipt=json.loads(output.getvalue())
+                if nonce is None:self.assertNotIn("nonce",receipt)
+                else:self.assertEqual(receipt["nonce"],nonce)
+            verify.reset_mock()
+            with patch.object(sys,"argv",["verify","--expected-manifest-sha",expected,"--nonce","invalid"]),contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(V.main(),1)
+            verify.assert_not_called()
 
 
 if __name__=="__main__":

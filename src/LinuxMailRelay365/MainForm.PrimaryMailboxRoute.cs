@@ -61,12 +61,26 @@ internal sealed partial class MainForm
             WriteLine("Primary TPM Broker inventory observed; no changes or delivery requested.");
             return inventory;
         }
+        async Task<string> CheckPackage()
+        {
+            Guard();
+            string nonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+            var expected=PrimaryTpmBrokerPackageClient.Build(nonce);
+            var result=endpoint.Username=="root"
+                ? await SshRemote.ExecuteAsync(endpoint,"bash -s",expected.Script,TimeSpan.FromMinutes(2))
+                : await SshRemote.RunRootScriptAsync(endpoint,expected.Script,TimeSpan.FromMinutes(2));
+            Guard();
+            if(result.ExitCode!=0)throw new InvalidDataException("Candidate package not verified.");
+            string report=PrimaryTpmBrokerPackageClient.Describe(result.StdOut,nonce,expected);
+            WriteLine("TPM Broker candidate package integrity checked; no changes.");
+            return report;
+        }
         var area=Screen.FromControl(this).WorkingArea.Size;
         using var dialog=new PrimaryTpmBrokerWizardDialog(
             endpoint.Username+"@"+endpoint.Host+":"+endpoint.Port,
             PreferredDialogSize(area,DeviceDpi,760,600),
             PreferredDialogSize(area,DeviceDpi,440,360),
-            Discover,Guard,(ru,en,he)=>T(ru,en,he));
+            Discover,CheckPackage,Guard,(ru,en,he)=>T(ru,en,he));
         dialog.ShowDialog(this);
         return Task.CompletedTask;
     }

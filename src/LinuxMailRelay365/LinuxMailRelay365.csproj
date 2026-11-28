@@ -145,6 +145,40 @@
     <EmbeddedResource Include="../../linux/primary-mailbox-runtime.py" LogicalName="LinuxMailRelay365.linux.primary-mailbox-runtime.py" />
     <EmbeddedResource Include="../../linux/inspect-primary-mailbox-selinux.py" LogicalName="LinuxMailRelay365.linux.inspect-primary-mailbox-selinux.py" />
     <EmbeddedResource Include="../../linux/inspect-primary-tpm-broker-status.py" LogicalName="LinuxMailRelay365.linux.inspect-primary-tpm-broker-status.py" />
+    <!-- Exact raw candidate bytes, separate resource identities for existing helpers. -->
+    <EmbeddedResource Include="../../linux/inspect-primary-tpm-broker-install.py" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.inspect-primary-tpm-broker-install.py" />
+    <EmbeddedResource Include="../../linux/m365_tpm_broker_account.py" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_account.py" />
+    <EmbeddedResource Include="../../linux/m365_tpm_broker_activation.py" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_activation.py" />
+    <EmbeddedResource Include="../../linux/m365_tpm_broker_bootstrap.py" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_bootstrap.py" />
+    <EmbeddedResource Include="../../linux/m365_tpm_broker_coordinator.py" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_coordinator.py" />
+    <EmbeddedResource Include="../../linux/m365_tpm_broker_cutover.py" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_cutover.py" />
+    <EmbeddedResource Include="../../linux/m365_tpm_broker_device.py" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_device.py" />
+    <EmbeddedResource Include="../../linux/m365_tpm_broker_files.py" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_files.py" />
+    <EmbeddedResource Include="../../linux/m365_tpm_broker_identity.py" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_identity.py" />
+    <EmbeddedResource Include="../../linux/m365_tpm_broker_installer.py" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_installer.py" />
+    <EmbeddedResource Include="../../linux/m365_tpm_broker_maintenance.py" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_maintenance.py" />
+    <EmbeddedResource Include="../../linux/m365_tpm_broker_policy.py" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_policy.py" />
+    <EmbeddedResource Include="../../linux/m365_tpm_broker_postfix.py" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_postfix.py" />
+    <EmbeddedResource Include="../../linux/m365_tpm_broker_postfix_files.py" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_postfix_files.py" />
+    <EmbeddedResource Include="../../linux/m365_tpm_broker_postfix_launcher.py" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_postfix_launcher.py" />
+    <EmbeddedResource Include="../../linux/m365_tpm_broker_protocol.py" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_protocol.py" />
+    <EmbeddedResource Include="../../linux/m365_tpm_broker_reboot.py" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_reboot.py" />
+    <EmbeddedResource Include="../../linux/m365_tpm_broker_reboot_rollback.py" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_reboot_rollback.py" />
+    <EmbeddedResource Include="../../linux/m365_tpm_broker_reboot_target.py" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_reboot_target.py" />
+    <EmbeddedResource Include="../../linux/m365_tpm_broker_recovery_executor.py" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_recovery_executor.py" />
+    <EmbeddedResource Include="../../linux/m365_tpm_broker_recovery_journal.py" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_recovery_journal.py" />
+    <EmbeddedResource Include="../../linux/m365_tpm_broker_recovery_native.py" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_recovery_native.py" />
+    <EmbeddedResource Include="../../linux/m365_tpm_broker_route.py" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_route.py" />
+    <EmbeddedResource Include="../../linux/m365_tpm_broker_route_transaction.py" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_route_transaction.py" />
+    <EmbeddedResource Include="../../linux/m365_tpm_broker_service.py" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_service.py" />
+    <EmbeddedResource Include="../../linux/m365_tpm_broker_systemd.py" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_systemd.py" />
+    <EmbeddedResource Include="../../linux/m365_tpm_broker_transaction.py" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.m365_tpm_broker_transaction.py" />
+    <EmbeddedResource Include="../../linux/manage-primary-tpm-broker-candidate.py" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.manage-primary-tpm-broker-candidate.py" />
+    <EmbeddedResource Include="../../linux/selinux/lmr365_tpm_signer.fc" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.selinux/lmr365_tpm_signer.fc" />
+    <EmbeddedResource Include="../../linux/selinux/lmr365_tpm_signer.te" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.selinux/lmr365_tpm_signer.te" />
+    <EmbeddedResource Include="../../linux/systemd/linuxmailrelay365-primary-tpm-broker.service" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.systemd/linuxmailrelay365-primary-tpm-broker.service" />
+    <EmbeddedResource Include="../../linux/udev/99-lmr365-primary-tpm-broker.rules" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.udev/99-lmr365-primary-tpm-broker.rules" />
+    <EmbeddedResource Include="../../linux/verify-primary-tpm-broker-package.py" LogicalName="LinuxMailRelay365.TpmBrokerCandidate.verify-primary-tpm-broker-package.py" />
     <EmbeddedResource Include="../../linux/probe-primary-mailbox-delivery.py" LogicalName="LinuxMailRelay365.linux.probe-primary-mailbox-delivery.py" />
     <EmbeddedResource Include="../../linux/stage-conditional-postfix-maps.py" LogicalName="LinuxMailRelay365.linux.stage-conditional-postfix-maps.py" />
     <EmbeddedResource Include="../../linux/conditional-postfix-transaction.py" LogicalName="LinuxMailRelay365.linux.conditional-postfix-transaction.py" />
