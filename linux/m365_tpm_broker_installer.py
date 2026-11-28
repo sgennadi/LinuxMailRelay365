@@ -15,6 +15,8 @@ C, T = M.C, M.T
 need = T.need
 ROOT = Path("/var/lib/linuxmailrelay365-primary-tpm-broker-recovery")
 PREPARE = "PREPARE_PRIMARY_TPM_BROKER_INSTALL"
+BINDING = "maintenance.json"
+MAX_BINDING = 4096
 
 
 @contextmanager
@@ -45,6 +47,32 @@ def journal(create=False):
         finally:
             os.close(fd)
 
+def binding_bytes(record, maintenance_sha, approval):
+    record.check()
+    need(T.sha(maintenance_sha) and T.sha(approval),
+         "broker_installer_binding_invalid")
+    review, pp = C.read_review(record)
+    return T.canonical({"schema": 1, "maintenance": maintenance_sha,
+                        "approval": approval, "review": T.digest(review),
+                        "policy": C.policy.sha_bytes(pp)})
+
+
+def verify_binding(record, expected):
+    record.check()
+    need(C.files.read_regular(record.fd, BINDING, record.owner, os.getegid(),
+                             0o600, MAX_BINDING) == expected,
+         "broker_installer_maintenance_binding_changed")
+
+
+def save_binding(record, expected):
+    record.check()
+    need(not C.files.exists(record.fd, BINDING) and
+         0 < len(expected) <= MAX_BINDING, "broker_installer_binding_exists")
+    C.files.write_regular(record.fd, BINDING, expected, record.owner,
+                          os.getegid(), 0o600)
+    os.fsync(record.fd)
+    verify_binding(record, expected)
+
 
 def run(action, maintenance_sha, maintenance_confirmation, confirmation,
         approval=None, uid=None, gid=None):
@@ -63,16 +91,24 @@ def run(action, maintenance_sha, maintenance_confirmation, confirmation,
     inspector = C.load_preview()
     with M.native_session(maintenance_sha, maintenance_confirmation, inspector) as active:
         with journal(create=action == "prepare") as (record, check):
+            bound = None
             def guard(stage=None, direction=None):
                 check()
+                if bound is not None:
+                    verify_binding(record, bound)
                 active.guard(stage, direction)
                 check()
+                if bound is not None:
+                    verify_binding(record, bound)
 
             guard()
             if action == "prepare":
-                need(not C.files.exists(record.fd, "reboot-rollback"),
-                     "broker_installer_recovery_exists")
+                need(not C.files.exists(record.fd, "reboot-rollback") and
+                     not C.files.exists(record.fd, BINDING),
+                     "broker_installer_recovery_or_binding_exists")
                 approved = C.prepare_review(record, uid, gid, guard, inspector)
+                bound = binding_bytes(record, maintenance_sha, approved)
+                save_binding(record, bound)
                 guard()
                 need(record.read() is None, "broker_installer_prepare_unverified")
                 return {"state": "install_review_prepared", "approval": approved,
@@ -80,6 +116,10 @@ def run(action, maintenance_sha, maintenance_confirmation, confirmation,
             # A separate reboot rollback journal is never used by this path.
             need(not C.files.exists(record.fd, "reboot-rollback"),
                  "broker_installer_recovery_exists")
+            # A newly sampled digest is NOT permission to reuse an old
+            # install plan after Postfix, identity or device evidence changed.
+            bound = binding_bytes(record, maintenance_sha, approval)
+            verify_binding(record, bound)
             review, pp = C.read_review(record)
             need(review["boot"] == inspector.platform(), "broker_installer_new_boot_review_required")
             with C.native_coordinator(review, pp, guard, inspector) as coordinator:

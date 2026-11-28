@@ -109,6 +109,27 @@ class NativeBrokerInstallContractTests(unittest.TestCase):
         self.assertNotIn('"--action=change"', third)
         self.assertNotIn('N.execute_native(', third)
 
+    def test_managed_install_requires_native_library_and_distinct_vm_markers(self):
+        workflow = (ROOT / ".github/workflows/rocky-enforcing-vm.yml").read_text()
+        shell = (ROOT / "tests/rocky_vm_boot_enforcing.sh").read_text()
+        fixture = (ROOT / "tests/rocky_vm_primary_broker_install.py").read_text()
+        job = workflow.split("  kvm-native-tpm-broker-managed-install:",1)[1]
+        self.assertIn("github.ref_name == 'feature/primary-tpm-broker-managed-install-acceptance'",job)
+        self.assertIn("LMR365_KVM_TPM_BROKER_MANAGED_INSTALL_ACCEPTANCE: 'true'",job)
+        for action in ("prepare","apply","rollback"):
+            self.assertIn('I.run("' + action + '"',fixture)
+        self.assertIn("M.native_session(",fixture)
+        self.assertIn('I.verify_binding(record, binding)',fixture)
+        for marker in ("FOREIGN_TPM=refused","CONCURRENT=refused",
+                       "PREPARE=durable_no_host_change","WRONG_APPROVAL=refused",
+                       "APPLY=all_seven_native_stages","PS256=verified_startup",
+                       "REPEAT_APPLY=refused","ROLLBACK=all_seven_native_stages",
+                       "HISTORY=unchanged_idempotent","BASELINE=restored",
+                       "CLOUD_TESTED=no","PHYSICAL_TPM_TESTED=no"):
+            full="LMR365_BROKER_MANAGED_"+marker
+            self.assertIn(full,fixture)
+            self.assertIn("'" + full + "'",shell)
+
 
 if __name__ == "__main__":
     unittest.main()

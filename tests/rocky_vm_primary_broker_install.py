@@ -92,6 +92,127 @@ def activation_diagnostics(F, A, C):
     print("LMR365_BROKER_INSTALL_AVC_DISTINCT=" + str(len(rows)), flush=True)
 
 
+
+def run_managed(F, T, C, A, D, S, selected, exclusive, inspector,
+                before_device, before_identity, inventory, handles):
+    """Exercise the managed library at its actual reserved journal path."""
+    import m365_tpm_broker_maintenance as M
+    import m365_tpm_broker_installer as I
+    F.disposable()
+    F.need(os.environ.get("LMR365_KVM_TPM_BROKER_MANAGED_INSTALL_ACCEPTANCE") == "true" and
+           os.environ.get("LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE") != "true" and
+           os.environ.get("LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE") != "true" and
+           not os.path.lexists(str(I.ROOT)), "broker_managed_disposable_scope")
+    exclusive(None, None)
+    # Only this dedicated swtpm guest. Hold the character-device descriptor
+    # without issuing a TPM command; the real procfs check must refuse it.
+    fd = os.open("/dev/tpmrm0", os.O_RDWR | os.O_CLOEXEC | os.O_NONBLOCK)
+    try:
+        try:
+            M.native_review(inspector)
+        except C.tx.Refused as exc:
+            F.need(str(exc) == "broker_maintenance_foreign_tpm_holder",
+                   "broker_managed_wrong_holder_refusal")
+        else:
+            raise RuntimeError("broker_managed_tpm_holder_not_refused")
+    finally:
+        os.close(fd)
+    print("LMR365_BROKER_MANAGED_FOREIGN_TPM=refused", flush=True)
+    review = M.native_review(inspector)
+    maintenance = review["digest"]
+    F.need(C.tx.sha(maintenance) and review["kernel_exclusion_proven"] is False,
+           "broker_managed_maintenance_review")
+    with M.native_session(maintenance, M.CONFIRM, inspector) as active:
+        active.guard()
+        try:
+            I.run("prepare", maintenance, M.CONFIRM, I.PREPARE, uid=selected, gid=selected)
+        except C.tx.Refused as exc:
+            F.need(str(exc) == "broker_maintenance_busy", "broker_managed_wrong_lock_refusal")
+        else:
+            raise RuntimeError("broker_managed_second_manager_entered")
+    F.need(not os.path.lexists(str(I.ROOT)), "broker_managed_busy_created_journal")
+    print("LMR365_BROKER_MANAGED_CONCURRENT=refused", flush=True)
+    print("LMR365_BROKER_MANAGED_STAGE=prepare", flush=True)
+    prepared = I.run("prepare", maintenance, M.CONFIRM, I.PREPARE,
+                     uid=selected, gid=selected)
+    approval = prepared["approval"]
+    F.need(prepared["state"] == "install_review_prepared" and
+           prepared["changes_applied"] is False and C.tx.sha(approval),
+           "broker_managed_prepare_unverified")
+    with I.journal() as (record, check):
+        F.need(record.read() is None, "broker_managed_prepared_mutated")
+        original = C.read_review(record)
+        binding = I.binding_bytes(record, maintenance, approval)
+        I.verify_binding(record, binding)
+        check()
+    F.need(inspector.absent_install() and S.inventory() == inventory and
+           D.observe_native() == before_device, "broker_managed_prepare_changed_host")
+    # A syntactically valid but different plan must not enter the coordinator.
+    wrong = "0" * 64 if approval != "0" * 64 else "1" * 64
+    try:
+        I.run("apply", maintenance, M.CONFIRM, C.tx.APPLY, approval=wrong)
+    except C.tx.Refused as exc:
+        F.need(str(exc) == "broker_installer_maintenance_binding_changed",
+               "broker_managed_wrong_approval_refusal")
+    else:
+        raise RuntimeError("broker_managed_wrong_approval_accepted")
+    with I.journal() as (record, check):
+        F.need(record.read() is None and C.read_review(record) == original,
+               "broker_managed_refusal_changed_history")
+    print("LMR365_BROKER_MANAGED_PREPARE=durable_no_host_change", flush=True)
+    print("LMR365_BROKER_MANAGED_WRONG_APPROVAL=refused", flush=True)
+    print("LMR365_BROKER_MANAGED_STAGE=apply", flush=True)
+    installed = I.run("apply", maintenance, M.CONFIRM, C.tx.APPLY, approval=approval)
+    with I.journal() as (record, check):
+        state = record.read()
+        F.need(installed["state"] == "installed" and state["phase"] == "installed" and
+               state["completed"] == len(C.tx.STAGES) and state["pending"] is None and
+               installed["journal"] == C.tx.digest(state) and C.read_review(record) == original,
+               "broker_managed_install_unverified")
+        I.verify_binding(record, binding)
+    F.need(M.native_review(inspector)["digest"] == maintenance,
+           "broker_managed_maintenance_changed")
+    review, pp = original
+    a, p, d, s = C.decode_review(review)
+    with M.native_session(maintenance, M.CONFIRM, inspector) as active:
+        with C.native_coordinator(review, pp, active.guard, inspector) as coordinator:
+            F.need(coordinator.activation.state(), "broker_managed_ps256_unverified")
+            for stage in coordinator.plan()["stages"]:
+                F.need(coordinator.probe(stage["name"]) == stage["after"],
+                       "broker_managed_stage_unverified")
+    print("LMR365_BROKER_MANAGED_APPLY=all_seven_native_stages", flush=True)
+    print("LMR365_BROKER_MANAGED_PS256=verified_startup", flush=True)
+    try:
+        I.run("apply", maintenance, M.CONFIRM, C.tx.APPLY, approval=approval)
+    except C.tx.Refused as exc:
+        F.need(str(exc) == "broker_installer_existing_transaction",
+               "broker_managed_wrong_repeat_refusal")
+    else:
+        raise RuntimeError("broker_managed_repeated_install_accepted")
+    print("LMR365_BROKER_MANAGED_REPEAT_APPLY=refused", flush=True)
+    print("LMR365_BROKER_MANAGED_STAGE=rollback", flush=True)
+    rolled = I.run("rollback", maintenance, M.CONFIRM, C.tx.ROLLBACK, approval=approval)
+    with I.journal() as (record, check):
+        final = record.read()
+        F.need(rolled["state"] == "rolled_back" and final["completed"] == 0 and
+               final["pending"] is None and rolled["journal"] == C.tx.digest(final) and
+               C.read_review(record) == original, "broker_managed_rollback_unverified")
+        I.verify_binding(record, binding)
+    exclusive(None, None)
+    F.need(inspector.absent_install() and S.inventory() == inventory and
+           D.observe_native() == before_device and
+           before_identity.matches(C.identity.read_primary_snapshot()) and
+           T.read_capabilities() == handles, "broker_managed_baseline_not_restored")
+    again = I.run("rollback", maintenance, M.CONFIRM, C.tx.ROLLBACK, approval=approval)
+    F.need(again["journal"] == rolled["journal"], "broker_managed_repeat_rollback_changed")
+    print("LMR365_BROKER_MANAGED_ROLLBACK=all_seven_native_stages", flush=True)
+    print("LMR365_BROKER_MANAGED_HISTORY=unchanged_idempotent", flush=True)
+    print("LMR365_BROKER_MANAGED_BASELINE=restored", flush=True)
+    print("LMR365_BROKER_MANAGED_CLOUD_TESTED=no", flush=True)
+    print("LMR365_BROKER_MANAGED_PHYSICAL_TPM_TESTED=no", flush=True)
+    return False
+
+
 def run_fixture(F, T, P, config, queue, baseline, snapshot, stopped):
     F.disposable()
     F.need(os.environ.get("LMR365_KVM_TPM_BROKER_INSTALL_ACCEPTANCE") == "true" and
@@ -142,6 +263,9 @@ def run_fixture(F, T, P, config, queue, baseline, snapshot, stopped):
                      if n not in occupied_uids and n not in occupied_gids), None)
     F.need(selected is not None and selected != mail.pw_uid and selected != gid,
            "broker_install_fixture_system_id_unavailable")
+    if os.environ.get("LMR365_KVM_TPM_BROKER_MANAGED_INSTALL_ACCEPTANCE") == "true":
+        return run_managed(F, T, C, A, D, S, selected, exclusive, inspector,
+                           before_device, before_identity, inventory, handles)
     reboot = os.environ.get("LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE") == "true"
     F.need(not reboot or os.environ.get("LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE") != "true",
            "broker_acceptance_modes_conflict")

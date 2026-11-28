@@ -121,13 +121,55 @@ class InstallerTests(unittest.TestCase):
              patch.object(I,"journal",side_effect=journal), \
              patch.object(I.C.files,"exists",return_value=False), \
              patch.object(I.C,"prepare_review",return_value="b"*64) as prepare, \
+             patch.object(I,"binding_bytes",return_value=b"fixture"), \
+             patch.object(I,"save_binding") as save, \
+             patch.object(I,"verify_binding"), \
              patch.object(I.C,"native_coordinator",side_effect=AssertionError):
             result=I.run("prepare","a"*64,M.CONFIRM,I.PREPARE,uid=850,gid=850)
             self.assertEqual(result["approval"],"b"*64)
             self.assertFalse(result["changes_applied"])
             self.assertFalse(result["production_ready"])
             prepare.assert_called_once()
+            save.assert_called_once_with(record,b"fixture")
             self.assertTrue(active.guard.called)
+
+    def test_persisted_binding_refuses_new_maintenance_digest_or_plan(self):
+        review = {"id":"fixture","boot":"fixture"}
+        with tempfile.TemporaryDirectory() as d:
+            fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                record = T.Journal(fd, owner=os.getuid())
+                with record.exclusive(), patch.object(I.C,"read_review",return_value=(review,b"policy")):
+                    saved = I.binding_bytes(record, "a"*64, "b"*64)
+                    I.save_binding(record, saved)
+                    I.verify_binding(record, saved)
+                    for maintenance, approval in (("c"*64,"b"*64),("a"*64,"d"*64)):
+                        with self.assertRaisesRegex(T.Refused,"maintenance_binding_changed"):
+                            I.verify_binding(record,I.binding_bytes(record,maintenance,approval))
+                    with self.assertRaisesRegex(T.Refused,"binding_exists"):
+                        I.save_binding(record,saved)
+                    self.assertEqual(record.read(),None)
+            finally:
+                os.close(fd)
+
+    def test_apply_refuses_binding_before_native_mutation(self):
+        record = Mock()
+        @contextmanager
+        def session(*args):
+            yield Mock()
+        @contextmanager
+        def journal(create=False):
+            self.assertFalse(create)
+            yield record,Mock()
+        with patch.object(I.C,"load_preview",return_value=Mock()), \
+             patch.object(M,"native_session",side_effect=session), \
+             patch.object(I,"journal",side_effect=journal), \
+             patch.object(I.C.files,"exists",return_value=False), \
+             patch.object(I,"binding_bytes",return_value=b"new"), \
+             patch.object(I,"verify_binding",side_effect=T.Refused("broker_installer_maintenance_binding_changed")), \
+             patch.object(I.C,"native_coordinator",side_effect=AssertionError):
+            with self.assertRaisesRegex(T.Refused,"maintenance_binding_changed"):
+                I.run("apply","a"*64,M.CONFIRM,T.APPLY,approval="b"*64)
 
 
 if __name__ == "__main__":
