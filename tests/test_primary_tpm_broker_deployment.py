@@ -70,6 +70,17 @@ class BrokerDeploymentTests(unittest.TestCase):
             device.assert_not_called()
             self.assertEqual(imports, [])
             self.assertEqual(log.call_args[0], ("LMR365_TPM_BROKER_BOOTSTRAP_FAILED",))
+            self.assertEqual(log.call_args_list[0][0],
+                             ("LMR365_TPM_BROKER_BOOTSTRAP_REASON=runtime:unclassified",))
+            self.assertNotIn("private detail", str(log.call_args_list))
+
+    def test_bootstrap_known_refusal_has_fixed_code(self):
+        with patch.object(B.sys, "argv", ["bootstrap.py"]), \
+             patch.object(B, "verify_runtime", side_effect=B.LaunchError(
+                 "broker_runtime_inventory_mismatch")), patch("builtins.print") as log:
+            self.assertEqual(B.main(), 75)
+            self.assertEqual(log.call_args_list[0][0],
+                ("LMR365_TPM_BROKER_BOOTSTRAP_REASON=runtime:broker_runtime_inventory_mismatch",))
 
     def test_bootstrap_refuses_nonisolated_or_root_before_paths(self):
         for isolated, no_bytecode, uid in ((False, True, 42), (True, False, 42), (True, True, 0)):

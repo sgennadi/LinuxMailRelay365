@@ -105,16 +105,40 @@ def verify_device():
          not os.path.lexists("/dev/tpm0"), "broker_runtime_device_scope")
 
 
+DIAGNOSTIC_CODES = frozenset((
+    "broker_isolated_nonroot_python_required",
+    "broker_runtime_arguments",
+    "broker_runtime_device_scope",
+    "broker_runtime_directory_permissions",
+    "broker_runtime_directory_unsafe",
+    "broker_runtime_executable_mismatch",
+    "broker_runtime_file_changed",
+    "broker_runtime_file_oversize",
+    "broker_runtime_file_unsafe",
+    "broker_runtime_inventory_mismatch",
+    "broker_runtime_python_upgrade_required",
+))
+
 def main():
+    phase = "arguments"
     try:
         need(len(sys.argv) == 1, "broker_runtime_arguments")
+        phase = "runtime"
         verify_runtime()
+        phase = "device"
         verify_device()
+        phase = "import"
         sys.path.insert(0, str(RUNTIME))
         import m365_tpm_broker_service as service
+        phase = "service"
         return service.main(["--serve"])
-    except Exception:
-        # Do not log paths, credentials, provider configuration or assertions.
+    except Exception as exc:
+        # Only fixed local codes/phase; never an exception message or path.
+        code = str(exc) if isinstance(exc, LaunchError) else ""
+        if code not in DIAGNOSTIC_CODES:
+            code = "unclassified"
+        print("LMR365_TPM_BROKER_BOOTSTRAP_REASON=" + phase + ":" + code,
+              file=sys.stderr, flush=True)
         print("LMR365_TPM_BROKER_BOOTSTRAP_FAILED", file=sys.stderr, flush=True)
         return 75
 

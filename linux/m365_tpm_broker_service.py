@@ -278,6 +278,71 @@ def request_primary_assertion():
         raise BrokerError("broker_ipc_unavailable") from None
 
 
+DIAGNOSTIC_CODES = frozenset((
+    "broker_account_changed",
+    "broker_account_scope",
+    "broker_account_unavailable",
+    "broker_active_identity_fields",
+    "broker_certificate_format",
+    "broker_certificate_unavailable",
+    "broker_clock_invalid",
+    "broker_duplicate_json_field",
+    "broker_endpoint_mismatch",
+    "broker_frame_invalid",
+    "broker_frame_size",
+    "broker_hardware_assertion_failed",
+    "broker_identity_changed",
+    "broker_identity_directory_permissions",
+    "broker_identity_directory_unavailable",
+    "broker_identity_directory_unsafe",
+    "broker_identity_file_not_allowlisted",
+    "broker_identity_file_unavailable",
+    "broker_identity_file_unsafe",
+    "broker_identity_group_invalid",
+    "broker_identity_group_missing",
+    "broker_identity_guid",
+    "broker_identity_mailbox",
+    "broker_identity_mailbox_size",
+    "broker_identity_read_failed",
+    "broker_invalid_json",
+    "broker_invalid_json_constant",
+    "broker_io_deadline",
+    "broker_ipc_unavailable",
+    "broker_json_object_required",
+    "broker_json_size",
+    "broker_jwt_claims",
+    "broker_jwt_header",
+    "broker_jwt_jti",
+    "broker_jwt_segment",
+    "broker_jwt_shape",
+    "broker_jwt_signature_size",
+    "broker_jwt_size",
+    "broker_jwt_time",
+    "broker_mail_tpm_visible",
+    "broker_monotonic_clock",
+    "broker_noncanonical_frame",
+    "broker_nonce_invalid",
+    "broker_peer_context",
+    "broker_peer_credentials",
+    "broker_peer_mismatch",
+    "broker_persistent_tpm_required",
+    "broker_primary_identity_path",
+    "broker_primary_identity_schema",
+    "broker_process_credentials",
+    "broker_process_domain",
+    "broker_process_unverified",
+    "broker_provider_not_managed_template",
+    "broker_repeated_nonce",
+    "broker_replay_capacity",
+    "broker_request_schema",
+    "broker_response_schema_or_nonce",
+    "broker_response_signature_invalid",
+    "broker_security_context",
+    "broker_selinux_not_enforcing",
+    "broker_signing_rate",
+    "broker_tpm_handle_window",
+))
+
 def main(argv=None):
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("--serve", action="store_true")
@@ -288,8 +353,12 @@ def main(argv=None):
         serve()
     except KeyboardInterrupt:
         return 0
-    except Exception:
-        # Unexpected errors terminate the candidate without sensitive traces.
+    except Exception as exc:
+        # Fixed allowlist only, including startup identity/signature failures.
+        code = str(exc) if isinstance(exc, protocol.BrokerProtocolError) else ""
+        if code not in DIAGNOSTIC_CODES:
+            code = "unclassified"
+        print("LMR365_TPM_BROKER_SERVICE_REASON=" + code, file=sys.stderr, flush=True)
         print("LMR365_TPM_BROKER_FAILED", file=sys.stderr, flush=True)
         return 75
     return 75

@@ -6,6 +6,9 @@ A failure leaves the transaction's fixed phase diagnostic for CI and the
 outer KVM runner discards the entire guest. No guessed partial rollback.
 """
 import grp
+import json
+import re
+import subprocess
 import os
 from pathlib import Path
 import pwd
@@ -14,6 +17,79 @@ import sys
 import tempfile
 
 HERE = Path(__file__).resolve().parent
+
+
+def activation_diagnostics(F, A, C):
+    """Disposable guest only: bounded, sanitized native diagnostics.
+
+    Never emit arbitrary journal output, paths, assertions or command
+    arguments. Failure to collect diagnostics cannot convert a failed run
+    into success or mask the original exception.
+    """
+    F.disposable()
+    from m365_tpm_broker_bootstrap import DIAGNOSTIC_CODES as bootstrap_codes
+    from m365_tpm_broker_service import DIAGNOSTIC_CODES as service_codes
+    phases = ("arguments", "runtime", "device", "import", "service")
+    try:
+        keys = ("LoadState", "ActiveState", "SubState", "Result",
+                "ExecMainCode", "ExecMainStatus", "NRestarts")
+        status = A.show(A.command, keys)
+        for key in keys:
+            value = status[key]
+            if re.fullmatch(r"[A-Za-z0-9_-]{1,64}", value):
+                print("LMR365_BROKER_INSTALL_UNIT_" + key + "=" + value, flush=True)
+    except Exception:
+        print("LMR365_BROKER_INSTALL_UNIT_DIAGNOSTICS=unverified", flush=True)
+    allowed = {"LMR365_TPM_BROKER_READY", "LMR365_TPM_BROKER_FAILED",
+               "LMR365_TPM_BROKER_BOOTSTRAP_FAILED"}
+    allowed.update("LMR365_TPM_BROKER_BOOTSTRAP_REASON=" + phase + ":" + code
+                   for phase in phases for code in bootstrap_codes | {"unclassified"})
+    allowed.update("LMR365_TPM_BROKER_SERVICE_REASON=" + code
+                   for code in service_codes | {"unclassified"})
+    try:
+        raw = A.command(A.JOURNALCTL, ["--boot", "--no-pager", "--quiet",
+                        "--output=json", "--lines=100", "_SYSTEMD_UNIT=" + A.UNIT])
+        counts = {}
+        for line in raw.splitlines():
+            try:
+                obj = json.loads(line.decode("utf-8"))
+            except (ValueError, UnicodeError):
+                continue
+            if type(obj) is not dict or obj.get("_SYSTEMD_UNIT") != A.UNIT:
+                continue
+            message = obj.get("MESSAGE")
+            if type(message) is str and message in allowed:
+                counts[message] = counts.get(message, 0) + 1
+        for message, count in sorted(counts.items()):
+            print("LMR365_BROKER_INSTALL_JOURNAL=" + message + ":count=" +
+                  str(count), flush=True)
+        print("LMR365_BROKER_INSTALL_JOURNAL_MARKERS=" + str(sum(counts.values())), flush=True)
+    except Exception:
+        print("LMR365_BROKER_INSTALL_JOURNAL=unverified", flush=True)
+    rows = set()
+    for argv in (("/usr/sbin/ausearch", "-m", "AVC,USER_AVC", "-ts", "recent", "--raw"),
+                 ("/usr/bin/journalctl", "-b", "-k", "--no-pager", "-n", "1000")):
+        try:
+            result = subprocess.run(list(argv), stdout=subprocess.PIPE,
+                                    stderr=subprocess.DEVNULL, timeout=15, check=False)
+            if len(result.stdout) > 2 * 1024 * 1024:
+                continue
+            raw = result.stdout.decode("utf-8", "replace")
+        except (OSError, subprocess.SubprocessError):
+            continue
+        for line in raw.splitlines():
+            perms = re.search(r"avc:\s+denied\s+\{\s*([a-z_ ]+)\s*\}", line, re.I)
+            source = re.search(r"\bscontext=[^:\s]+:[^:\s]+:([A-Za-z0-9_]+):", line)
+            target = re.search(r"\btcontext=[^:\s]+:[^:\s]+:([A-Za-z0-9_]+):", line)
+            cls = re.search(r"\btclass=([A-Za-z0-9_]+)\b", line)
+            if perms and source and target and cls and (
+                    source[1] == C.activation.service.SIGNER_DOMAIN or
+                    target[1] == C.activation.service.SIGNER_DOMAIN):
+                rows.add(":".join((source[1], target[1], cls[1],
+                                   ",".join(sorted(set(perms[1].split()))))))
+    for value in sorted(rows)[:30]:
+        print("LMR365_BROKER_INSTALL_AVC=" + value, flush=True)
+    print("LMR365_BROKER_INSTALL_AVC_DISTINCT=" + str(len(rows)), flush=True)
 
 
 def run_fixture(F, T, P, config, queue, baseline, snapshot, stopped):
@@ -132,6 +208,11 @@ def run_fixture(F, T, P, config, queue, baseline, snapshot, stopped):
                               (pending["name"] if pending else "none"), flush=True)
                         print("LMR365_BROKER_INSTALL_FAILURE_COMPLETED=" +
                               str(state["completed"]), flush=True)
+                        if pending and pending["name"] == "activation":
+                            try:
+                                activation_diagnostics(F, A, C)
+                            except Exception:
+                                print("LMR365_BROKER_INSTALL_DIAGNOSTICS=unverified", flush=True)
                     raise
         finally:
             os.close(fd)

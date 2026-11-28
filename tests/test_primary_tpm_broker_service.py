@@ -164,6 +164,19 @@ class BrokerServiceTests(unittest.TestCase):
             factory.return_value.__enter__.return_value.listen.assert_not_called()
             log.assert_not_called()
 
+    def test_service_main_failure_logs_only_allowlisted_code(self):
+        for error, code in ((B.BrokerError("broker_process_domain"), "broker_process_domain"),
+                            (B.protocol.BrokerProtocolError("broker_hardware_assertion_failed"),
+                             "broker_hardware_assertion_failed"),
+                            (RuntimeError("secret fixture"), "unclassified"),
+                            (B.BrokerError("secret fixture"), "unclassified")):
+            with patch.object(B, "serve", side_effect=error), patch("builtins.print") as log:
+                self.assertEqual(B.main(["--serve"]), 75)
+                self.assertEqual(log.call_args_list[0][0],
+                                 ("LMR365_TPM_BROKER_SERVICE_REASON=" + code,))
+                self.assertEqual(log.call_args_list[1][0], ("LMR365_TPM_BROKER_FAILED",))
+                self.assertNotIn("secret fixture", str(log.call_args_list))
+
     def test_service_requires_enforcing_before_bind(self):
         with patch.object(B, "lookup_accounts", return_value=self.accounts), \
                 patch.object(B.Path, "read_bytes", return_value=b"0"), \
