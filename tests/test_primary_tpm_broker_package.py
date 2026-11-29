@@ -1062,6 +1062,7 @@ class CandidatePackageTests(unittest.TestCase):
                      for target,asset in V.HISTORY_SOURCES.items()}
             sources["runtime/python3"]="1"*64
             review={"schema":1,"id":"2"*32,"sources":sources,
+                    "boot":"11111111-1111-4111-8111-111111111111","identity":"6"*64,
                     "policy":{"package_sha":V.sha(policy)}}
             plan={"preview":digest(review),"stages":[{"name":n,"before":"3"*64,"after":"4"*64}
                                                       for n in V.PLAN_STAGES]}
@@ -1082,7 +1083,8 @@ class CandidatePackageTests(unittest.TestCase):
                 private(child,"transaction.lock",b"")
                 b={"id":review["id"],"install_approval":state["approval"],
                    "install_review":digest(review),"install_state":digest(state),
-                   "policy_package":V.sha(policy)}
+                   "policy_package":V.sha(policy),
+                   "current_boot":"22222222-2222-4222-8222-222222222222"}
                 reverse={"preview":digest(b),"stages":plan["stages"]}
                 proposal={"binding":b,"plan":reverse}
                 put(child,"proposal.json",{"proposal":proposal,"digest":digest(proposal)})
@@ -1194,6 +1196,98 @@ class CandidatePackageTests(unittest.TestCase):
             for extra in ([],["--confirm",V.ARCHIVE_CONFIRM],
                           ["--confirm",V.SWITCH_CONFIRM,"--migration-plan-sha","d"*64],
                           ["--confirm",V.ARCHIVE_CONFIRM,"--migration-plan-sha","bad"]):
+                with patch.object(sys,"argv",base+extra):
+                    self.assertEqual(V.main(),1)
+
+
+    def test_restored_baseline_review_binds_archive_and_both_terminal_journals(self):
+        compile(V.RESTORED_PROBE,"<restored-probe>","exec")
+        for recovery in (False,True):
+            with self.subTest(recovery=recovery), self.archive_fixture(recovery) as x:
+                plan=V.review_migration(x.fd,x.old,x.new,x.hfd,x.owner,x.group)
+                archived=V.archive_terminal_history(x.fd,x.old,x.new,x.hfd,
+                    plan["plan_sha256"],V.ARCHIVE_CONFIRM,x.owner,x.group)
+                nonce="7"*64
+                history=plan["plan"]["history"]
+                boot="22222222-2222-4222-8222-222222222222" if recovery else "11111111-1111-4111-8111-111111111111"
+                original=V.sha((x.journal/"transaction.json").read_bytes())
+                child=V.sha((x.journal/"reboot-rollback/transaction.json").read_bytes()) if recovery else None
+                baseline={"maintenance":"8"*64,"boot":boot,"identity":"6"*64,
+                          "device":"9"*64,"udev":"a"*64}
+                receipt={"schema":1,"nonce":nonce,"state":"restored_baseline_observed",
+                         "history_state":history["state"],"original_journal":original,
+                         "recovery_journal":child,"baseline":baseline,
+                         "stages":list(V.PLAN_STAGES),"changes_applied":False}
+                def invoke(active,previous,n,label):
+                    self.assertEqual((previous,n,label),(x.old,nonce,history["state"]))
+                    self.assertEqual(V.verify(active,previous,x.owner,x.group)["manifest_sha256"],x.old)
+                    return receipt
+                def run(probe=invoke,approved=plan["plan_sha256"]):
+                    return V.review_restored_baseline(x.fd,x.old,x.new,x.hfd,nonce,approved,
+                        x.owner,x.group,probe=probe)
+                with patch.object(V,"exchange",side_effect=AssertionError), \
+                     patch.object(V,"publish_no_replace",side_effect=AssertionError):
+                    first=run()
+                    self.assertEqual(first,run())
+                self.assertEqual(first["state"],"candidate_restored_baseline_reviewed")
+                self.assertEqual(first["review_sha256"],V.sha(V.canonical(first["evidence"])))
+                self.assertEqual(first["evidence"]["archive"],archived["archive"])
+                self.assertEqual(first["evidence"]["baseline"],baseline)
+                self.assertTrue(first["native_baseline_verified"])
+                self.assertTrue(first["archive_verified"])
+                for key in ("source_history_retired","retirement_supported","kernel_exclusion_proven",
+                            "changes_applied","future_boot_verified","production_ready"):
+                    self.assertIs(first[key],False)
+                for bad in (dict(receipt,nonce="0"*64),dict(receipt,changes_applied=True),
+                            dict(receipt,original_journal="0"*64),dict(receipt,recovery_journal="0"*64),
+                            dict(receipt,stages=list(reversed(V.PLAN_STAGES))),
+                            dict(receipt,baseline=dict(baseline,boot="33333333-3333-4333-8333-333333333333")),
+                            dict(receipt,baseline=dict(baseline,identity="0"*64))):
+                    with self.assertRaises(ValueError):
+                        run(lambda *args:bad)
+                with self.assertRaisesRegex(ValueError,"retirement_plan_changed"):
+                    run(lambda *args:self.fail("stale plan ran probe"),"0"*64)
+                self.assertEqual(V.sha((x.journal/"transaction.json").read_bytes()),original)
+                self.assertTrue(x.journal.is_dir())
+
+    def test_restored_baseline_requires_unchanged_archive_before_and_after_probe(self):
+        with self.archive_fixture() as x:
+            plan=V.review_migration(x.fd,x.old,x.new,x.hfd,x.owner,x.group)
+            def run(probe):
+                return V.review_restored_baseline(x.fd,x.old,x.new,x.hfd,"7"*64,
+                    plan["plan_sha256"],x.owner,x.group,probe=probe)
+            with self.assertRaises(FileNotFoundError):
+                run(lambda *args:self.fail("missing archive ran probe"))
+            archived=V.archive_terminal_history(x.fd,x.old,x.new,x.hfd,
+                plan["plan_sha256"],V.ARCHIVE_CONFIRM,x.owner,x.group)
+            copy=x.history/archived["archive"]/"reviewed-policy.pp"
+            original=copy.read_bytes()
+            copy.write_bytes(b"tampered")
+            with self.assertRaises(ValueError):
+                run(lambda *args:self.fail("tampered archive ran probe"))
+            copy.write_bytes(original)
+            receipt={"schema":1,"nonce":"7"*64,"state":"restored_baseline_observed",
+                     "history_state":"rolled_back",
+                     "original_journal":V.sha((x.journal/"transaction.json").read_bytes()),
+                     "recovery_journal":None,"baseline":{"maintenance":"8"*64,
+                         "boot":"11111111-1111-4111-8111-111111111111","identity":"6"*64,
+                         "device":"9"*64,"udev":"a"*64},
+                     "stages":list(V.PLAN_STAGES),"changes_applied":False}
+            def drift(*args):
+                copy.write_bytes(b"tampered after observation")
+                return receipt
+            with self.assertRaises(ValueError):
+                run(drift)
+            self.assertEqual((x.journal/"reviewed-policy.pp").read_bytes(),original)
+            self.assertTrue(x.journal.is_dir())
+
+    def test_restored_baseline_cli_rejects_missing_plan_or_write_confirmation(self):
+        base=["verify","--expected-manifest-sha","a"*64,"--nonce","b"*64",
+              "--previous-manifest-sha","c"*64,"--review-restored-baseline"]
+        with patch.object(V,"staging_parent",side_effect=AssertionError), \
+             contextlib.redirect_stderr(io.StringIO()):
+            for extra in ([],["--migration-plan-sha","bad"],
+                          ["--migration-plan-sha","d"*64,"--confirm",V.ARCHIVE_CONFIRM]):
                 with patch.object(sys,"argv",base+extra):
                     self.assertEqual(V.main(),1)
 
