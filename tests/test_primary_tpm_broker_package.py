@@ -927,5 +927,111 @@ class CandidatePackageTests(unittest.TestCase):
                     self.assertEqual(V.main(),1)
 
 
+    def test_runtime_migration_classifies_every_manifest_asset(self):
+        domains=V.migration_domains(sorted(V.FILES))
+        self.assertEqual(sorted(name for names in domains.values() for name in names),
+                         sorted(V.FILES))
+        self.assertEqual(set(domains),{"verifier","runtime","host_policy","transaction",
+                                       "postfix_route","certificate_export"})
+        for names in (["unknown.py"],[V.FILES[0],V.FILES[0]]):
+            with self.assertRaisesRegex(ValueError,"migration_changed_files"):
+                V.migration_domains(names)
+
+    def test_runtime_migration_preserves_historical_authority_and_orders_cold_install(self):
+        evidence={"schema":1,"previous_manifest_sha256":"a"*64,"manifest_sha256":"b"*64,
+                  "changed_files":["m365_tpm_broker_service.py"],"direction":"forward",
+                  "exchange_slot":V.UPDATE_PREFIX+"b"*64,
+                  "verifier_only_compatible":False}
+        for label in ("absent","prepared","installed","rolled_back","recovery_prepared","recovery_complete"):
+            with self.subTest(label=label):
+                history={"state":label,"digest":None if label=="absent" else "c"*64,
+                         "source_bindings_match":None if label=="absent" else True}
+                observed=dict(evidence,history=history)
+                plan=V.migration_plan(observed)
+                steps=plan["required_steps"]
+                self.assertEqual(plan["compatibility_review_sha256"],V.sha(V.canonical(observed)))
+                self.assertEqual(plan["changed_domains"],{"runtime":["m365_tpm_broker_service.py"]})
+                self.assertTrue(plan["old_package_retention_required"])
+                self.assertTrue(plan["identity_retention_required"])
+                for flag in ("in_place_upgrade_supported","journal_migration_supported",
+                             "archive_supported","activation_supported","native_baseline_verified",
+                             "production_ready"):
+                    self.assertIs(plan[flag],False)
+                if label in ("prepared","recovery_prepared"):
+                    self.assertNotIn("activate_new_package_with_separate_approval",steps)
+                    self.assertEqual(steps[-1],"reinspect_history")
+                    self.assertEqual(plan["path"],"resolve_prepared_install" if label=="prepared"
+                                     else "finish_old_recovery")
+                else:
+                    baseline=steps.index("independently_verify_broker_absence_and_native_baseline")
+                    activation=steps.index("activate_new_package_with_separate_approval")
+                    self.assertLess(baseline,activation)
+                    self.assertLess(activation,steps.index("prepare_fresh_install_review_and_identity_check"))
+                    if label!="absent":
+                        self.assertLess(baseline,steps.index("archive_original_and_child_journals_without_rewriting"))
+                        self.assertLess(steps.index("archive_original_and_child_journals_without_rewriting"),activation)
+                    if label=="installed":
+                        self.assertLess(steps.index("rollback_using_old_package"),baseline)
+        mismatch=dict(evidence,history={"state":"installed","digest":"c"*64,"source_bindings_match":False})
+        self.assertEqual(V.migration_plan(mismatch)["path"],"resolve_historical_package_mismatch")
+        self.assertNotIn("activate_new_package_with_separate_approval",V.migration_plan(mismatch)["required_steps"])
+        with self.assertRaisesRegex(ValueError,"migration_forward_only"):
+            V.migration_plan(dict(mismatch,direction="reverse"))
+
+    def test_runtime_migration_review_never_executes_or_exchanges_package(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            packages=root/"packages"
+            history=root/"history"
+            packages.mkdir(mode=0o755)
+            history.mkdir(mode=0o755)
+            fd=os.open(str(packages),V.DIR_FLAGS)
+            hfd=os.open(str(history),V.DIR_FLAGS)
+            owner,group=os.getuid(),os.getgid()
+            try:
+                data=B.payloads(ROOT/"linux")
+                previous=V.sha(V.canonical(V.make_manifest(data)))
+                V.stage(fd,data,previous,owner,group)
+                active=packages/V.ROOT.name
+                before=V.stamp(active.stat())
+                changed=dict(data)
+                for name in ("m365_tpm_broker_service.py","selinux/lmr365_tpm_signer.te",
+                             "m365_tpm_broker_transaction.py"):
+                    changed[name]+=b"\n# migration fixture"
+                expected=V.sha(V.canonical(V.make_manifest(changed)))
+                V.stage(fd,changed,expected,owner,group,previous=previous)
+                with patch.object(V,"exchange",side_effect=AssertionError), \
+                     patch.object(V.subprocess,"run",side_effect=AssertionError):
+                    result=V.review_migration(fd,previous,expected,hfd,owner,group)
+                    self.assertEqual(result,V.review_migration(fd,previous,expected,hfd,owner,group))
+                plan=result["plan"]
+                self.assertEqual(set(plan["changed_domains"]),{"runtime","host_policy","transaction"})
+                self.assertEqual(plan["path"],"cold_migration_required")
+                self.assertEqual(result["plan_sha256"],V.sha(V.canonical(plan)))
+                self.assertFalse(result["changes_applied"])
+                self.assertFalse(result["production_ready"])
+                self.assertEqual(V.stamp(active.stat()),before)
+                self.assertEqual(self.verify(active,previous)["manifest_sha256"],previous)
+                self.assertEqual(list(history.iterdir()),[])
+                review=V.review_update(fd,previous,expected,hfd,owner,group)
+                with self.assertRaisesRegex(ValueError,"switch_review_changed"):
+                    V.switch_update(fd,previous,expected,hfd,review["review_sha256"],
+                        V.SWITCH_CONFIRM,V.PACKAGE_EXCLUSION,owner,group)
+            finally:
+                os.close(hfd)
+                os.close(fd)
+
+    def test_runtime_migration_review_cli_rejects_untrusted_or_mutating_request(self):
+        base=["verify","--expected-manifest-sha","a"*64,"--nonce","b"*64,
+              "--review-runtime-migration"]
+        with patch.object(V,"staging_parent",side_effect=AssertionError), \
+             contextlib.redirect_stderr(io.StringIO()):
+            for extra in ([],["--previous-manifest-sha","bad"],
+                          ["--previous-manifest-sha","a"*64],
+                          ["--previous-manifest-sha","c"*64,"--confirm",V.SWITCH_CONFIRM]):
+                with patch.object(sys,"argv",base+extra):
+                    self.assertEqual(V.main(),1)
+
+
 if __name__=="__main__":
     unittest.main()
