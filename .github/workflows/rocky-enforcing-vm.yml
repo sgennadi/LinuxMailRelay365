@@ -18,6 +18,7 @@ on:
       - feature/primary-tpm-broker-protocol
       - feature/primary-tpm-broker-native-cutover
       - feature/primary-tpm-broker-reboot-review
+      - feature/primary-tpm-broker-reboot-native-rollback
       - feature/primary-tpm-broker-integrated-acceptance
     paths:
       - .github/workflows/rocky-enforcing-vm.yml
@@ -132,7 +133,7 @@ jobs:
 
   kvm-native-tpm-broker-reboot:
     name: Rocky 10.3 TPM Broker real reboot acceptance (swtpm)
-    if: github.ref_name == 'feature/primary-tpm-broker-reboot-review' || github.ref_name == 'feature/primary-tpm-broker-integrated-acceptance'
+    if: github.ref_name == 'feature/primary-tpm-broker-reboot-review' || github.ref_name == 'feature/primary-tpm-broker-integrated-acceptance' || github.ref_name == 'feature/primary-tpm-broker-reboot-native-rollback'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
@@ -156,4 +157,5 @@ jobs:
           LMR365_KVM_TPM_BROKER_INSTALL_ACCEPTANCE: 'true'
           LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE: 'false'
           LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE: 'true'
+          LMR365_KVM_TPM_BROKER_REBOOT_ROLLBACK_ACCEPTANCE: ${{ github.ref_name == 'feature/primary-tpm-broker-reboot-native-rollback' }}
         run: bash tests/rocky_vm_boot_enforcing.sh
