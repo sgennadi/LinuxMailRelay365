@@ -401,13 +401,14 @@ def invoke_verified(fd, expected, nonce, mode, request, timeout, runner):
 
 
 def invoke_readonly(fd, expected, nonce, prepared, runner):
-    need(prepared is True or prepared is False or prepared in ("ids","installed","reboot"),
+    need(prepared is True or prepared is False or prepared in ("ids","installed","reboot","recovery"),
          "candidate_readonly_scope")
-    if prepared is True or prepared in ("ids","installed","reboot"):
+    if prepared is True or prepared in ("ids","installed","reboot","recovery"):
         request = {"version":1,"nonce":nonce}
         mode = ("--experimental-account-ids-json" if prepared == "ids" else
                 "--experimental-installed-json" if prepared == "installed" else
-                "--experimental-reboot-review-json" if prepared == "reboot" else "--experimental-prepared-json")
+                "--experimental-reboot-review-json" if prepared == "reboot" else
+                "--experimental-recovery-prepared-json" if prepared == "recovery" else "--experimental-prepared-json")
     else:
         request = {"version":1,"nonce":nonce,"action":"review","maintenance":None,
                    "approval":None,"maintenance_confirmation":None,
@@ -596,8 +597,10 @@ def rollback_managed(fd, expected, nonce, maintenance, approval, journal,
     return {"schema":1,"nonce":nonce,"manifest_sha256":expected,"managed_rollback":value}
 
 
-def reboot_review(fd, expected, nonce, runner=subprocess.run):
-    value = invoke_readonly(fd, expected, nonce, "reboot", runner)
+def reboot_review(fd, expected, nonce, runner=subprocess.run, prepared=False):
+    need(type(prepared) is bool, "candidate_reboot_review_scope")
+    value = invoke_readonly(fd, expected, nonce, "recovery" if prepared else "reboot", runner)
+    extra = {"recovery_journal","completed","original_journal_unchanged"} if prepared else set()
     hashes = ("maintenance","install_approval","install_journal","target_review","proposal",
               "reverse_plan","current_device","target_device")
     false_flags = ("journal_written","changes_applied","rollback_supported",
@@ -606,9 +609,14 @@ def reboot_review(fd, expected, nonce, runner=subprocess.run):
     need(type(value) is dict and set(value) ==
          {"version","nonce","state","previous_boot","current_boot","current_gid","current_mode",
           "target_gid","target_mode","rollback_order","operator_exclusion_required"} |
-         set(hashes) | set(false_flags) and
+         set(hashes) | set(false_flags) | extra and
          type(value["version"]) is int and value["version"] == 1 and value["nonce"] == nonce and
-         value["state"] == "new_boot_rollback_reviewed" and
+         value["state"] == ("recovery_prepared_verified" if prepared else "new_boot_rollback_reviewed") and
+         (not prepared or (type(value["recovery_journal"]) is str and
+          re.fullmatch(r"[a-f0-9]{64}",value["recovery_journal"]) and
+          value["recovery_journal"] != value["install_journal"] and
+          type(value["completed"]) is int and value["completed"] == len(PLAN_STAGES) and
+          value["original_journal_unchanged"] is True)) and
          all(type(value[k]) is str and re.fullmatch(r"[a-f0-9]{64}",value[k]) for k in hashes) and
          len({value[k] for k in ("install_approval","proposal","reverse_plan")}) == 3 and
          value["current_device"] != value["target_device"] and
@@ -623,7 +631,12 @@ def reboot_review(fd, expected, nonce, runner=subprocess.run):
          value["rollback_order"] == list(reversed(PLAN_STAGES)) and
          value["operator_exclusion_required"] is True and
          all(value[k] is False for k in false_flags), "candidate_reboot_review_receipt")
-    return {"schema":1,"nonce":nonce,"manifest_sha256":expected,"reboot_review":value}
+    return {"schema":1,"nonce":nonce,"manifest_sha256":expected,
+            "recovery_prepared_review" if prepared else "reboot_review":value}
+
+
+def recovery_prepared_review(fd, expected, nonce, runner=subprocess.run):
+    return reboot_review(fd, expected, nonce, runner, prepared=True)
 
 
 def recovery_prepare(fd, expected, nonce, maintenance, install_approval, install_journal,
@@ -686,6 +699,7 @@ def main():
     modes.add_argument("--inspect-installed-candidate", action="store_true")
     modes.add_argument("--review-reboot-candidate", action="store_true")
     modes.add_argument("--prepare-reboot-candidate", action="store_true")
+    modes.add_argument("--review-prepared-recovery", action="store_true")
     modes.add_argument("--rollback-managed-candidate", action="store_true")
     parser.add_argument("--confirm")
     parser.add_argument("--maintenance-sha")
@@ -750,11 +764,13 @@ def main():
             need(args.confirm is None, "candidate_package_unexpected_confirmation")
             with trusted_root() as fd:
                 if (args.review_managed_candidate or args.inspect_prepared_candidate or
-                        args.review_account_ids or args.inspect_installed_candidate or args.review_reboot_candidate):
+                        args.review_account_ids or args.inspect_installed_candidate or args.review_reboot_candidate or
+                        args.review_prepared_recovery):
                     need(os.geteuid() == os.getegid() == 0 and sys.flags.isolated and
                          sys.dont_write_bytecode and args.nonce is not None,
                          "candidate_review_root_required")
-                    method = (reboot_review if args.review_reboot_candidate else
+                    method = (recovery_prepared_review if args.review_prepared_recovery else
+                              reboot_review if args.review_reboot_candidate else
                               account_ids_review if args.review_account_ids else
                               installed_review if args.inspect_installed_candidate else
                               prepared_review if args.inspect_prepared_candidate else managed_review)
