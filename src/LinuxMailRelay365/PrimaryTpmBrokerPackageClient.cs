@@ -1211,8 +1211,96 @@ internal static class PrimaryTpmBrokerPackageClient
                 future_device_dac_verified=false,journal_written=false,changes_applied=false,rollback_supported=false,
                 resume_supported=false,kernel_exclusion_proven=false,physical_tpm_verified=false,automatic_retry=false,production_ready=false});
             string targetRaw=Target(target);
-            if(!ParseInterruptedTargetReview(targetRaw,nextNonce,targetCheck,observed).Report
-                .Contains("No recovery journal created",StringComparison.Ordinal))return false;
+            var reviewed=ParseInterruptedTargetReview(targetRaw,nextNonce,targetCheck,observed);
+            if(!reviewed.Report.Contains("No recovery journal created",StringComparison.Ordinal))return false;
+            var prepareCheck=BuildInterruptedPrepare(nonce,reviewed);
+            if(!prepareCheck.Script.Contains(" --prepare-interrupted-new-boot-recovery --interrupted-review-sha="+
+                observed.ObservationSha+" --interrupted-target-review-sha="+reviewed.TargetSha,StringComparison.Ordinal))
+                return false;
+            string directory=InterruptedDirectoryPrefix+evidence["transaction_id"];
+            string proposal=new('a',64),journal=new('b',64),plan=new('c',64),finalJournal=new('d',64);
+            var preparedReceipt=new SortedDictionary<string,object?>(StringComparer.Ordinal){
+                ["schema"]=1,["nonce"]=nonce,["state"]="candidate_interrupted_new_boot_recovery_prepared",
+                ["manifest_sha256"]=check.ManifestSha,["observation_sha256"]=observed.ObservationSha,
+                ["target_review_sha256"]=reviewed.TargetSha,["original_journal_sha256"]=evidence["journal_sha256"],
+                ["recovery_directory"]=directory,["proposal_sha256"]=proposal,["recovery_journal_sha256"]=journal,
+                ["plan_sha256"]=plan,["completed"]=completed,["current_boot"]=current,
+                ["identity_sha256"]=evidence["identity_sha256"],["original_journal_unchanged"]=true,
+                ["recovery_journal_written"]=true,["changes_applied"]=false,["rollback_supported"]=false,
+                ["resume_supported"]=false,["kernel_exclusion_proven"]=false,["automatic_retry"]=false,["production_ready"]=false};
+            string prepareRaw=JsonSerializer.Serialize(preparedReceipt);
+            var saved=ParseInterruptedPrepare(prepareRaw,nonce,prepareCheck,reviewed);
+            if(saved.ReviewSha is not null || !saved.Target.SameReview(reviewed) ||
+                saved.ProposalSha!=proposal || saved.JournalSha!=journal)return false;
+            try{BuildInterruptedExecute(nonce,saved);return false;}catch(InvalidDataException){}
+            foreach(var changed in new (string Key,object? Value)[]{
+                ("changes_applied",true),("recovery_journal_written",false),("completed",completed==7?6:completed+1),
+                ("observation_sha256",new string('0',64)),("recovery_directory",directory+"/other"),
+                ("original_journal_sha256",new string('0',64))})
+            {
+                var bad=new SortedDictionary<string,object?>(preparedReceipt,StringComparer.Ordinal){[changed.Key]=changed.Value};
+                try{ParseInterruptedPrepare(JsonSerializer.Serialize(bad),nonce,prepareCheck,reviewed);return false;}
+                catch(InvalidDataException){}
+            }
+            var reviewCheck=BuildInterruptedPreparedReview(nextNonce,saved);
+            if(!reviewCheck.Script.Contains(" --review-prepared-interrupted-recovery --interrupted-proposal-sha="+
+                proposal+" --interrupted-journal-sha="+journal+" <<'",StringComparison.Ordinal))return false;
+            var preparedEvidence=new SortedDictionary<string,object?>(StringComparer.Ordinal){
+                ["schema"]=1,["manifest_sha256"]=check.ManifestSha,["recovery_directory"]=directory,
+                ["original_journal_sha256"]=evidence["journal_sha256"],["proposal_sha256"]=proposal,
+                ["proposal_file_sha256"]=new string('e',64),["recovery_journal_sha256"]=journal,
+                ["plan_sha256"]=plan,["observation_sha256"]=observed.ObservationSha,
+                ["target_review_sha256"]=reviewed.TargetSha,["current_boot"]=current,["identity_sha256"]=evidence["identity_sha256"],
+                ["maintenance_sha256"]=evidence["maintenance_sha256"],["completed"]=completed,
+                ["rollback_order"]=PlanStages.Take(completed).Reverse().ToArray()};
+            string PreparedReview(SortedDictionary<string,object?> e)=>JsonSerializer.Serialize(new{
+                schema=1,nonce=nextNonce,state="candidate_interrupted_new_boot_recovery_reviewed",evidence=e,
+                review_sha256=Sha(JsonSerializer.SerializeToUtf8Bytes(e)),initial_cursor_verified=true,original_journal_unchanged=true,
+                journal_written=false,changes_applied=false,rollback_supported=false,resume_supported=false,
+                kernel_exclusion_proven=false,automatic_retry=false,production_ready=false});
+            string preparedRaw=PreparedReview(preparedEvidence);
+            var approved=ParseInterruptedPreparedReview(preparedRaw,nextNonce,reviewCheck,saved);
+            if(!approved.SameReview(saved) || approved.ReviewSha is null ||
+                approved.ReviewSha==reviewed.TargetSha)return false;
+            foreach(var changed in new (string Key,object? Value)[]{
+                ("proposal_sha256",new string('0',64)),("recovery_journal_sha256",new string('0',64)),
+                ("current_boot",previous),("maintenance_sha256",new string('0',64)),
+                ("rollback_order",new[]{"foreign"}),("completed",completed==7?6:completed+1)})
+            {
+                var bad=new SortedDictionary<string,object?>(preparedEvidence,StringComparer.Ordinal){[changed.Key]=changed.Value};
+                try{ParseInterruptedPreparedReview(PreparedReview(bad),nextNonce,reviewCheck,saved);return false;}
+                catch(InvalidDataException){}
+            }
+            var changedFile=new SortedDictionary<string,object?>(preparedEvidence,StringComparer.Ordinal){
+                ["proposal_file_sha256"]=new string('f',64)};
+            try{ParseInterruptedPreparedReview(PreparedReview(changedFile),nextNonce,reviewCheck,approved);return false;}
+            catch(InvalidDataException){}
+            var executeCheck=BuildInterruptedExecute(nonce,approved);
+            if(!executeCheck.Script.Contains(" --execute-prepared-interrupted-recovery --interrupted-proposal-sha="+proposal+
+                " --interrupted-journal-sha="+journal+" --interrupted-prepared-review-sha="+approved.ReviewSha,StringComparison.Ordinal))
+                return false;
+            var execution=new SortedDictionary<string,object?>(StringComparer.Ordinal){
+                ["state"]="interrupted_rollback_verified_current_boot",["review_sha256"]=approved.ReviewSha,
+                ["proposal_sha256"]=proposal,["initial_journal_sha256"]=journal,["journal_sha256"]=finalJournal,
+                ["restored_order"]=PlanStages.Take(completed).Reverse().ToArray(),["original_journal_unchanged"]=true,
+                ["resume_supported"]=false,["automatic_retry"]=false,["production_ready"]=false,
+                ["future_device_dac_verified"]=false,["physical_tpm_verified"]=false,["cloud_delivery_verified"]=false};
+            string ExecuteReceipt(SortedDictionary<string,object?> e,bool changed)=>JsonSerializer.Serialize(new{
+                schema=1,nonce,state="candidate_interrupted_new_boot_recovery_executed",manifest_sha256=check.ManifestSha,
+                execution=e,journal_written=true,changes_applied=changed,production_ready=false});
+            string executionRaw=ExecuteReceipt(execution,completed>0);
+            if(ParseInterruptedExecute(executionRaw,nonce,executeCheck,approved)!=finalJournal)return false;
+            foreach(var changed in new (string Key,object? Value)[]{
+                ("review_sha256",reviewed.TargetSha),("initial_journal_sha256",new string('0',64)),
+                ("journal_sha256",journal),("restored_order",new[]{"foreign"}),("automatic_retry",true),
+                ("physical_tpm_verified",true),("original_journal_unchanged",false)})
+            {
+                var bad=new SortedDictionary<string,object?>(execution,StringComparer.Ordinal){[changed.Key]=changed.Value};
+                try{ParseInterruptedExecute(ExecuteReceipt(bad,completed>0),nonce,executeCheck,approved);return false;}
+                catch(InvalidDataException){}
+            }
+            try{ParseInterruptedExecute(ExecuteReceipt(execution,completed==0),nonce,executeCheck,approved);return false;}
+            catch(InvalidDataException){}
             foreach(string bad in new[]{
                 raw.Replace("\"changes_applied\":false","\"changes_applied\":true",StringComparison.Ordinal),
                 raw.Replace(observed.ObservationSha,new string('0',64),StringComparison.Ordinal),
