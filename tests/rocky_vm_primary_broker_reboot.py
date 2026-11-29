@@ -4,7 +4,8 @@ The host runner owns the KVM disk/swtpm and triggers a real OS reboot.
 This fixture keeps the reviewed install journal on the guest disk, leaves
 Postfix stopped/disabled, and verifies automatic broker readiness on the
 new boot. It never starts the service after reboot or mutates an old
-boot-bound transaction. The host destroys the entire disposable guest.
+boot-bound transaction. An optional disposable-only rollback uses a new
+approved recovery journal. The host destroys the entire disposable guest.
 """
 from contextlib import contextmanager
 import json
@@ -81,7 +82,121 @@ def seal(F, C, A, journal, approved, invocation, baseline, handles):
     print("LMR365_BROKER_REBOOT_PREPARED=installed_durable_journal", flush=True)
 
 
-def verify():
+
+def rollback_fixture(F, C, A, B, journal, proof, review, pp, exclusive, V):
+    """Run the real approved reverse plan only in the reserved swtpm guest.
+
+    The KVM runner owns the guest and its dedicated virtual TPM; no claim
+    of exclusive maintenance on a customer's host is made. Do not use
+    this fixture as a production execution or automatic approval path.
+    """
+    gate()
+    import m365_tpm_broker_reboot_target as target
+    import m365_tpm_broker_recovery_journal as recovery
+    import m365_tpm_broker_recovery_executor as executor
+    import m365_tpm_broker_recovery_backend as native
+
+    inspector = C.load_preview()
+    approved = proof["approval"]
+    boot = inspector.platform()
+    original_state = C.plain(journal.read())
+    account, policy, device, activation = C.decode_review(review)
+    observed = target.udev_inventory()
+    target.broker_rule(observed, review["sources"]["udev/" + C.files.RULE])
+    restored_rules = C.plain(observed)
+    del restored_rules["/etc/udev/rules.d"]["files"][C.files.RULE]
+
+    def fixture_scope(stage, direction):
+        gate()
+        exclusive(stage, direction)
+        F.need(inspector.platform() == boot and
+               F.command("/usr/bin/hostname", "-s").strip() == b"rocky-selinux-ci",
+               "broker_recovery_fixture_scope_changed")
+
+    # Explicit, separate approvals are generated only from fresh reviewed
+    # evidence in this isolated fixture. No stored install approval is
+    # reused as authority to mutate a different boot.
+    fixture_scope(None, None)
+    target_report = target.native_review(journal, approved, fixture_scope, inspector)
+    F.need(C.tx.digest(target_report["evidence"]) == target_report["digest"] and
+           target_report["evidence"]["observed"]["udev_inventory"] == C.tx.digest(observed),
+           "broker_recovery_fixture_target_changed")
+    target_approval = target_report["digest"]
+    report = target.native_preview(journal, approved, target_approval, fixture_scope, inspector)
+    proposal = report["proposal"]
+    proposal_approval = report["digest"]
+    F.need(C.tx.digest(proposal) == proposal_approval and
+           proposal_approval != approved and
+           proposal["binding"]["current_boot"] == boot,
+           "broker_recovery_fixture_proposal_unverified")
+    prepared = recovery.native_prepare(journal, approved, target_approval,
+        proposal_approval, recovery.PREPARE, fixture_scope, inspector)
+    F.need(prepared["state"] == "rollback_prepared" and
+           prepared["changes_applied"] is False and journal.read() == original_state,
+           "broker_recovery_fixture_prepare_unverified")
+    print("LMR365_BROKER_REBOOT_ROLLBACK_PLAN=separate_current_boot_approval", flush=True)
+
+    def lifecycle(p, cursor, stage, direction):
+        fixture_scope(stage, direction)
+        F.need(p == proposal, "broker_recovery_fixture_proposal_changed")
+        # The activation adapter verifies the exact service state before
+        # and after its operation. Within its pending stop/disable stage
+        # inactive-but-enabled is a legitimate intermediate observation.
+        status = A.show(A.command, A.KEYS)
+        index = C.tx.STAGES.index("activation")
+        pending = cursor["pending"]
+        if pending and pending["name"] == "activation":
+            F.need(A.active(status) or A.inactive(status),
+                   "broker_recovery_fixture_service_transition")
+        elif cursor["completed"] > index:
+            F.need(A.active(status) and status["InvocationID"] == p["binding"]["invocation"],
+                   "broker_recovery_fixture_service_changed")
+        else:
+            F.need(A.inactive(status), "broker_recovery_fixture_service_not_stopped")
+        # No other rule or udev configuration may change during the test.
+        # Permit removal of the reviewed broker rule only at its own stage.
+        index = C.tx.STAGES.index("udev_rule")
+        now = target.udev_inventory()
+        if pending and pending["name"] == "udev_rule":
+            F.need(now in (observed, restored_rules), "broker_recovery_fixture_udev_changed")
+        else:
+            F.need(now == (observed if cursor["completed"] > index else restored_rules),
+                   "broker_recovery_fixture_udev_changed")
+
+    result = native.native_execute(journal, approved, target_approval, proposal_approval,
+                                    executor.EXECUTE, lifecycle, inspector)
+    F.need(result["state"] == "rollback_verified_current_boot" and
+           result["completed"] == 0 and result["production_ready"] is False and
+           result["original_journal_unchanged"] is True and
+           journal.read() == original_state and C.read_review(journal) == (review, pp),
+           "broker_recovery_fixture_result_unverified")
+    with recovery.open_recovery(journal, approved, proposal_approval, inspector.platform) as child:
+        saved, state = child.read()
+        F.need(saved == report and state["phase"] == "rolled_back" and
+               state["completed"] == 0 and state["pending"] is None and
+               C.tx.digest(state) == result["journal"],
+               "broker_recovery_fixture_cursor_unverified")
+    fixture_scope(None, None)
+    F.need(inspector.absent_install() and C.policy.inventory() == policy.baseline and
+           C.account.observe_native(account) == "absent" and
+           C.device.observe_native() == C.device.Evidence(**proposal["binding"]["target_device"]) and
+           target.udev_inventory() == restored_rules and
+           C.identity.read_primary_snapshot().approval_digest() == review["identity"] and
+           sorted(V.T.read_capabilities()) == proof["handles"],
+           "broker_recovery_fixture_baseline_unverified")
+    # Verify exact current-boot state again without repeating a mutation.
+    repeated = native.native_execute(journal, approved, target_approval, proposal_approval,
+                                      executor.EXECUTE, lifecycle, inspector)
+    F.need(repeated["progressed"] is False and repeated["journal"] == result["journal"],
+           "broker_recovery_fixture_idempotence_unverified")
+    fixture_scope(None, None)
+    print("LMR365_BROKER_REBOOT_ROLLBACK=all_seven_native_stages", flush=True)
+    print("LMR365_BROKER_REBOOT_ROLLBACK_BASELINE=verified_current_boot", flush=True)
+    print("LMR365_BROKER_REBOOT_ROLLBACK_HISTORY=unchanged", flush=True)
+    print("LMR365_BROKER_REBOOT_ROLLBACK_REPEAT=no_mutation", flush=True)
+    print("LMR365_BROKER_REBOOT_FUTURE_DAC_TESTED=no", flush=True)
+
+def verify(rollback=False):
     gate()
     import rocky_vm_primary_tpm_pipe as V
     import m365_tpm_broker_reboot as B
@@ -157,6 +272,8 @@ def verify():
                     print("LMR365_BROKER_REBOOT_ROLLBACK_SUPPORTED=no", flush=True)
                     print("LMR365_BROKER_REBOOT_CLOUD_TESTED=no", flush=True)
                     print("LMR365_BROKER_REBOOT_PHYSICAL_TPM_TESTED=no", flush=True)
+                    if rollback:
+                        rollback_fixture(F, C, A, B, journal, proof, review, pp, exclusive, V)
                 finally:
                     os.close(queue)
             finally:
@@ -164,6 +281,6 @@ def verify():
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] != ["--verify-reboot"]:
+    if sys.argv[1:] not in (["--verify-reboot"], ["--verify-and-rollback"]):
         sys.exit(2)
-    verify()
+    verify(rollback=sys.argv[1:] == ["--verify-and-rollback"])
