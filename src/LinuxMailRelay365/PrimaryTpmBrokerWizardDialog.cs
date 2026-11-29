@@ -16,7 +16,7 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         Func<bool,Task<PrimaryTpmBrokerRebootPlan>> reviewReboot,
         Func<PrimaryTpmBrokerRebootPlan,Task<PrimaryTpmBrokerRebootPlan>> prepareRecovery,
         Func<PrimaryTpmBrokerRebootPlan,Task<string>> executeRecovery, Action guard,
-        Func<string,string,string,string> tr)
+        Func<string,string,string,string> tr, Func<IWin32Window,bool>? updatePackage=null)
     {
         Text=tr("TPM Broker | Мастер установки и восстановления",
             "TPM Broker | Install / Recovery wizard","TPM Broker | אשף התקנה ושחזור");
@@ -41,6 +41,7 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         var bar=new FlowLayoutPanel { Dock=DockStyle.Fill, AutoSize=true,WrapContents=true };
         var refresh=UiTheme.Action(tr("Проверить сервер","Inspect server","בדיקת שרת"),true,"check");
         var package=UiTheme.Action(tr("Проверить пакет","Verify package","אימות חבילה"));
+        var update=UiTheme.Action(tr("Обновление пакета","Package update","עדכון חבילה"));
         var stage=UiTheme.Action(tr("Deploy (Preview)","Deploy (Preview)","פריסה (ניסיונית)"));
         var maintenance=UiTheme.Action(tr("Проверить обслуживание","Maintenance review","בדיקת תחזוקה"));
         var idsLabel=new Label {AutoSize=true, Text=tr("UID / GID Broker","Broker UID / GID","UID / GID של Broker"),
@@ -58,7 +59,7 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         var next=UiTheme.Action(tr("Далее","Next","הבא"),true);
         var copy=UiTheme.Action(tr("Копировать отчёт","Copy report","העתקת דוח"));
         var close=UiTheme.Action(tr("Закрыть","Close","סגירה"));
-        bar.Controls.AddRange([refresh,package,stage,maintenance,idsLabel,ids,prepare,prepared,apply,installed,rollback,reboot,recoveryPrepare,recoveryExecute,back,next,copy,close]);
+        bar.Controls.AddRange([refresh,package,update,stage,maintenance,idsLabel,ids,prepare,prepared,apply,installed,rollback,reboot,recoveryPrepare,recoveryExecute,back,next,copy,close]);
         layout.Controls.Add(heading,0,0);layout.Controls.Add(endpoint,0,1);
         layout.Controls.Add(status,0,2);layout.Controls.Add(body,0,3);layout.Controls.Add(bar,0,4);
         Controls.Add(layout);
@@ -69,7 +70,7 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         DateTimeOffset observed=default;
         string? packageReport=null, maintenanceReport=null;
         bool packageVerified=false, stageUnknown=false, prepareUnknown=false, applyUnknown=false, rollbackUnknown=false;
-        bool recoveryUnknown=false;
+        bool recoveryUnknown=false,updateUnknown=false;
         PrimaryTpmBrokerRebootPlan? recoveryPlan=null;
         PrimaryTpmBrokerInstalledPlan? installedPlan=null;
         PrimaryTpmBrokerPreparedPlan? preparedPlan=null;
@@ -164,6 +165,9 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
                 _=>tr("Обзор и ограничения","Review and limitations","סקירה ומגבלות")
             });
             status.Text=busy ? tr("Выполняется проверка…","Inspecting…","מתבצעת בדיקה…") :
+                updateUnknown ? tr("Результат обновления неизвестен. Изменения заблокированы.",
+                    "Package update outcome unknown. Writes are blocked.",
+                    "תוצאת עדכון החבילה אינה ידועה. שינויים חסומים.") :
                 recoveryUnknown ? tr("Результат Recovery неизвестен. Изменения заблокированы в этом окне.",
                     "Recovery outcome unknown. Recovery writes are blocked in this dialog.",
                     "תוצאת השחזור אינה ידועה. פעולות כתיבה לשחזור חסומות בחלון זה.") :
@@ -223,6 +227,11 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
             back.Enabled=!busy && page>0;
             next.Enabled=!busy && evidence is not null && page<2;
             copy.Enabled=!busy && evidence is not null && page==2;
+            update.Visible=updatePackage is not null && page==0;
+            update.Enabled=update.Visible && !busy && !updateUnknown && evidence is not null &&
+                !stageUnknown && !prepareUnknown && !applyUnknown && !rollbackUnknown && !recoveryUnknown;
+            if(updateUnknown)stage.Enabled=prepare.Enabled=apply.Enabled=rollback.Enabled=
+                recoveryPrepare.Enabled=recoveryExecute.Enabled=false;
         }
         bool CheckContext()
         {
@@ -243,6 +252,18 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
             }
             catch { failed=true;evidence=null; }
             finally { busy=false;if(!IsDisposed) Render(); }
+        };
+        update.Click+=(_,_)=>{
+            if(!update.Enabled || updatePackage is null || !CheckContext())return;
+            InvalidateReports();busy=true;page=0;Render();
+            try {guard();updateUnknown=updatePackage(this);guard();}
+            catch {updateUnknown=true;}
+            finally
+            {
+                evidence=null;InvalidateReports();failed=updateUnknown;
+                busy=false;if(!IsDisposed)Render();
+                if(!updateUnknown && !IsDisposed)refresh.PerformClick();
+            }
         };
         package.Click+=async (_,_)=>{
             if(busy || evidence is null || !CheckContext())return;
@@ -265,7 +286,7 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
             finally {busy=false;if(!IsDisposed)Render();}
         };
         stage.Click+=async (_,_)=>{
-            if(busy || stageUnknown || packageVerified || evidence is not { } i ||
+            if(busy || updateUnknown || stageUnknown || packageVerified || evidence is not { } i ||
                 !PrimaryTpmBrokerWizardPlan.CanStageCandidate(i) || !CheckContext())return;
             string message=host+NL+NL+"/opt/linuxmailrelay365/primary-tpm-broker-candidate"+NL+NL+tr(
                 "Разместить экспериментальный неподписанный пакет из этого приложения? Существующие файлы не заменяются. Установка Broker и изменение служб не выполняются.",
@@ -336,7 +357,7 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
             finally {busy=false;if(!IsDisposed)Render();}
         };
         prepare.Click+=async (_,_)=>{
-            if(busy || prepareUnknown || !packageVerified || accountIds is not { } reviewedIds ||
+            if(busy || updateUnknown || prepareUnknown || !packageVerified || accountIds is not { } reviewedIds ||
                 ids.SelectedItem is not int selected || !reviewedIds.Candidates.Contains(selected) ||
                 evidence is not { } i || !PrimaryTpmBrokerWizardPlan.CanStageCandidate(i) || !CheckContext())return;
             string message=host+NL+NL+"UID / GID: "+selected+NL+"Maintenance SHA-256: "+reviewedIds.Maintenance+NL+NL+tr(
@@ -395,7 +416,7 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
             finally {busy=false;if(!IsDisposed)Render();}
         };
         apply.Click+=async (_,_)=>{
-            if(busy || applyUnknown || !packageVerified || preparedPlan is not { } reviewed ||
+            if(busy || updateUnknown || applyUnknown || !packageVerified || preparedPlan is not { } reviewed ||
                 evidence is not { } i || PrimaryTpmBrokerWizardPlan.Recommend(i)!=PrimaryTpmBrokerWizardPath.ReviewPreparedInstall ||
                 !CheckContext())return;
             string message=host+NL+NL+"Plan SHA-256: "+reviewed.Approval+NL+
@@ -460,7 +481,7 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
             finally {busy=false;if(!IsDisposed)Render();}
         };
         rollback.Click+=async (_,_)=>{
-            if(busy || rollbackUnknown || !packageVerified || installedPlan is not { } reviewed ||
+            if(busy || updateUnknown || rollbackUnknown || !packageVerified || installedPlan is not { } reviewed ||
                 evidence is not { } i || !PrimaryTpmBrokerWizardPlan.CanReviewSameBootRollback(i) ||
                 !CheckContext())return;
             string message=host+NL+NL+reviewed.Report+NL+NL+tr(
@@ -531,7 +552,7 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
             finally {busy=false;if(!IsDisposed)Render();}
         };
         recoveryPrepare.Click+=async (_,_)=>{
-            if(busy || recoveryUnknown || !packageVerified || recoveryPlan is not {RecoveryJournal:null} reviewed ||
+            if(busy || updateUnknown || recoveryUnknown || !packageVerified || recoveryPlan is not {RecoveryJournal:null} reviewed ||
                 evidence is not { } i || !PrimaryTpmBrokerWizardPlan.CanPrepareRecovery(i) || !CheckContext())return;
             string message=host+NL+NL+"Boot ID: "+reviewed.CurrentBoot+NL+"Proposal SHA-256: "+reviewed.Proposal+NL+NL+tr(
                 "Создать отдельный журнал восстановления для этого плана? Подтвердите остановленный Postfix, пустые очереди и исключительное обслуживание. Права TPM, службы и политика на этом этапе не меняются.",
@@ -567,7 +588,7 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
             finally {busy=false;if(!IsDisposed)Render();}
         };
         recoveryExecute.Click+=async (_,_)=>{
-            if(busy || recoveryUnknown || !packageVerified || recoveryPlan is not {RecoveryJournal:not null} reviewed ||
+            if(busy || updateUnknown || recoveryUnknown || !packageVerified || recoveryPlan is not {RecoveryJournal:not null} reviewed ||
                 evidence is not { } i || !PrimaryTpmBrokerWizardPlan.CanReviewPreparedRecovery(i) || !CheckContext())return;
             string message=host+NL+NL+"Boot ID: "+reviewed.CurrentBoot+NL+"Recovery journal SHA-256: "+reviewed.RecoveryJournal+NL+
                 "Reverse plan SHA-256: "+reviewed.ReversePlan+NL+NL+tr(
