@@ -133,5 +133,23 @@ class ManagedCommandTests(unittest.TestCase):
             P.recovery_prepare_request(json.dumps(good).encode())
 
 
+    def test_historical_identity_binding_is_prepare_apply_only(self):
+        M,I=Mock(),Mock()
+        for action in ("prepare","apply"):
+            value=dict(sample(action),expected_identity="d"*64)
+            self.assertEqual(P.request(json.dumps(value).encode()),value)
+            I.run.return_value={"state":"install_review_prepared" if action=="prepare" else "installed",
+                "approval":"c"*64,"journal":"e"*64,"changes_applied":False,
+                "production_ready":False,"cloud_delivery_verified":False,"physical_tpm_verified":False}
+            P.dispatch(value,M,I)
+            self.assertEqual(I.run.call_args.kwargs["expected_identity"],"d"*64)
+            for invalid in ("wrong",None,True):
+                with self.assertRaises(ValueError):
+                    P.request(json.dumps(dict(value,expected_identity=invalid)).encode())
+        for action in ("review","rollback"):
+            with self.assertRaises(ValueError):
+                P.request(json.dumps(dict(sample(action),expected_identity="d"*64)).encode())
+
+
 if __name__ == "__main__":
     unittest.main()
