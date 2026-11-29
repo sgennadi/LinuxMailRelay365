@@ -810,6 +810,78 @@ def migration_domains(changed):
             if set(changed) & members}
 
 
+@contextmanager
+def migration_pair(fd, previous, expected, history_fd, owner, group,
+                   parent_check, history_check, exclusive, *,
+                   reverse_origin_sha=None, relocation=None):
+    """Bind reverse retirement to both retained original journal trees.
+
+    In reverse mode previous is the currently active newer package and
+    expected is the historical target package in the newer digest slot.
+    """
+    reverse = reverse_origin_sha is not None
+    need(not reverse or sha_value(reverse_origin_sha),
+         "candidate_reverse_migration_origin_required")
+    with update_pair(fd, previous, expected, history_fd, owner, group,
+                     parent_check, history_check, reverse, exclusive,
+                     relocation=relocation) as (current, pair_check):
+        if not reverse:
+            yield current, pair_check
+            return
+        need(current["history"]["state"] != "absent" and
+             current["history"]["source_bindings_match"] is True and
+             bool(set(migration_domains(current["changed_files"])) - {"verifier"}),
+             "candidate_reverse_migration_live_history_or_scope")
+        retained = retired_name(expected, reverse_origin_sha)
+        archive = archive_name(expected, reverse_origin_sha)
+        with hold_retained_history(history_fd, retained, owner, group) as rc, \
+             hold_retained_history(history_fd, archive, owner, group) as ac:
+            old = os.open(current["exchange_slot"], DIR_FLAGS, dir_fd=fd)
+            try:
+                manifest = verified_manifest(old, expected, owner, group)
+                origin = history_snapshot(history_fd, manifest, owner, group,
+                                          journal_name=retained)
+                need(origin["digest"] == reverse_origin_sha and
+                     origin["state"] in ("rolled_back", "recovery_complete") and
+                     origin["source_bindings_match"] is True and
+                     stamp(os.stat(retained, dir_fd=history_fd, follow_symlinks=False))[:2] !=
+                     stamp(os.stat(archive, dir_fd=history_fd, follow_symlinks=False))[:2],
+                     "candidate_reverse_migration_origin_changed")
+                completed = origin["state"] == "recovery_complete"
+                source = archive_read_files(history_fd, retained, owner, group, completed)
+                old_review = json.loads(source["review.json"].decode("ascii"), object_pairs_hook=unique)
+                old_binding = json.loads(source["maintenance.json"].decode("ascii"), object_pairs_hook=unique)
+                with history_locked(history_fd, HISTORY_ROOT.name, owner, group) as (live, lc):
+                    new_review, _ = history_json(live, "review.json", owner, group, 2*1024*1024)
+                    new_binding, _ = history_json(live, "maintenance.json", owner, group, 4096)
+                    lc()
+                need(sha_value(old_review.get("identity")) and
+                     new_review.get("identity") == old_review["identity"] and
+                     new_review["id"] != old_review["id"] and
+                     new_binding["approval"] != old_binding["approval"],
+                     "candidate_reverse_migration_identity_or_approval")
+
+                def recheck():
+                    pair_check()
+                    rc()
+                    ac()
+                    need(verified_manifest(old, expected, owner, group) == manifest and
+                         history_snapshot(history_fd, manifest, owner, group, journal_name=retained) == origin and
+                         history_snapshot(history_fd, manifest, owner, group, journal_name=archive) == origin and
+                         archive_read_files(history_fd, retained, owner, group, completed) == source and
+                         archive_read_files(history_fd, archive, owner, group, completed) == source,
+                         "candidate_reverse_migration_origin_changed")
+                need(not any(n.startswith(ARCHIVE_SCRATCH) for n in os.listdir(history_fd)),
+                     "candidate_archive_interrupted_review_required")
+                evidence = dict(current, reverse_origin={"history": origin, "archive": archive,
+                    "retired_history": retained, "identity": old_review["identity"]})
+                recheck()
+                yield evidence, recheck
+                recheck()
+            finally:
+                os.close(old)
+
+
 def migration_plan(evidence):
     """Describe a cold migration, not permission to run or migrate code.
 
@@ -824,7 +896,8 @@ def migration_plan(evidence):
     need(state in ("absent", "prepared", "installed", "rolled_back",
                    "recovery_prepared", "recovery_complete"),
          "candidate_migration_unknown_history")
-    need(evidence["direction"] == "forward", "candidate_migration_forward_only")
+    reverse = evidence["direction"] == "reverse" and type(evidence.get("reverse_origin")) is dict
+    need(evidence["direction"] == "forward" or reverse, "candidate_migration_forward_only")
     steps = []
     if history["source_bindings_match"] is False:
         path = "resolve_historical_package_mismatch"
@@ -854,7 +927,13 @@ def migration_plan(evidence):
                       "approve_and_install_new_broker",
                       "verify_selinux_tpm_systemd_and_postfix",
                       "verify_reboot_and_mail_delivery_before_cutover"]
-    return {"schema": 1, "path": path, "previous_manifest_sha256": evidence["previous_manifest_sha256"],
+    if reverse:
+        steps = [step.replace("using_old_package", "using_active_package")
+                     .replace("review_old_install", "review_active_install")
+                     .replace("activate_new_package_with_separate_approval", "restore_original_package_with_separate_approval")
+                     .replace("approve_and_install_new_broker", "approve_and_reinstall_original_broker")
+                 for step in steps]
+    result = {"schema": 1, "path": path, "previous_manifest_sha256": evidence["previous_manifest_sha256"],
             "manifest_sha256": evidence["manifest_sha256"], "history": history,
             "compatibility_review_sha256": sha(canonical(evidence)),
             "changed_domains": groups, "required_steps": steps,
@@ -865,12 +944,15 @@ def migration_plan(evidence):
                 state in ("rolled_back", "recovery_complete") and history["source_bindings_match"] is True,
             "activation_supported": False,
             "native_baseline_verified": False, "production_ready": False}
+    if reverse:
+        result.update(direction="reverse", reverse_origin=evidence["reverse_origin"])
+    return result
 
 
 def review_migration(fd, previous, expected, history_fd, owner=0, group=0,
-                     parent_check=lambda: None, history_check=lambda: None):
-    with update_pair(fd, previous, expected, history_fd, owner, group,
-                     parent_check, history_check, False, False) as (evidence, recheck):
+                     parent_check=lambda: None, history_check=lambda: None, *, reverse_origin_sha=None):
+    with migration_pair(fd, previous, expected, history_fd, owner, group,
+                     parent_check, history_check, False, reverse_origin_sha=reverse_origin_sha) as (evidence, recheck):
         plan = migration_plan(evidence)
         recheck()
         return {"schema": 1, "state": "candidate_runtime_migration_reviewed",
@@ -936,7 +1018,7 @@ def archive_write_file(fd, name, content, owner, group):
 
 def archive_terminal_history(fd, previous, expected, history_fd, approved, confirmation,
                              owner=0, group=0, parent_check=lambda: None,
-                             history_check=lambda: None):
+                             history_check=lambda: None, *, reverse_origin_sha=None):
     """Durable private archive copy; never retire the live history or switch packages.
 
     This is preservation of evidence, not native rollback/baseline proof.
@@ -945,8 +1027,8 @@ def archive_terminal_history(fd, previous, expected, history_fd, approved, confi
     """
     need(sha_value(approved) and confirmation == ARCHIVE_CONFIRM,
          "candidate_archive_confirmation")
-    with update_pair(fd, previous, expected, history_fd, owner, group,
-                     parent_check, history_check, False, True) as (evidence, recheck):
+    with migration_pair(fd, previous, expected, history_fd, owner, group,
+                     parent_check, history_check, True, reverse_origin_sha=reverse_origin_sha) as (evidence, recheck):
         plan = migration_plan(evidence)
         need(sha(canonical(plan)) == approved, "candidate_archive_plan_changed")
         history = plan["history"]
@@ -1230,11 +1312,11 @@ def invoke_restored_probe(active, previous, nonce, label, runner=subprocess.run,
 
 def review_restored_baseline(fd, previous, expected, history_fd, nonce, approved,
                              owner=0, group=0, parent_check=lambda: None,
-                             history_check=lambda: None, probe=invoke_restored_probe):
+                             history_check=lambda: None, probe=invoke_restored_probe, *, reverse_origin_sha=None):
     """Read-only prerequisite for retirement; no journal is moved or edited."""
     need(sha_value(nonce) and sha_value(approved), "candidate_retirement_plan_required")
-    with update_pair(fd, previous, expected, history_fd, owner, group,
-                     parent_check, history_check, False, False) as (evidence, recheck):
+    with migration_pair(fd, previous, expected, history_fd, owner, group,
+                     parent_check, history_check, False, reverse_origin_sha=reverse_origin_sha) as (evidence, recheck):
         return restored_baseline_locked(fd, previous, expected, history_fd, nonce, approved,
                                         owner, group, evidence, recheck, probe)
 
@@ -1331,7 +1413,7 @@ def retired_name(previous, history):
 def retire_terminal_history(fd, previous, expected, history_fd, nonce, approved,
                             baseline_approval, confirmation, exclusion,
                             owner=0, group=0, parent_check=lambda: None,
-                            history_check=lambda: None, probe=invoke_restored_probe):
+                            history_check=lambda: None, probe=invoke_restored_probe, *, reverse_origin_sha=None):
     """Move the exact terminal journal to a distinct private retained sibling.
 
     The archive copy remains independent; the original inode is retained,
@@ -1344,8 +1426,8 @@ def retire_terminal_history(fd, previous, expected, history_fd, nonce, approved,
          confirmation == RETIRE_CONFIRM and exclusion == RETIRE_EXCLUSION,
          "candidate_retirement_confirmation")
     relocation = {"name": HISTORY_ROOT.name, "stamp": None}
-    with update_pair(fd, previous, expected, history_fd, owner, group,
-                     parent_check, history_check, False, True,
+    with migration_pair(fd, previous, expected, history_fd, owner, group,
+                     parent_check, history_check, True, reverse_origin_sha=reverse_origin_sha,
                      relocation=relocation) as (evidence, recheck):
         fresh = restored_baseline_locked(fd, previous, expected, history_fd, nonce,
                                          approved, owner, group, evidence, recheck, probe)
@@ -2219,6 +2301,7 @@ def main():
     modes.add_argument("--restore-cold-package", action="store_true")
     modes.add_argument("--prepare-cold-install", action="store_true")
     modes.add_argument("--apply-cold-install", action="store_true")
+    parser.add_argument("--reverse-migration", action="store_true")
     parser.add_argument("--historical-identity-sha")
     parser.add_argument("--retired-history-sha")
     parser.add_argument("--cold-review-sha")
@@ -2264,7 +2347,11 @@ def main():
         cold = args.review_cold_activation or args.activate_cold_package or cold_restoring
         cold_installing = args.prepare_cold_install or args.apply_cold_install
         need(cold_installing or args.historical_identity_sha is None, "candidate_cold_unexpected_identity")
-        need(cold or cold_installing or args.retired_history_sha is None, "candidate_cold_unexpected_history")
+        reverse_migration = args.reverse_migration
+        need(not reverse_migration or ((args.review_runtime_migration or args.archive_runtime_history or
+             args.review_restored_baseline or args.retire_runtime_history) and sha_value(args.retired_history_sha)),
+             "candidate_reverse_migration_scope")
+        need(cold or cold_installing or reverse_migration or args.retired_history_sha is None, "candidate_cold_unexpected_history")
         need(args.activate_cold_package or args.restore_cold_package or args.cold_review_sha is None, "candidate_cold_unexpected_review")
         need(args.retire_runtime_history or cold or cold_installing or args.retirement_exclusion is None,
              "candidate_retirement_unexpected_exclusion")
@@ -2389,18 +2476,23 @@ def main():
                  args.confirm == RETIRE_CONFIRM and args.retirement_exclusion == RETIRE_EXCLUSION,
                  "candidate_retirement_confirmation")
             with staging_parent(create=False) as (fd, check), history_parent() as (hfd, hcheck):
-                result = retire_terminal_history(fd, args.previous_manifest_sha, args.expected_manifest_sha,
+                active, target = ((args.expected_manifest_sha, args.previous_manifest_sha) if reverse_migration else
+                                  (args.previous_manifest_sha, args.expected_manifest_sha))
+                result = retire_terminal_history(fd, active, target,
                     hfd, args.nonce, args.migration_plan_sha, args.baseline_review_sha,
-                    args.confirm, args.retirement_exclusion, parent_check=check, history_check=hcheck)
+                    args.confirm, args.retirement_exclusion, parent_check=check, history_check=hcheck,
+                    reverse_origin_sha=args.retired_history_sha if reverse_migration else None)
         elif args.review_restored_baseline:
             need(args.confirm is None and args.nonce is not None and
                  sha_value(args.previous_manifest_sha) and sha_value(args.expected_manifest_sha) and
                  args.previous_manifest_sha != args.expected_manifest_sha and
                  sha_value(args.migration_plan_sha), "candidate_retirement_plan_required")
             with staging_parent(create=False) as (fd, check), history_parent() as (hfd, hcheck):
-                result = review_restored_baseline(fd, args.previous_manifest_sha,
-                    args.expected_manifest_sha, hfd, args.nonce, args.migration_plan_sha,
-                    parent_check=check, history_check=hcheck)
+                active, target = ((args.expected_manifest_sha, args.previous_manifest_sha) if reverse_migration else
+                                  (args.previous_manifest_sha, args.expected_manifest_sha))
+                result = review_restored_baseline(fd, active, target, hfd, args.nonce, args.migration_plan_sha,
+                    parent_check=check, history_check=hcheck,
+                    reverse_origin_sha=args.retired_history_sha if reverse_migration else None)
         elif args.archive_runtime_history:
             need(args.nonce is not None and sha_value(args.previous_manifest_sha) and
                  sha_value(args.expected_manifest_sha) and
@@ -2408,17 +2500,22 @@ def main():
                  sha_value(args.migration_plan_sha) and args.confirm == ARCHIVE_CONFIRM,
                  "candidate_archive_confirmation")
             with staging_parent(create=False) as (fd, check), history_parent() as (hfd, hcheck):
-                result = archive_terminal_history(fd, args.previous_manifest_sha,
-                    args.expected_manifest_sha, hfd, args.migration_plan_sha, args.confirm,
-                    parent_check=check, history_check=hcheck)
+                active, target = ((args.expected_manifest_sha, args.previous_manifest_sha) if reverse_migration else
+                                  (args.previous_manifest_sha, args.expected_manifest_sha))
+                result = archive_terminal_history(fd, active, target, hfd, args.migration_plan_sha, args.confirm,
+                    parent_check=check, history_check=hcheck,
+                    reverse_origin_sha=args.retired_history_sha if reverse_migration else None)
         elif args.review_runtime_migration:
             need(args.confirm is None and args.nonce is not None and
                  sha_value(args.previous_manifest_sha) and sha_value(args.expected_manifest_sha) and
                  args.previous_manifest_sha != args.expected_manifest_sha,
                  "candidate_migration_review_scope")
             with staging_parent(create=False) as (fd, check), history_parent() as (hfd, hcheck):
-                result = review_migration(fd, args.previous_manifest_sha, args.expected_manifest_sha,
-                                          hfd, parent_check=check, history_check=hcheck)
+                active, target = ((args.expected_manifest_sha, args.previous_manifest_sha) if reverse_migration else
+                                  (args.previous_manifest_sha, args.expected_manifest_sha))
+                result = review_migration(fd, active, target,
+                                          hfd, parent_check=check, history_check=hcheck,
+                    reverse_origin_sha=args.retired_history_sha if reverse_migration else None)
         elif reviewing:
             need(args.confirm is None and args.nonce is not None and
                  sha_value(args.previous_manifest_sha) and sha_value(args.expected_manifest_sha) and
