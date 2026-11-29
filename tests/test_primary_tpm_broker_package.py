@@ -1033,5 +1033,170 @@ class CandidatePackageTests(unittest.TestCase):
                     self.assertEqual(V.main(),1)
 
 
+    @contextlib.contextmanager
+    def archive_fixture(self, recovery=False):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            packages=root/"packages"
+            history=root/"history"
+            packages.mkdir(mode=0o755)
+            history.mkdir(mode=0o755)
+            journal=history/V.HISTORY_ROOT.name
+            journal.mkdir(mode=0o700)
+            def private(parent,name,raw):
+                p=parent/name
+                p.write_bytes(raw)
+                p.chmod(0o600)
+            def put(parent,name,obj):
+                private(parent,name,V.canonical(obj))
+            def digest(obj):
+                return V.sha(V.canonical(obj))
+            data=B.payloads(ROOT/"linux")
+            manifest=V.make_manifest(data)
+            old=digest(manifest)
+            changed=dict(data)
+            changed["m365_tpm_broker_service.py"]+=b"\n# migration archive fixture"
+            new=digest(V.make_manifest(changed))
+            policy=b"fixture policy"
+            sources={target:manifest["files"][asset]["sha256"]
+                     for target,asset in V.HISTORY_SOURCES.items()}
+            sources["runtime/python3"]="1"*64
+            review={"schema":1,"id":"2"*32,"sources":sources,
+                    "policy":{"package_sha":V.sha(policy)}}
+            plan={"preview":digest(review),"stages":[{"name":n,"before":"3"*64,"after":"4"*64}
+                                                      for n in V.PLAN_STAGES]}
+            state={"schema":1,"id":review["id"],"plan":plan,"approval":digest(plan),
+                   "completed":7 if recovery else 0,"pending":None,
+                   "phase":"installed" if recovery else "rolled_back",
+                   "revision":15 if recovery else 30}
+            binding={"schema":1,"maintenance":"5"*64,"approval":state["approval"],
+                     "review":digest(review),"policy":V.sha(policy)}
+            private(journal,"transaction.lock",b"")
+            private(journal,"reviewed-policy.pp",policy)
+            put(journal,"review.json",review)
+            put(journal,"maintenance.json",binding)
+            put(journal,"transaction.json",state)
+            if recovery:
+                child=journal/"reboot-rollback"
+                child.mkdir(mode=0o700)
+                private(child,"transaction.lock",b"")
+                b={"id":review["id"],"install_approval":state["approval"],
+                   "install_review":digest(review),"install_state":digest(state),
+                   "policy_package":V.sha(policy)}
+                reverse={"preview":digest(b),"stages":plan["stages"]}
+                proposal={"binding":b,"plan":reverse}
+                put(child,"proposal.json",{"proposal":proposal,"digest":digest(proposal)})
+                put(child,"transaction.json",dict(state,plan=reverse,approval=digest(reverse),
+                                                  completed=0,phase="rolled_back"))
+            fd=os.open(str(packages),V.DIR_FLAGS)
+            hfd=os.open(str(history),V.DIR_FLAGS)
+            owner,group=os.getuid(),os.getgid()
+            try:
+                V.stage(fd,data,old,owner,group)
+                V.stage(fd,changed,new,owner,group,previous=old)
+                yield SimpleNamespace(fd=fd,hfd=hfd,owner=owner,group=group,
+                    old=old,new=new,packages=packages,history=history,journal=journal,
+                    manifest=manifest,state=state,put=put)
+            finally:
+                os.close(hfd)
+                os.close(fd)
+
+    def test_history_archive_preserves_terminal_original_and_completed_child(self):
+        for recovery in (False,True):
+            with self.subTest(recovery=recovery), self.archive_fixture(recovery) as x:
+                def inspect():
+                    return V.review_migration(x.fd,x.old,x.new,x.hfd,x.owner,x.group)
+                def snapshot(folder):
+                    return {str(p.relative_to(folder)):p.read_bytes()
+                            for p in folder.rglob("*") if p.is_file()}
+                plan=inspect()
+                self.assertTrue(plan["plan"]["archive_copy_supported"])
+                self.assertFalse(plan["plan"]["archive_supported"])
+                before=snapshot(x.journal)
+                initial=V.stamp(x.journal.stat())
+                active=x.packages/V.ROOT.name
+                active_before=V.stamp(active.stat())
+                def run():
+                    return V.archive_terminal_history(x.fd,x.old,x.new,x.hfd,
+                        plan["plan_sha256"],V.ARCHIVE_CONFIRM,x.owner,x.group)
+                first=run()
+                self.assertEqual(first["state"],"candidate_history_archived")
+                self.assertTrue(first["archive_files_written"])
+                self.assertTrue(first["source_history_unchanged"])
+                for flag in ("source_history_retired","active_package_changed","services_changed",
+                             "native_baseline_verified","automatic_retry","production_ready"):
+                    self.assertIs(first[flag],False)
+                copy=x.history/first["archive"]
+                self.assertEqual(snapshot(copy),before)
+                self.assertEqual(snapshot(x.journal),before)
+                self.assertEqual(V.stamp(x.journal.stat()),initial)
+                self.assertEqual(V.stamp(active.stat()),active_before)
+                for p in [copy,*copy.rglob("*")]:
+                    self.assertEqual(p.stat().st_mode & 0o777,0o700 if p.is_dir() else 0o600)
+                    self.assertEqual((p.stat().st_uid,p.stat().st_gid),(x.owner,x.group))
+                copy_before=V.stamp(copy.stat())
+                again=run()
+                self.assertEqual(again["state"],"candidate_history_archive_already_present")
+                self.assertFalse(again["archive_files_written"])
+                self.assertEqual(V.stamp(copy.stat()),copy_before)
+                self.assertEqual(inspect(),plan)
+                (copy/"reviewed-policy.pp").write_bytes(b"tampered")
+                with self.assertRaises(ValueError):
+                    run()
+                self.assertEqual((copy/"reviewed-policy.pp").read_bytes(),b"tampered")
+                self.assertEqual(snapshot(x.journal),before)
+
+    def test_history_archive_refuses_stale_plan_and_nonterminal_history(self):
+        with self.archive_fixture() as x:
+            def inspect():
+                return V.review_migration(x.fd,x.old,x.new,x.hfd,x.owner,x.group)
+            def run(approved,confirmation=V.ARCHIVE_CONFIRM):
+                return V.archive_terminal_history(x.fd,x.old,x.new,x.hfd,approved,
+                    confirmation,x.owner,x.group)
+            initial=inspect()
+            with self.assertRaisesRegex(ValueError,"archive_confirmation"):
+                run(initial["plan_sha256"],"incorrect")
+            with self.assertRaisesRegex(ValueError,"archive_plan_changed"):
+                run("0"*64)
+            x.put(x.journal,"transaction.json",dict(x.state,phase="installed",completed=7))
+            with self.assertRaisesRegex(ValueError,"archive_plan_changed"):
+                run(initial["plan_sha256"])
+            installed=inspect()
+            self.assertFalse(installed["plan"]["archive_copy_supported"])
+            with self.assertRaisesRegex(ValueError,"archive_terminal_history_required"):
+                run(installed["plan_sha256"])
+            self.assertEqual(set(os.listdir(x.history)),{V.HISTORY_ROOT.name})
+
+    def test_history_archive_keeps_interrupted_scratch_without_touching_source(self):
+        with self.archive_fixture(True) as x:
+            plan=V.review_migration(x.fd,x.old,x.new,x.hfd,x.owner,x.group)
+            source=V.archive_read_files(x.hfd,V.HISTORY_ROOT.name,x.owner,x.group,True)
+            def run():
+                return V.archive_terminal_history(x.fd,x.old,x.new,x.hfd,
+                    plan["plan_sha256"],V.ARCHIVE_CONFIRM,x.owner,x.group)
+            with patch.object(V,"publish_no_replace",side_effect=OSError("interrupted")) as publish:
+                with self.assertRaisesRegex(OSError,"interrupted"):
+                    run()
+                publish.assert_called_once()
+            self.assertEqual(V.archive_read_files(x.hfd,V.HISTORY_ROOT.name,x.owner,x.group,True),source)
+            scratch=[name for name in os.listdir(x.history) if name.startswith(V.ARCHIVE_SCRATCH)]
+            self.assertEqual(len(scratch),1)
+            self.assertEqual(V.archive_read_files(x.hfd,scratch[0],x.owner,x.group,True),source)
+            with self.assertRaisesRegex(ValueError,"archive_interrupted_review_required"):
+                run()
+            self.assertFalse(any(name.startswith(V.ARCHIVE_PREFIX) for name in os.listdir(x.history)))
+
+    def test_history_archive_cli_requires_exact_migration_plan_and_confirmation(self):
+        base=["verify","--expected-manifest-sha","a"*64,"--nonce","b"*64,
+              "--previous-manifest-sha","c"*64,"--archive-runtime-history"]
+        with patch.object(V,"staging_parent",side_effect=AssertionError), \
+             contextlib.redirect_stderr(io.StringIO()):
+            for extra in ([],["--confirm",V.ARCHIVE_CONFIRM],
+                          ["--confirm",V.SWITCH_CONFIRM,"--migration-plan-sha","d"*64],
+                          ["--confirm",V.ARCHIVE_CONFIRM,"--migration-plan-sha","bad"]):
+                with patch.object(sys,"argv",base+extra):
+                    self.assertEqual(V.main(),1)
+
+
 if __name__=="__main__":
     unittest.main()
