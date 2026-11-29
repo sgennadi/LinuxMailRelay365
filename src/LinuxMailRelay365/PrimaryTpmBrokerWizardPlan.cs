@@ -10,6 +10,7 @@ internal enum PrimaryTpmBrokerWizardPath
     ReviewInstalled,
     ReviewSameBootRollback,
     ReviewPostRebootRollback,
+    ReviewPreparedRecovery,
     InspectInterruptedRecovery,
     ReviewNewBoot,
     VerifyRecordedCompletion
@@ -45,6 +46,10 @@ internal static class PrimaryTpmBrokerWizardPlan
                 PrimaryTpmBrokerWizardPath.ResolveInventory;
         if(i.Recovery=="different_boot_review_required")
             return PrimaryTpmBrokerWizardPath.ReviewNewBoot;
+        if(i.Recovery=="recorded_prepared" && i.Install=="installed" &&
+           i.BootRelation=="different_boot" && i.Remaining==7 && present &&
+           i.Service=="active_observed" && i.ClientFiles=="absent")
+            return PrimaryTpmBrokerWizardPath.ReviewPreparedRecovery;
         if(i.Recovery is "recorded_pending" or "recorded_in_progress" or "proposal_only" or "recorded_prepared" ||
            i.Install is "install" or "rollback")
             return PrimaryTpmBrokerWizardPath.InspectInterruptedRecovery;
@@ -71,6 +76,13 @@ internal static class PrimaryTpmBrokerWizardPlan
     internal static bool CanReviewSameBootRollback(PrimaryTpmBrokerInventory i) =>
         Recommend(i)==PrimaryTpmBrokerWizardPath.ReviewSameBootRollback;
 
+    internal static bool CanPrepareRecovery(PrimaryTpmBrokerInventory i) =>
+        Recommend(i)==PrimaryTpmBrokerWizardPath.ReviewPostRebootRollback &&
+        i.ClientFiles=="absent";
+
+    internal static bool CanReviewPreparedRecovery(PrimaryTpmBrokerInventory i) =>
+        Recommend(i)==PrimaryTpmBrokerWizardPath.ReviewPreparedRecovery;
+
     // This receipt describes a live observation, never a persistent approval.
     internal static bool CanMutate(PrimaryTpmBrokerInventory _) => false;
 
@@ -96,6 +108,11 @@ internal static class PrimaryTpmBrokerWizardPlan
             (live,PrimaryTpmBrokerWizardPath.ReviewSameBootRollback),
             (live with { Service="inactive_or_failed" },PrimaryTpmBrokerWizardPath.ReviewInstalled),
             (after,PrimaryTpmBrokerWizardPath.ReviewPostRebootRollback),
+            (after with { Recovery="recorded_prepared", Remaining=7 },PrimaryTpmBrokerWizardPath.ReviewPreparedRecovery),
+            (after with { Recovery="recorded_prepared", Remaining=6 },PrimaryTpmBrokerWizardPath.InspectInterruptedRecovery),
+            (after with { Recovery="recorded_prepared", Remaining=7, Service="inactive_or_failed" },PrimaryTpmBrokerWizardPath.InspectInterruptedRecovery),
+            (after with { Recovery="recorded_prepared", Remaining=7, Route="broker" },PrimaryTpmBrokerWizardPath.RestoreRouteFirst),
+            (after with { Recovery="recorded_prepared", Remaining=7, ClientFiles="present" },PrimaryTpmBrokerWizardPath.RestoreRouteFirst),
             (after with { Route="broker" },PrimaryTpmBrokerWizardPath.RestoreRouteFirst),
             (after with { ClientFiles="present" },PrimaryTpmBrokerWizardPath.RestoreRouteFirst),
             (after with { Recovery="recorded_pending", Remaining=5 },PrimaryTpmBrokerWizardPath.InspectInterruptedRecovery),
@@ -108,6 +125,8 @@ internal static class PrimaryTpmBrokerWizardPlan
         };
         return tests.All(test=>Recommend(test.Item1)==test.Item2 && !CanMutate(test.Item1) &&
             CanStageCandidate(test.Item1)==(test.Item2==PrimaryTpmBrokerWizardPath.ReviewInstall) &&
+            CanPrepareRecovery(test.Item1)==(test.Item2==PrimaryTpmBrokerWizardPath.ReviewPostRebootRollback) &&
+            CanReviewPreparedRecovery(test.Item1)==(test.Item2==PrimaryTpmBrokerWizardPath.ReviewPreparedRecovery) &&
             CanReviewSameBootRollback(test.Item1)==(test.Item2==PrimaryTpmBrokerWizardPath.ReviewSameBootRollback) &&
             CanReviewMaintenance(test.Item1)==(test.Item2 is PrimaryTpmBrokerWizardPath.ReviewInstall or
                 PrimaryTpmBrokerWizardPath.ReviewPreparedInstall or PrimaryTpmBrokerWizardPath.ReviewSameBootRollback));
