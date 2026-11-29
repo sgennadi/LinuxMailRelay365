@@ -2767,6 +2767,202 @@ def interrupted_target_receipt(evidence, target, approved, nonce):
             "automatic_retry":False,"production_ready":False}
 
 
+INTERRUPTED_RECOVERY_PREFIX = HISTORY_ROOT.name + "-interrupted-recovery-"
+INTERRUPTED_RECOVERY_WORK = "." + INTERRUPTED_RECOVERY_PREFIX + "work-"
+INTERRUPTED_RECOVERY_PREPARE = "PREPARE_REVIEWED_INTERRUPTED_NEW_BOOT_RECOVERY"
+
+
+def interrupted_recovery_bundle(source, manifest, expected, observation, approved, fresh):
+    """Build a distinct boot-bound rollback-only cursor, never edit the original."""
+    need(all(sha_value(x) for x in (expected, observation, approved)) and
+         type(fresh) is dict and fresh.get("state") == "candidate_interrupted_new_boot_target_reviewed" and
+         fresh.get("target_review_sha256") == approved and
+         fresh.get("target_dac_reviewed") is True and fresh.get("target_group_verified") is True and
+         fresh.get("udev_inventory_verified") is True and fresh.get("changes_applied") is False and
+         fresh.get("journal_written") is False and fresh.get("rollback_supported") is False and
+         fresh.get("production_ready") is False,
+         "candidate_interrupted_recovery_target_review")
+    target = fresh["evidence"]
+    need(sha(canonical(target)) == approved and target["observation_sha256"] == observation and
+         target["manifest_sha256"] == expected, "candidate_interrupted_recovery_target_changed")
+
+    def load(name):
+        raw = source[name]
+        value = json.loads(raw.decode("ascii"),object_pairs_hook=unique)
+        need(type(value) is dict and canonical(value) == raw,
+             "candidate_interrupted_recovery_history_noncanonical")
+        return value
+
+    review, old, maintenance = (load(n) for n in
+                               ("review.json","transaction.json","maintenance.json"))
+    policy = sha(source["reviewed-policy.pp"])
+    need(type(review.get("id")) is str and re.fullmatch(r"[a-f0-9]{32}",review["id"]) and
+         old.get("phase") in ("install","rollback") and
+         type(old.get("completed")) is int and "pending" in old,
+         "candidate_interrupted_recovery_original_state")
+    history_cursor(dict(old,pending=None),review["id"])
+    pending,count = old["pending"],old["completed"]
+    need(pending is None or
+         (old["phase"] == "install" and count < len(PLAN_STAGES) and
+          pending == {"name":PLAN_STAGES[count],"direction":"install"}) or
+         (old["phase"] == "rollback" and count > 0 and
+          pending == {"name":PLAN_STAGES[count-1],"direction":"rollback"}),
+         "candidate_interrupted_recovery_original_intent")
+    review_sha, old_sha = sha(source["review.json"]), sha(source["transaction.json"])
+    need(set(maintenance) == {"schema","maintenance","approval","review","policy"} and
+         type(maintenance["schema"]) is int and maintenance["schema"] == 1 and
+         all(sha_value(maintenance[k]) for k in ("maintenance","approval","review","policy")) and
+         maintenance["approval"] == old["approval"] == target["historical_approval"] and
+         maintenance["review"] == old["plan"]["preview"] == review_sha and
+         maintenance["policy"] == policy == review["policy"]["package_sha"] and
+         old_sha == target["historical_journal_sha256"] and
+         review["identity"] == target["identity_sha256"] and
+         str(uuid.UUID(review["boot"])) == review["boot"] and
+         str(uuid.UUID(target["current_boot"])) == target["current_boot"] != review["boot"] and
+         sha_value(target["current_maintenance_sha256"]) and
+         target["current_maintenance_sha256"] != maintenance["maintenance"],
+         "candidate_interrupted_recovery_original_binding")
+    sources = review["sources"]
+    need(type(sources) is dict and set(sources) == set(HISTORY_SOURCES) | {"runtime/python3"} and
+         all(sha_value(v) for v in sources.values()) and
+         all(sources[name] == manifest["files"][asset]["sha256"]
+             for name,asset in HISTORY_SOURCES.items()),
+         "candidate_interrupted_recovery_sources")
+    # Rebase only the device stage to this boot. All other fingerprints
+    # must be the exact historical before/after pair.
+    stages = [dict(stage) for stage in old["plan"]["stages"]]
+    index = PLAN_STAGES.index("device")
+    current_stage = target["current_device_stage"]
+    need(type(current_stage) is dict and set(current_stage) == {"name","before","after"} and
+         current_stage["name"] == "device" and
+         all(sha_value(current_stage[k]) for k in ("before","after")) and
+         current_stage["before"] != current_stage["after"] and current_stage != stages[index],
+         "candidate_interrupted_recovery_rebased_device")
+    stages[index] = current_stage
+    observed, installed = target["observations"],target["observed_installed"]
+    need(type(installed) is int and 0 <= installed <= len(PLAN_STAGES) and
+         type(observed) is list and len(observed) == len(PLAN_STAGES) and
+         target["reviewed_reverse_order"] == list(reversed(PLAN_STAGES[:installed])),
+         "candidate_interrupted_recovery_order")
+    for i, (row,stage) in enumerate(zip(observed,stages)):
+        position = "after" if i < installed else "before"
+        need(row == {"name":stage["name"],"position":position,"fingerprint":stage[position]},
+             "candidate_interrupted_recovery_stage_changed")
+    binding = {"schema":1,"manifest_sha256":expected,"transaction_id":old["id"],
+               "original_journal_sha256":old_sha,"original_review_sha256":review_sha,
+               "original_maintenance_sha256":sha(source["maintenance.json"]),
+               "original_approval":old["approval"],"policy_sha256":policy,
+               "observation_sha256":observation,"target_review_sha256":approved,
+               "current_boot":target["current_boot"],"identity_sha256":review["identity"]}
+    plan = {"preview":sha(canonical(binding)),"stages":stages}
+    initial = {"schema":1,"id":old["id"],"plan":plan,"approval":sha(canonical(plan)),
+               "phase":"rollback","completed":installed,"pending":None,"revision":0}
+    history_cursor(initial,old["id"])
+    need(initial["approval"] != old["approval"],"candidate_interrupted_recovery_plan_alias")
+    proposal = {"schema":1,"state":"interrupted_new_boot_rollback_prepared_only",
+                "binding":binding,"target":target,"plan":plan,
+                "initial_completed":installed,"rollback_order":target["reviewed_reverse_order"],
+                "rollback_supported":False,"resume_supported":False,"production_ready":False}
+    return {"proposal":proposal,"digest":sha(canonical(proposal))},initial
+
+
+def prepare_interrupted_recovery(fd, expected, history_fd, nonce, observation, approved,
+                                 confirmation, exclusion, owner=0, group=0,
+                                 parent_check=lambda: None, history_check=lambda: None,
+                                 probe=interrupted_new_boot_review):
+    """Publish a private sibling, preserving the original tree byte-for-byte.
+
+    Caller holds the package-parent exclusive lock. Existing original shared
+    lock prevents cooperating journal writers; external exclusion is required
+    for older managers and unrelated native changes. Never start rollback.
+    An incomplete scratch or existing recovery blocks all automatic retries.
+    """
+    need(all(sha_value(x) for x in (expected,nonce,observation,approved)) and
+         confirmation == INTERRUPTED_RECOVERY_PREPARE and exclusion == RETIRE_EXCLUSION,
+         "candidate_interrupted_recovery_confirmation")
+    manifest = verified_manifest(fd,expected,owner,group)
+    package_stamp = stamp(os.fstat(fd))
+    parent_anchor = directory(history_fd,owner,group,exact=False)[:5]
+    with history_locked(history_fd,HISTORY_ROOT.name,owner,group) as (original,original_check):
+        source = archive_read_files(history_fd,HISTORY_ROOT.name,owner,group,False)
+        old = json.loads(source["transaction.json"].decode("ascii"),object_pairs_hook=unique)
+        need(type(old) is dict and type(old.get("id")) is str and re.fullmatch(r"[a-f0-9]{32}",old["id"]),
+             "candidate_interrupted_recovery_original_state")
+        target_name = INTERRUPTED_RECOVERY_PREFIX + old["id"]
+
+        def check():
+            parent_check()
+            history_check()
+            original_check()
+            need(directory(history_fd,owner,group,exact=False)[:5] == parent_anchor and
+                 stamp(os.fstat(fd)) == package_stamp and
+                 verified_manifest(fd,expected,owner,group) == manifest and
+                 archive_read_files(history_fd,HISTORY_ROOT.name,owner,group,False) == source,
+                 "candidate_interrupted_recovery_evidence_changed")
+
+        def fresh():
+            check()
+            result = probe(fd,expected,nonce,approved=observation)
+            need(result.get("nonce") == nonce,"candidate_interrupted_recovery_nonce")
+            bundle = interrupted_recovery_bundle(source,manifest,expected,observation,approved,result)
+            check()
+            return bundle
+
+        check()
+        need(not entry_exists(history_fd,target_name) and
+             not any(n.startswith(INTERRUPTED_RECOVERY_WORK) for n in os.listdir(history_fd)),
+             "candidate_interrupted_recovery_existing_or_incomplete")
+        report, initial = fresh()
+        files = {"proposal.json":canonical(report),"transaction.json":canonical(initial),
+                 "transaction.lock":b""}
+        need(len(files["proposal.json"]) <= 32768 and len(files["transaction.json"]) <= 32768,
+             "candidate_interrupted_recovery_size")
+
+        def verify_saved(name):
+            with history_locked(history_fd,name,owner,group) as (child,child_check):
+                need(set(os.listdir(child)) == set(files) and
+                     all(history_private(child,n,owner,group,len(data)) == data
+                         for n,data in files.items() if n != "transaction.lock"),
+                     "candidate_interrupted_recovery_saved_changed")
+                child_check()
+
+        # Re-observe before any write. On publication failure preserve
+        # scratch evidence instead of deleting or silently adopting it.
+        need(fresh() == (report,initial),"candidate_interrupted_recovery_review_changed")
+        scratch = INTERRUPTED_RECOVERY_WORK + uuid.uuid4().hex
+        os.mkdir(scratch,0o700,dir_fd=history_fd)
+        os.fsync(history_fd)
+        work = os.open(scratch,DIR_FLAGS,dir_fd=history_fd)
+        try:
+            os.fchown(work,owner,group)
+            os.fchmod(work,0o700)
+            for name,data in sorted(files.items()):
+                archive_write_file(work,name,data,owner,group)
+            os.fsync(work)
+            verify_saved(scratch)
+            need(fresh() == (report,initial) and
+                 stamp(os.stat(scratch,dir_fd=history_fd,follow_symlinks=False)) == stamp(os.fstat(work)),
+                 "candidate_interrupted_recovery_review_changed")
+            publish_no_replace(history_fd,scratch,target_name)
+            os.fsync(history_fd)
+            verify_saved(target_name)
+            need(stamp(os.stat(target_name,dir_fd=history_fd,follow_symlinks=False)) == stamp(os.fstat(work)),
+                 "candidate_interrupted_recovery_destination_changed")
+            check()
+        finally:
+            os.close(work)
+        return {"schema":1,"nonce":nonce,"state":"candidate_interrupted_new_boot_recovery_prepared",
+                "manifest_sha256":expected,"observation_sha256":observation,"target_review_sha256":approved,
+                "original_journal_sha256":report["proposal"]["binding"]["original_journal_sha256"],
+                "recovery_directory":target_name,"proposal_sha256":report["digest"],
+                "recovery_journal_sha256":sha(canonical(initial)),"plan_sha256":initial["approval"],
+                "completed":initial["completed"],"current_boot":report["proposal"]["binding"]["current_boot"],
+                "identity_sha256":report["proposal"]["binding"]["identity_sha256"],
+                "original_journal_unchanged":True,"recovery_journal_written":True,
+                "changes_applied":False,"rollback_supported":False,"resume_supported":False,
+                "kernel_exclusion_proven":False,"automatic_retry":False,"production_ready":False}
+
+
 INTERRUPTED_ROLLBACK_CONFIRM = "ROLLBACK_REVIEWED_INTERRUPTED_PRIMARY_TPM_BROKER"
 
 # Fixed adapter compatible with historical managed packages. The native
@@ -3176,6 +3372,8 @@ def main():
     modes.add_argument("--review-interrupted-candidate", action="store_true")
     modes.add_argument("--review-interrupted-new-boot", action="store_true")
     modes.add_argument("--review-interrupted-new-boot-target", action="store_true")
+    modes.add_argument("--prepare-interrupted-new-boot-recovery", action="store_true")
+    parser.add_argument("--interrupted-target-review-sha")
     modes.add_argument("--rollback-interrupted-candidate", action="store_true")
     parser.add_argument("--interrupted-review-sha")
     modes.add_argument("--review-reboot-candidate", action="store_true")
@@ -3214,9 +3412,11 @@ def main():
              "candidate_reverse_migration_scope")
         need(cold or cold_installing or reverse_migration or args.retired_history_sha is None, "candidate_cold_unexpected_history")
         need(args.activate_cold_package or args.restore_cold_package or args.cold_review_sha is None, "candidate_cold_unexpected_review")
-        need(args.rollback_interrupted_candidate or args.review_interrupted_new_boot_target or args.interrupted_review_sha is None,
+        need(args.prepare_interrupted_new_boot_recovery or args.interrupted_target_review_sha is None,
+             "candidate_interrupted_unexpected_target_review")
+        need(args.rollback_interrupted_candidate or args.review_interrupted_new_boot_target or args.prepare_interrupted_new_boot_recovery or args.interrupted_review_sha is None,
              "candidate_interrupted_unexpected_review")
-        need(args.retire_runtime_history or cold or cold_installing or args.rollback_interrupted_candidate or args.retirement_exclusion is None,
+        need(args.retire_runtime_history or cold or cold_installing or args.rollback_interrupted_candidate or args.prepare_interrupted_new_boot_recovery or args.retirement_exclusion is None,
              "candidate_retirement_unexpected_exclusion")
         need(args.retire_runtime_history or cold or args.baseline_review_sha is None,
              "candidate_retirement_unexpected_fields")
@@ -3255,6 +3455,28 @@ def main():
                     args.maintenance_confirmation,args.retirement_exclusion,selected=args.selected_id,
                     approval=args.approval_sha,parent_check=check,history_check=hcheck,
                     restoring=reinstalling,newer_history_sha=args.newer_history_sha)
+        elif args.prepare_interrupted_new_boot_recovery:
+            need(all(sha_value(x) for x in (args.nonce,args.expected_manifest_sha,args.interrupted_review_sha,
+                 args.interrupted_target_review_sha)) and args.confirm == INTERRUPTED_RECOVERY_PREPARE and
+                 args.retirement_exclusion == RETIRE_EXCLUSION,
+                 "candidate_interrupted_recovery_confirmation")
+            with staging_parent(create=False) as (parent,check), history_parent() as (hfd,hcheck):
+                fcntl.flock(parent,fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    check()
+                    fd = os.open(ROOT.name,DIR_FLAGS,dir_fd=parent)
+                    try:
+                        def package_check():
+                            check()
+                            need(stamp(os.stat(ROOT.name,dir_fd=parent,follow_symlinks=False)) == stamp(os.fstat(fd)),
+                                 "candidate_interrupted_recovery_package_changed")
+                        result = prepare_interrupted_recovery(fd,args.expected_manifest_sha,hfd,args.nonce,
+                            args.interrupted_review_sha,args.interrupted_target_review_sha,args.confirm,
+                            args.retirement_exclusion,parent_check=package_check,history_check=hcheck)
+                    finally:
+                        os.close(fd)
+                finally:
+                    fcntl.flock(parent,fcntl.LOCK_UN)
         elif args.rollback_interrupted_candidate:
             need(args.maintenance_sha is None and all(sha_value(x) for x in (args.nonce,
                  args.expected_manifest_sha,args.interrupted_review_sha)) and
