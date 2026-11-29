@@ -2007,7 +2007,7 @@ class CandidatePackageTests(unittest.TestCase):
 
                 def run(confirm,history=newer_sha,**kwargs):
                     return V.cold_install(x.fd,x.old,x.new,x.hfd,"7"*64,
-                        original.retired["history"]["digest"],"6"*64,"8"*64",confirm,
+                        original.retired["history"]["digest"],"6"*64,"8"*64,confirm,
                         V.MAINTENANCE_CONFIRM,V.RETIRE_EXCLUSION,owner=x.owner,group=x.group,
                         restoring=True,newer_history_sha=history,identity_probe=observe,**kwargs)
 
