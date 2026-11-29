@@ -18,6 +18,12 @@ internal sealed record PrimaryTpmBrokerRebootPlan(string Maintenance,string Inst
         (this with {RecoveryJournal=null,Report=""})==(other with {RecoveryJournal=null,Report=""});
 }
 
+internal sealed record PrimaryTpmBrokerUpdatePlan(string Previous,string Target,bool Reverse,string ReviewSha,
+    string Slot,string HistoryState,string? HistorySha,bool? SourcesMatch,bool Compatible,string ChangedFiles)
+{
+    internal bool CanSwitch => Compatible && HistoryState is "absent" or "installed" or "rolled_back" or "recovery_complete";
+}
+
 internal static class PrimaryTpmBrokerPackageClient
 {
     private const string Kind="primary-tpm-broker-experimental";
@@ -151,6 +157,167 @@ internal static class PrimaryTpmBrokerPackageClient
             " --nonce="+nonce+" --stage-embedded-candidate --confirm="+StageConfirmation+
             " <<'"+Boundary+"'\nEMBEDDED_PAYLOAD = '"+encoded+"'\n"+verifier+"\n"+Boundary+"\n";
         return new(expected,assets.Count,script);
+    }
+
+    internal const string UpdateStageConfirmation="STAGE_EXPERIMENTAL_PRIMARY_TPM_BROKER_UPDATE";
+    internal const string UpdateSwitchConfirmation="SWITCH_EXPERIMENTAL_PRIMARY_TPM_BROKER_PACKAGE";
+    internal const string UpdateRestoreConfirmation="RESTORE_EXPERIMENTAL_PRIMARY_TPM_BROKER_PACKAGE";
+    internal const string UpdateExclusion="EXCLUDE_ALL_PRIMARY_TPM_BROKER_PACKAGE_MANAGERS";
+    private const string UpdateSlotPrefix="primary-tpm-broker-candidate-pending-";
+
+    internal static string EmbeddedManifestSha()=>Sha(Manifest(ReadAssets()));
+
+    internal static PrimaryTpmBrokerPackageCheck BuildUpdateStage(string nonce,string old)
+    {
+        var check=BuildStage(nonce,StageConfirmation);
+        Need(PrimaryMailboxOfflineClient.IsSha(old) && old!=check.ManifestSha);
+        string command=" --stage-embedded-candidate --confirm="+StageConfirmation;
+        Need(check.Script.Contains(command,StringComparison.Ordinal));
+        return check with {Script=check.Script.Replace(command,
+            " --stage-update-candidate --previous-manifest-sha="+old+
+            " --confirm="+UpdateStageConfirmation,StringComparison.Ordinal)};
+    }
+
+    internal static PrimaryTpmBrokerPackageCheck BuildUpdateReview(string nonce,string old,bool reverse)
+    {
+        var check=Build(nonce);
+        Need(PrimaryMailboxOfflineClient.IsSha(old) && old!=check.ManifestSha);
+        string active=reverse?check.ManifestSha:old, target=reverse?old:check.ManifestSha;
+        string anchor=" <<'"+Boundary+"'";
+        Need(check.Script.Contains(anchor,StringComparison.Ordinal));
+        return check with {ManifestSha=target,Script=check.Script
+            .Replace("--expected-manifest-sha="+check.ManifestSha,"--expected-manifest-sha="+target,StringComparison.Ordinal)
+            .Replace(anchor,(reverse?" --review-restore-candidate":" --review-update-candidate")+
+                " --previous-manifest-sha="+active+anchor,StringComparison.Ordinal)};
+    }
+
+    internal static PrimaryTpmBrokerPackageCheck BuildUpdateSwitch(string nonce,string old,PrimaryTpmBrokerUpdatePlan plan)
+    {
+        var check=BuildUpdateReview(nonce,old,plan.Reverse);
+        string local=plan.Reverse?plan.Previous:plan.Target;
+        Need(plan.CanSwitch && PrimaryMailboxOfflineClient.IsSha(plan.ReviewSha) &&
+            local==EmbeddedManifestSha() && plan.Target==check.ManifestSha &&
+            plan.Previous==(plan.Reverse?local:old) &&
+            plan.Slot==UpdateSlotPrefix+local);
+        string reviewMode=plan.Reverse?" --review-restore-candidate":" --review-update-candidate";
+        Need(check.Script.Contains(reviewMode,StringComparison.Ordinal));
+        return check with {Script=check.Script.Replace(reviewMode,
+            (plan.Reverse?" --restore-update-candidate":" --switch-update-candidate")+
+            " --update-review-sha="+plan.ReviewSha+" --confirm="+
+            (plan.Reverse?UpdateRestoreConfirmation:UpdateSwitchConfirmation)+
+            " --package-exclusion="+UpdateExclusion,StringComparison.Ordinal)};
+    }
+
+    private static void UpdateHeader(JsonElement root,string nonce)
+    {
+        Need(PrimaryMailboxOfflineClient.IsSha(nonce) &&
+            root.GetProperty("schema").GetInt32()==1 &&
+            PrimaryMailboxDeliveryClient.Read(root,"nonce")==nonce);
+    }
+
+    private static void UpdateFlags(JsonElement root,params string[] flags)
+    {
+        foreach(string flag in flags)Need(root.GetProperty(flag).ValueKind==JsonValueKind.False);
+    }
+
+    private static (string State,string? Digest,bool? SourcesMatch) UpdateHistory(JsonElement history)
+    {
+        PrimaryMailboxDeliveryClient.Exact(history,"state","digest","source_bindings_match");
+        string state=PrimaryMailboxDeliveryClient.Read(history,"state");
+        var digest=history.GetProperty("digest");
+        var match=history.GetProperty("source_bindings_match");
+        if(state=="absent")
+        {
+            Need(digest.ValueKind==JsonValueKind.Null && match.ValueKind==JsonValueKind.Null);
+            return (state,null,null);
+        }
+        Need(state is "prepared" or "installed" or "rolled_back" or "recovery_prepared" or "recovery_complete");
+        Need(digest.ValueKind==JsonValueKind.String && PrimaryMailboxOfflineClient.IsSha(digest.GetString()!) &&
+            match.ValueKind is JsonValueKind.True or JsonValueKind.False);
+        return (state,digest.GetString(),match.GetBoolean());
+    }
+
+    internal static string ParseUpdateStage(string raw,string nonce,PrimaryTpmBrokerPackageCheck expected,string old)
+    {
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        PrimaryMailboxDeliveryClient.Exact(root,"schema","nonce","state","manifest_sha256","previous_manifest_sha256",
+            "files","package_files_written","active_package_changed","journals_changed","services_changed",
+            "installer_executed","activation_supported","publisher_verified","production_ready");
+        UpdateHeader(root,nonce);
+        string state=PrimaryMailboxDeliveryClient.Read(root,"state");
+        Need(PrimaryMailboxOfflineClient.IsSha(old) && old!=expected.ManifestSha &&
+            PrimaryMailboxDeliveryClient.Read(root,"previous_manifest_sha256")==old &&
+            PrimaryMailboxDeliveryClient.Read(root,"manifest_sha256")==expected.ManifestSha &&
+            root.GetProperty("files").GetInt32()==expected.Files &&
+            state is "candidate_update_staged" or "candidate_update_already_present" &&
+            root.GetProperty("package_files_written").ValueKind==
+                (state=="candidate_update_staged"?JsonValueKind.True:JsonValueKind.False));
+        UpdateFlags(root,"active_package_changed","journals_changed","services_changed",
+            "installer_executed","activation_supported","publisher_verified","production_ready");
+        return state;
+    }
+
+    internal static PrimaryTpmBrokerUpdatePlan ParseUpdateReview(string raw,string nonce,
+        PrimaryTpmBrokerPackageCheck expected,string old,bool reverse)
+    {
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        PrimaryMailboxDeliveryClient.Exact(root,"schema","nonce","state","evidence","review_sha256",
+            "activation_supported","native_host_verified","publisher_verified","changes_applied","production_ready");
+        UpdateHeader(root,nonce);
+        UpdateFlags(root,"activation_supported","native_host_verified","publisher_verified","changes_applied","production_ready");
+        var e=root.GetProperty("evidence");
+        PrimaryMailboxDeliveryClient.Exact(e,"schema","previous_manifest_sha256","manifest_sha256","changed_files",
+            "history","verifier_only_compatible","direction","exchange_slot");
+        string local=EmbeddedManifestSha(), active=reverse?local:old,target=reverse?old:local;
+        string sha=PrimaryMailboxDeliveryClient.Read(root,"review_sha256");
+        string slot=PrimaryMailboxDeliveryClient.Read(e,"exchange_slot");
+        Need(PrimaryMailboxOfflineClient.IsSha(old) && old!=local && target==expected.ManifestSha &&
+            PrimaryMailboxDeliveryClient.Read(root,"state")=="candidate_update_compatibility_reviewed" &&
+            PrimaryMailboxOfflineClient.IsSha(sha) && Sha(Encoding.UTF8.GetBytes(e.GetRawText()))==sha &&
+            e.GetProperty("schema").GetInt32()==1 &&
+            PrimaryMailboxDeliveryClient.Read(e,"previous_manifest_sha256")==active &&
+            PrimaryMailboxDeliveryClient.Read(e,"manifest_sha256")==target &&
+            PrimaryMailboxDeliveryClient.Read(e,"direction")== (reverse?"reverse":"forward") &&
+            slot==UpdateSlotPrefix+local);
+        var files=e.GetProperty("changed_files");
+        Need(files.ValueKind==JsonValueKind.Array && files.GetArrayLength()<=Assets.Length);
+        string[] changed=files.EnumerateArray().Select(x=>x.GetString() ?? "").ToArray();
+        Need(changed.SequenceEqual(changed.Distinct(StringComparer.Ordinal).OrderBy(x=>x,StringComparer.Ordinal)) &&
+            changed.All(x=>Assets.Any(asset=>asset.Path==x)));
+        var history=UpdateHistory(e.GetProperty("history"));
+        bool compatible=changed.Length>0 && changed.All(x=>x==Verifier) && history.SourcesMatch!=false;
+        Need(e.GetProperty("verifier_only_compatible").ValueKind==
+            (compatible?JsonValueKind.True:JsonValueKind.False));
+        return new(active,target,reverse,sha,slot,history.State,history.Digest,history.SourcesMatch,
+            compatible,string.Join(", ",changed));
+    }
+
+    internal static string ParseUpdateSwitch(string raw,string nonce,PrimaryTpmBrokerPackageCheck expected,
+        PrimaryTpmBrokerUpdatePlan plan)
+    {
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        PrimaryMailboxDeliveryClient.Exact(root,"schema","nonce","state","previous_manifest_sha256","manifest_sha256",
+            "review_sha256","exchange_slot","history","active_package_changed","previous_package_retained",
+            "journals_changed","services_changed","installer_executed","native_host_verified","kernel_exclusion_proven",
+            "automatic_retry","production_ready");
+        UpdateHeader(root,nonce);
+        UpdateFlags(root,"journals_changed","services_changed","installer_executed","native_host_verified",
+            "kernel_exclusion_proven","automatic_retry","production_ready");
+        var history=UpdateHistory(root.GetProperty("history"));
+        string state=PrimaryMailboxDeliveryClient.Read(root,"state");
+        Need(plan.CanSwitch && expected.ManifestSha==plan.Target &&
+            state==(plan.Reverse?"candidate_package_restored":"candidate_package_switched") &&
+            PrimaryMailboxDeliveryClient.Read(root,"previous_manifest_sha256")==plan.Previous &&
+            PrimaryMailboxDeliveryClient.Read(root,"manifest_sha256")==plan.Target &&
+            PrimaryMailboxDeliveryClient.Read(root,"review_sha256")==plan.ReviewSha &&
+            PrimaryMailboxDeliveryClient.Read(root,"exchange_slot")==plan.Slot &&
+            history==(plan.HistoryState,plan.HistorySha,plan.SourcesMatch) &&
+            root.GetProperty("active_package_changed").ValueKind==JsonValueKind.True &&
+            root.GetProperty("previous_package_retained").ValueKind==JsonValueKind.True);
+        return state;
     }
 
     internal static PrimaryTpmBrokerPackageCheck BuildReview(PrimaryTpmBrokerManagedRequest request)
@@ -822,6 +989,63 @@ internal static class PrimaryTpmBrokerPackageClient
         try{BuildRecovery(nonce,rebootPlan,true);return false;}catch(InvalidDataException){}
         try{BuildRecovery(nonce,childPlan,false);return false;}catch(InvalidDataException){}
         try{BuildRecovery(nonce,childPlan with {Proposal="invalid;echo injected"},true);return false;}catch(InvalidDataException){}
+        string updateLocal=EmbeddedManifestSha(),updateOld=new('7',64);
+        var updateStage=BuildUpdateStage(nonce,updateOld);
+        if(updateStage.ManifestSha!=updateLocal ||
+            !updateStage.Script.Contains("--stage-update-candidate --previous-manifest-sha="+updateOld,StringComparison.Ordinal))return false;
+        string StageReceipt(bool written)=>JsonSerializer.Serialize(new {
+            schema=1,nonce,state=written?"candidate_update_staged":"candidate_update_already_present",
+            manifest_sha256=updateLocal,previous_manifest_sha256=updateOld,files=updateStage.Files,
+            package_files_written=written,active_package_changed=false,journals_changed=false,
+            services_changed=false,installer_executed=false,activation_supported=false,publisher_verified=false,production_ready=false});
+        if(ParseUpdateStage(StageReceipt(true),nonce,updateStage,updateOld)!="candidate_update_staged" ||
+            ParseUpdateStage(StageReceipt(false),nonce,updateStage,updateOld)!="candidate_update_already_present")return false;
+        try{ParseUpdateStage(StageReceipt(true).Replace("\"journals_changed\":false","\"journals_changed\":true"),nonce,updateStage,updateOld);return false;}catch(InvalidDataException){}
+        try{BuildUpdateStage(nonce,"unsafe;echo 1");return false;}catch(InvalidDataException){}
+        var updateHistory=new SortedDictionary<string,object?>(StringComparer.Ordinal){
+            ["state"]="absent",["digest"]=null,["source_bindings_match"]=null};
+        string UpdateReviewReceipt(bool reverse,string file=Verifier,bool compatible=true)
+        {
+            var ev=new SortedDictionary<string,object?>(StringComparer.Ordinal){
+                ["schema"]=1,["previous_manifest_sha256"]=reverse?updateLocal:updateOld,
+                ["manifest_sha256"]=reverse?updateOld:updateLocal,["changed_files"]=new[]{file},
+                ["history"]=updateHistory,["verifier_only_compatible"]=compatible,
+                ["direction"]=reverse?"reverse":"forward",["exchange_slot"]=UpdateSlotPrefix+updateLocal};
+            byte[] bytes=JsonSerializer.SerializeToUtf8Bytes(ev);
+            return JsonSerializer.Serialize(new {schema=1,nonce,state="candidate_update_compatibility_reviewed",
+                evidence=ev,review_sha256=Sha(bytes),activation_supported=false,native_host_verified=false,
+                publisher_verified=false,changes_applied=false,production_ready=false});
+        }
+        foreach(bool reverse in new[]{false,true})
+        {
+            var reviewCheck=BuildUpdateReview(nonce,updateOld,reverse);
+            string reviewRaw=UpdateReviewReceipt(reverse);
+            var updatePlan=ParseUpdateReview(reviewRaw,nonce,reviewCheck,updateOld,reverse);
+            if(!updatePlan.CanSwitch || updatePlan.Reverse!=reverse || updatePlan.Target!=reviewCheck.ManifestSha)return false;
+            var switchCheck=BuildUpdateSwitch(nonce,updateOld,updatePlan);
+            if(!switchCheck.Script.Contains(reverse?"--restore-update-candidate":"--switch-update-candidate",StringComparison.Ordinal) ||
+                !switchCheck.Script.Contains("--update-review-sha="+updatePlan.ReviewSha,StringComparison.Ordinal))return false;
+            string switchRaw=JsonSerializer.Serialize(new {schema=1,nonce,
+                state=reverse?"candidate_package_restored":"candidate_package_switched",
+                previous_manifest_sha256=updatePlan.Previous,manifest_sha256=updatePlan.Target,review_sha256=updatePlan.ReviewSha,
+                exchange_slot=updatePlan.Slot,history=updateHistory,active_package_changed=true,previous_package_retained=true,
+                journals_changed=false,services_changed=false,installer_executed=false,native_host_verified=false,
+                kernel_exclusion_proven=false,automatic_retry=false,production_ready=false});
+            if(ParseUpdateSwitch(switchRaw,nonce,switchCheck,updatePlan)!=(reverse?"candidate_package_restored":"candidate_package_switched"))return false;
+            foreach(string bad in new[]{switchRaw.Replace("\"automatic_retry\":false","\"automatic_retry\":true"),
+                switchRaw.Replace("\"previous_package_retained\":true","\"previous_package_retained\":false"),
+                switchRaw.Replace(updatePlan.ReviewSha,new string('0',64))})
+            {
+                try{ParseUpdateSwitch(bad,nonce,switchCheck,updatePlan);return false;}catch(InvalidDataException){}
+            }
+            var incompatible=ParseUpdateReview(UpdateReviewReceipt(reverse,"m365_tpm_broker_transaction.py",false),
+                nonce,reviewCheck,updateOld,reverse);
+            if(incompatible.CanSwitch)return false;
+            try{BuildUpdateSwitch(nonce,updateOld,incompatible);return false;}catch(InvalidDataException){}
+            try{ParseUpdateReview(UpdateReviewReceipt(reverse,"m365_tpm_broker_transaction.py",true),
+                nonce,reviewCheck,updateOld,reverse);return false;}catch(InvalidDataException){}
+            try{ParseUpdateReview(reviewRaw.Replace(updatePlan.ReviewSha,new string('0',64)),nonce,reviewCheck,updateOld,reverse);return false;}catch(InvalidDataException){}
+        }
         return true;
     }
 }
