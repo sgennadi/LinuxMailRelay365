@@ -1,4 +1,4 @@
-"""Two-boot native TPM broker acceptance in a disposable Rocky 10.3 guest.
+"""Multi-boot native TPM broker acceptance in a disposable Rocky 10.3 guest.
 
 The host runner owns the KVM disk/swtpm and triggers a real OS reboot.
 This fixture keeps the reviewed install journal on the guest disk, leaves
@@ -17,6 +17,7 @@ import sys
 HERE = Path(__file__).resolve().parent
 ROOT = Path("/var/lib/lmr365-disposable-broker-reboot")
 PROOF = "fixture-reboot.json"
+FINAL_PROOF = "fixture-rollback.json"
 GATE = "LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE"
 
 
@@ -190,6 +191,17 @@ def rollback_fixture(F, C, A, B, journal, proof, review, pp, exclusive, V):
     F.need(repeated["progressed"] is False and repeated["journal"] == result["journal"],
            "broker_recovery_fixture_idempotence_unverified")
     fixture_scope(None, None)
+    # Seal the exact completed child transaction for a third-boot
+    # read-only audit. Do not rebase or authorize that journal again.
+    final_proof = {"schema": 1, "boot": boot, "install_proof": C.tx.digest(proof),
+                   "proposal": proposal_approval, "journal": result["journal"],
+                   "udev": C.tx.digest(restored_rules)}
+    raw = C.tx.canonical(final_proof)
+    C.files.write_regular(journal.fd, FINAL_PROOF, raw, 0, 0, 0o600)
+    os.fsync(journal.fd)
+    F.need(C.files.read_regular(journal.fd, FINAL_PROOF, 0, 0, 0o600, 8192) == raw,
+           "broker_recovery_fixture_final_proof_unverified")
+    print("LMR365_BROKER_REBOOT_ROLLBACK_SEALED=third_boot_audit", flush=True)
     print("LMR365_BROKER_REBOOT_ROLLBACK=all_seven_native_stages", flush=True)
     print("LMR365_BROKER_REBOOT_ROLLBACK_BASELINE=verified_current_boot", flush=True)
     print("LMR365_BROKER_REBOOT_ROLLBACK_HISTORY=unchanged", flush=True)
@@ -280,7 +292,126 @@ def verify(rollback=False):
                 os.close(config)
 
 
+
+def read_fixture_record(C, fd, name, maximum):
+    raw = C.files.read_regular(fd, name, 0, 0, 0o600, maximum)
+    value = json.loads(raw.decode("ascii"), object_pairs_hook=C.tx.unique)
+    C.need(type(value) is dict and C.tx.canonical(value) == raw,
+           "broker_third_boot_record_unverified")
+    return value
+
+
+def verify_restored():
+    """Read-only third-boot audit; the previous rollback approval is historical."""
+    gate()
+    import rocky_vm_primary_tpm_pipe as V
+    import m365_tpm_broker_reboot as B
+    import m365_tpm_broker_reboot_target as target
+    import m365_tpm_broker_recovery_journal as recovery
+    C, A, F = B.C, B.A, V.F
+    F.need(F.command("/usr/bin/hostname", "-s").strip() == b"rocky-selinux-ci",
+           "broker_third_boot_disposable_hostname")
+    inspector = C.load_preview()
+    boot = B.boot_id(inspector.platform())
+    with C.files.open_trusted_directory(ROOT) as fd:
+        journal = C.tx.Journal(fd)
+        with journal.exclusive():
+            proof = read_fixture_record(C, fd, PROOF, 8192)
+            final = read_fixture_record(C, fd, FINAL_PROOF, 8192)
+            F.need(set(final) == {"schema", "boot", "install_proof", "proposal",
+                                  "journal", "udev"} and final["schema"] == 1 and
+                   all(C.tx.sha(final[k]) for k in ("install_proof", "proposal", "journal", "udev")) and
+                   final["install_proof"] == C.tx.digest(proof) and
+                   boot not in (B.boot_id(proof["boot"]), B.boot_id(final["boot"])) and
+                   proof["boot"] != final["boot"],
+                   "broker_third_boot_proof_unverified")
+            review, pp = C.read_review(journal)
+            state = journal.read()
+            F.need(review["boot"] == proof["boot"] and state["phase"] == "installed" and
+                   state["approval"] == proof["approval"] and
+                   C.tx.digest(state) == proof["journal"] and
+                   C.tx.digest(review) == proof["review"] and
+                   C.policy.sha_bytes(pp) == proof["policy"],
+                   "broker_third_boot_install_history_changed")
+            # The normal recovery API intentionally refuses a new boot.
+            # Read the sealed historical child files under its own lock,
+            # without calling prepare/execute or rewriting either cursor.
+            child_fd = os.open(recovery.DIRECTORY, C.files.DIR_FLAGS, dir_fd=fd)
+            try:
+                C.files.directory_id(child_fd, 0, 0, 0o700)
+                child = C.tx.Journal(child_fd)
+                with child.exclusive():
+                    report = read_fixture_record(C, child_fd, recovery.PROPOSAL,
+                                                 recovery.MAX_PROPOSAL)
+                    p = recovery.validate(report, journal, proof["approval"],
+                                          final["proposal"], final["boot"])
+                    rolled = child.read()
+                    F.need(rolled is not None and rolled["phase"] == "rolled_back" and
+                           rolled["completed"] == 0 and rolled["pending"] is None and
+                           rolled["id"] == review["id"] and rolled["plan"] == p["plan"] and
+                           C.tx.digest(rolled) == final["journal"],
+                           "broker_third_boot_rollback_history_changed")
+                    F.need(set(os.listdir(child_fd)) == {
+                        recovery.PROPOSAL, C.tx.STATE, C.tx.LOCK},
+                        "broker_third_boot_unexpected_artifact")
+                    historical_target = C.device.Evidence(**p["binding"]["target_device"])
+            finally:
+                os.close(child_fd)
+            F.need(not os.path.lexists(str(F.MARKER)), "broker_third_boot_old_marker")
+            with os.fdopen(os.open(str(F.MARKER), C.files.WRITE_FLAGS, 0o600), "wb") as stream:
+                os.fchmod(stream.fileno(), 0o600)
+                stream.write(F.BOOT.read_bytes())
+                stream.flush()
+                os.fsync(stream.fileno())
+            F.disposable()
+            account, policy, device, activation = C.decode_review(review)
+            config = V.P.open_directory(V.P.CONFIG)
+            try:
+                queue = V.P.open_directory(V.P.QUEUE, strict=False)
+                try:
+                    def sample():
+                        F.disposable()
+                        V.stopped(queue)
+                        inspector.postfix_evidence()
+                        F.need(inspector.platform() == boot and
+                               config_digest(C, V.snapshot(config)) == proof["config"] and
+                               inspector.absent_install() and
+                               C.policy.inventory() == policy.baseline and
+                               C.account.observe_native(account) == "absent" and
+                               C.identity.read_primary_snapshot().approval_digest() == review["identity"] and
+                               sorted(V.T.read_capabilities()) == proof["handles"] and
+                               C.tx.digest(target.udev_inventory()) == final["udev"],
+                               "broker_third_boot_baseline_changed")
+                        actual = C.device.observe_native()
+                        F.need(actual.boot == boot and actual.sysfs == historical_target.sysfs and
+                               actual.label == historical_target.label and actual.uid == historical_target.uid,
+                               "broker_third_boot_device_identity_changed")
+                        return actual
+                    first = sample()
+                    F.need(sample() == first and journal.read() == state and
+                           C.read_review(journal) == (review, pp),
+                           "broker_third_boot_observation_changed")
+                    print("LMR365_BROKER_THIRD_BOOT=distinct_boot", flush=True)
+                    print("LMR365_BROKER_THIRD_BOOT_BASELINE=broker_absent_postfix_unchanged", flush=True)
+                    # Original fixture DAC was explicitly provisioned before
+                    # install. It may not be reproduced by the stock udev
+                    # rules. Report a mismatch and fail rather than chmod,
+                    # chown, trigger udev, or invent a durable baseline.
+                    if (first.gid, first.mode) != (historical_target.gid, historical_target.mode):
+                        print("LMR365_BROKER_THIRD_BOOT_DAC=baseline_mismatch", flush=True)
+                        raise C.Refused("broker_third_boot_baseline_dac_mismatch")
+                    print("LMR365_BROKER_THIRD_BOOT_DAC=baseline_preserved", flush=True)
+                    print("LMR365_BROKER_THIRD_BOOT_HISTORY=unchanged", flush=True)
+                    print("LMR365_BROKER_THIRD_BOOT_PHYSICAL_TPM_TESTED=no", flush=True)
+                finally:
+                    os.close(queue)
+            finally:
+                os.close(config)
+
 if __name__ == "__main__":
-    if sys.argv[1:] not in (["--verify-reboot"], ["--verify-and-rollback"]):
+    if sys.argv[1:] == ["--verify-restored"]:
+        verify_restored()
+    elif sys.argv[1:] in (["--verify-reboot"], ["--verify-and-rollback"]):
+        verify(rollback=sys.argv[1:] == ["--verify-and-rollback"])
+    else:
         sys.exit(2)
-    verify(rollback=sys.argv[1:] == ["--verify-and-rollback"])
