@@ -765,5 +765,167 @@ class CandidatePackageTests(unittest.TestCase):
                     self.assertEqual(V.main(),1)
 
 
+    def test_atomic_package_exchange_and_reverse_preserve_both_versions(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            package=root/"packages"
+            history=root/"history"
+            package.mkdir(mode=0o755)
+            history.mkdir(mode=0o755)
+            fd=os.open(str(package),V.DIR_FLAGS)
+            hfd=os.open(str(history),V.DIR_FLAGS)
+            owner,group=os.getuid(),os.getgid()
+            try:
+                data=B.payloads(ROOT/"linux")
+                old=V.sha(V.canonical(V.make_manifest(data)))
+                changed=dict(data)
+                changed["verify-primary-tpm-broker-package.py"]+=b"\n# update fixture"
+                new=V.sha(V.canonical(V.make_manifest(changed)))
+                V.stage(fd,data,old,owner,group)
+                V.stage(fd,changed,new,owner,group,previous=old)
+                active=package/V.ROOT.name
+                slot=package/(V.UPDATE_PREFIX+new)
+                old_inode,new_inode=active.stat().st_ino,slot.stat().st_ino
+                review=V.review_update(fd,old,new,hfd,owner,group)
+                approved=review["review_sha256"]
+                result=V.switch_update(fd,old,new,hfd,approved,V.SWITCH_CONFIRM,
+                    V.PACKAGE_EXCLUSION,owner,group)
+                self.assertEqual(result["state"],"candidate_package_switched")
+                self.assertTrue(result["previous_package_retained"])
+                for flag in ("journals_changed","services_changed","installer_executed",
+                             "native_host_verified","kernel_exclusion_proven","automatic_retry","production_ready"):
+                    self.assertIs(result[flag],False)
+                self.assertEqual((active.stat().st_ino,slot.stat().st_ino),(new_inode,old_inode))
+                self.assertEqual(self.verify(active,new)["manifest_sha256"],new)
+                self.assertEqual(self.verify(slot,old)["manifest_sha256"],old)
+                with self.assertRaises(ValueError):
+                    V.switch_update(fd,old,new,hfd,approved,V.SWITCH_CONFIRM,
+                                    V.PACKAGE_EXCLUSION,owner,group)
+                reverse=V.review_update(fd,new,old,hfd,owner,group,reverse=True)
+                self.assertEqual(reverse["evidence"]["exchange_slot"],slot.name)
+                self.assertEqual(reverse["evidence"]["direction"],"reverse")
+                with self.assertRaisesRegex(ValueError,"switch_review_changed"):
+                    V.switch_update(fd,new,old,hfd,approved,V.SWITCH_BACK_CONFIRM,
+                                    V.PACKAGE_EXCLUSION,owner,group,reverse=True)
+                restored=V.switch_update(fd,new,old,hfd,reverse["review_sha256"],
+                    V.SWITCH_BACK_CONFIRM,V.PACKAGE_EXCLUSION,owner,group,reverse=True)
+                self.assertEqual(restored["state"],"candidate_package_restored")
+                self.assertEqual((active.stat().st_ino,slot.stat().st_ino),(old_inode,new_inode))
+                self.assertEqual(self.verify(active,old)["manifest_sha256"],old)
+                self.assertEqual(self.verify(slot,new)["manifest_sha256"],new)
+                self.assertEqual(set(os.listdir(package)),{active.name,slot.name})
+                self.assertEqual(os.listdir(history),[])
+            finally:
+                os.close(hfd)
+                os.close(fd)
+
+    def test_package_switch_refuses_incompatible_changes_and_never_falls_back(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            package=root/"packages"
+            history=root/"history"
+            package.mkdir(mode=0o755)
+            history.mkdir(mode=0o755)
+            fd=os.open(str(package),V.DIR_FLAGS)
+            hfd=os.open(str(history),V.DIR_FLAGS)
+            owner,group=os.getuid(),os.getgid()
+            try:
+                data=B.payloads(ROOT/"linux")
+                old=V.sha(V.canonical(V.make_manifest(data)))
+                V.stage(fd,data,old,owner,group)
+                active=package/V.ROOT.name
+                before=V.stamp(active.stat())
+                for asset,compatible in (("m365_tpm_broker_transaction.py",False),
+                                         ("verify-primary-tpm-broker-package.py",True)):
+                    changed=dict(data)
+                    changed[asset]+=b"\n# switch fixture"
+                    new=V.sha(V.canonical(V.make_manifest(changed)))
+                    V.stage(fd,changed,new,owner,group,previous=old)
+                    review=V.review_update(fd,old,new,hfd,owner,group)
+                    def run(approval=review["review_sha256"], confirmation=V.SWITCH_CONFIRM,
+                            exclusion=V.PACKAGE_EXCLUSION):
+                        return V.switch_update(fd,old,new,hfd,approval,confirmation,
+                                               exclusion,owner,group)
+                    with patch.object(V,"exchange",side_effect=OSError("unsupported")) as exchange:
+                        for kwargs in ({"approval":"0"*64},{"confirmation":V.SWITCH_BACK_CONFIRM},
+                                       {"exclusion":""}):
+                            with self.assertRaises(ValueError):
+                                run(**kwargs)
+                        exchange.assert_not_called()
+                        if compatible:
+                            with self.assertRaises(OSError):
+                                run()
+                            exchange.assert_called_once()
+                        else:
+                            with self.assertRaisesRegex(ValueError,"switch_review_changed"):
+                                run()
+                            exchange.assert_not_called()
+                    self.assertEqual(V.stamp(active.stat()),before)
+                    self.assertEqual(self.verify(active,old)["manifest_sha256"],old)
+            finally:
+                os.close(hfd)
+                os.close(fd)
+
+    def test_package_switch_refuses_prepared_history_and_does_not_retry_unknown_outcome(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            package=root/"packages"
+            history=root/"history"
+            package.mkdir(mode=0o755)
+            history.mkdir(mode=0o755)
+            fd=os.open(str(package),V.DIR_FLAGS)
+            hfd=os.open(str(history),V.DIR_FLAGS)
+            owner,group=os.getuid(),os.getgid()
+            try:
+                data=B.payloads(ROOT/"linux")
+                old=V.sha(V.canonical(V.make_manifest(data)))
+                changed=dict(data)
+                changed["verify-primary-tpm-broker-package.py"]+=b"\n# update"
+                new=V.sha(V.canonical(V.make_manifest(changed)))
+                V.stage(fd,data,old,owner,group)
+                V.stage(fd,changed,new,owner,group,previous=old)
+                active=package/V.ROOT.name
+                slot=package/(V.UPDATE_PREFIX+new)
+                for label in ("prepared","recovery_prepared"):
+                    with patch.object(V,"history_snapshot",return_value={
+                            "state":label,"digest":"a"*64,"source_bindings_match":True}):
+                        review=V.review_update(fd,old,new,hfd,owner,group)
+                        with patch.object(V,"exchange") as exchange:
+                            with self.assertRaisesRegex(ValueError,"history_not_terminal"):
+                                V.switch_update(fd,old,new,hfd,review["review_sha256"],
+                                    V.SWITCH_CONFIRM,V.PACKAGE_EXCLUSION,owner,group)
+                            exchange.assert_not_called()
+                review=V.review_update(fd,old,new,hfd,owner,group)
+                real_exchange=V.exchange
+                def lost_response(*args):
+                    real_exchange(*args)
+                    raise OSError("outcome unknown")
+                with patch.object(V,"exchange",side_effect=lost_response) as exchange:
+                    with self.assertRaisesRegex(OSError,"outcome unknown"):
+                        V.switch_update(fd,old,new,hfd,review["review_sha256"],
+                            V.SWITCH_CONFIRM,V.PACKAGE_EXCLUSION,owner,group)
+                    exchange.assert_called_once()
+                self.assertEqual(self.verify(active,new)["manifest_sha256"],new)
+                self.assertEqual(self.verify(slot,old)["manifest_sha256"],old)
+                reverse=V.review_update(fd,new,old,hfd,owner,group,reverse=True)
+                self.assertEqual(reverse["evidence"]["direction"],"reverse")
+            finally:
+                os.close(hfd)
+                os.close(fd)
+
+    def test_switch_cli_refuses_missing_or_wrong_confirmation_before_host_access(self):
+        base=["verify","--expected-manifest-sha","a"*64,"--nonce","b"*64,
+              "--previous-manifest-sha","c"*64,"--switch-update-candidate"]
+        with patch.object(V,"staging_parent",side_effect=AssertionError), \
+             contextlib.redirect_stderr(io.StringIO()):
+            for extra in ([],["--confirm",V.SWITCH_CONFIRM],
+                          ["--confirm",V.SWITCH_BACK_CONFIRM,"--update-review-sha","d"*64,
+                           "--package-exclusion",V.PACKAGE_EXCLUSION],
+                          ["--confirm",V.SWITCH_CONFIRM,"--update-review-sha","bad",
+                           "--package-exclusion",V.PACKAGE_EXCLUSION]):
+                with patch.object(sys,"argv",base+extra):
+                    self.assertEqual(V.main(),1)
+
+
 if __name__=="__main__":
     unittest.main()
