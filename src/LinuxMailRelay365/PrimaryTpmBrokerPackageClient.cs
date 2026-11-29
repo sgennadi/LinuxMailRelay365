@@ -760,6 +760,68 @@ internal static class PrimaryTpmBrokerPackageClient
         {
             try{DescribeRebootReview(bad,nonce,reboot);return false;}catch(InvalidDataException){}
         }
+        var rebootPlan=ParseRebootReview(rebootJson,nonce,reboot);
+        if(rebootPlan.RecoveryJournal is not null || rebootPlan.CurrentBoot!=newBoot)return false;
+        var recoveryPrepareCheck=BuildRecovery(nonce,rebootPlan,false);
+        if(recoveryPrepareCheck.ManifestSha!=expected.ManifestSha ||
+            !recoveryPrepareCheck.Script.Contains("--prepare-reboot-candidate",StringComparison.Ordinal) ||
+            !recoveryPrepareCheck.Script.Contains("--proposal-sha="+rebootPlan.Proposal,StringComparison.Ordinal))return false;
+        string childSha=new('3',64),finalSha=new('4',64);
+        using var rebootDoc=JsonDocument.Parse(rebootJson);
+        var childReview=JsonSerializer.Deserialize<Dictionary<string,object>>(
+            rebootDoc.RootElement.GetProperty("reboot_review").GetRawText())!;
+        childReview["state"]="recovery_prepared_verified";
+        childReview["recovery_journal"]=childSha;
+        childReview["completed"]=7;
+        childReview["original_journal_unchanged"]=true;
+        var recoveryReviewCheck=BuildRebootReview(nonce,true);
+        string recoveryReviewJson=JsonSerializer.Serialize(new {schema=1,nonce,manifest_sha256=recoveryReviewCheck.ManifestSha,
+            recovery_prepared_review=childReview});
+        var childPlan=ParseRebootReview(recoveryReviewJson,nonce,recoveryReviewCheck,true);
+        if(childPlan.RecoveryJournal!=childSha || !childPlan.SameReview(rebootPlan) ||
+            childPlan.SameReview(rebootPlan with {CurrentBoot=oldBoot}) ||
+            !recoveryReviewCheck.Script.Contains("--review-prepared-recovery",StringComparison.Ordinal))return false;
+        foreach(string bad in new[]{recoveryReviewJson.Replace("\"completed\":7","\"completed\":6"),
+            recoveryReviewJson.Replace("\"original_journal_unchanged\":true","\"original_journal_unchanged\":false"),
+            recoveryReviewJson.Replace("\"recovery_journal\":\""+childSha+"\"","\"recovery_journal\":\""+rebootPlan.InstallJournal+"\"")})
+        {
+            try{ParseRebootReview(bad,nonce,recoveryReviewCheck,true);return false;}catch(InvalidDataException){}
+        }
+        var recoveryReceipt=new Dictionary<string,object>{
+            ["version"]=1,["nonce"]=nonce,["state"]="recovery_prepared",["maintenance"]=rebootPlan.Maintenance,
+            ["install_approval"]=rebootPlan.InstallApproval,["install_journal"]=rebootPlan.InstallJournal,
+            ["target_review"]=rebootPlan.TargetReview,["proposal"]=rebootPlan.Proposal,["reverse_plan"]=rebootPlan.ReversePlan,
+            ["current_boot"]=rebootPlan.CurrentBoot,["recovery_journal"]=childSha,["completed"]=7,
+            ["original_journal_unchanged"]=true,["journal_written"]=true,["changes_applied"]=false,
+            ["future_device_dac_verified"]=false,["kernel_exclusion_proven"]=false,["production_ready"]=false,
+            ["automatic_retry"]=false,["rollback_supported"]=false};
+        string prepareRecoveryJson=JsonSerializer.Serialize(new {schema=1,nonce,manifest_sha256=recoveryPrepareCheck.ManifestSha,
+            recovery_prepare=recoveryReceipt});
+        if(ParseRecovery(prepareRecoveryJson,nonce,recoveryPrepareCheck,rebootPlan,false)!=childSha)return false;
+        var recoveryExecuteCheck=BuildRecovery(nonce,childPlan,true);
+        if(!recoveryExecuteCheck.Script.Contains("--execute-reboot-candidate",StringComparison.Ordinal) ||
+            !recoveryExecuteCheck.Script.Contains("--initial-recovery-sha="+childSha,StringComparison.Ordinal))return false;
+        recoveryReceipt.Remove("rollback_supported");
+        recoveryReceipt["state"]="recovery_rolled_back";
+        recoveryReceipt["initial_recovery_journal"]=childSha;
+        recoveryReceipt["recovery_journal"]=finalSha;
+        recoveryReceipt["completed"]=0;
+        recoveryReceipt["changes_applied"]=true;
+        recoveryReceipt["cloud_delivery_verified"]=false;
+        recoveryReceipt["physical_tpm_verified"]=false;
+        string executeRecoveryJson=JsonSerializer.Serialize(new {schema=1,nonce,manifest_sha256=recoveryExecuteCheck.ManifestSha,
+            recovery_execute=recoveryReceipt});
+        if(ParseRecovery(executeRecoveryJson,nonce,recoveryExecuteCheck,childPlan,true)!=finalSha)return false;
+        foreach(string bad in new[]{executeRecoveryJson.Replace("\"completed\":0","\"completed\":1"),
+            executeRecoveryJson.Replace("\"automatic_retry\":false","\"automatic_retry\":true"),
+            executeRecoveryJson.Replace("\"initial_recovery_journal\":\""+childSha+"\"","\"initial_recovery_journal\":\""+finalSha+"\""),
+            executeRecoveryJson.Replace("\"recovery_journal\":\""+finalSha+"\"","\"recovery_journal\":\""+childSha+"\"")})
+        {
+            try{ParseRecovery(bad,nonce,recoveryExecuteCheck,childPlan,true);return false;}catch(InvalidDataException){}
+        }
+        try{BuildRecovery(nonce,rebootPlan,true);return false;}catch(InvalidDataException){}
+        try{BuildRecovery(nonce,childPlan,false);return false;}catch(InvalidDataException){}
+        try{BuildRecovery(nonce,childPlan with {Proposal="invalid;echo injected"},true);return false;}catch(InvalidDataException){}
         return true;
     }
 }
