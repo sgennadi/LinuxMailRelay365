@@ -230,7 +230,7 @@ internal sealed partial class MainForm
             WriteLine("Experimental TPM Broker same-boot rollback verified by native transaction.");
             return receipt;
         }
-        async Task<string> ReviewInterruptedNewBoot()
+        async Task<(string Report,PrimaryTpmBrokerInterruptedTarget? Target)> ReviewInterruptedNewBoot()
         {
             Guard();
             var current=await Discover();
@@ -248,7 +248,7 @@ internal sealed partial class MainForm
             if(!observed.Contiguous)
             {
                 WriteLine("Interrupted TPM Broker: non-contiguous native state observed. No rollback proposed.");
-                return observed.Report;
+                return (observed.Report,null);
             }
             string nextNonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
             var target=PrimaryTpmBrokerPackageClient.BuildInterruptedNewBootReview(nextNonce,observed.ObservationSha);
@@ -259,9 +259,65 @@ internal sealed partial class MainForm
                 : await SshRemote.RunRootScriptAsync(endpoint,target.Script,TimeSpan.FromMinutes(7));
             Guard();
             if(targetResult.ExitCode!=0)throw new InvalidDataException("Independent interrupted target review not verified.");
-            string report=PrimaryTpmBrokerPackageClient.ParseInterruptedTargetReview(targetResult.StdOut,nextNonce,target,observed);
+            var reviewed=PrimaryTpmBrokerPackageClient.ParseInterruptedTargetReview(targetResult.StdOut,nextNonce,target,observed);
             WriteLine("Interrupted TPM Broker target reviewed; no journal or runtime changes requested.");
-            return report;
+            return (reviewed.Report,reviewed);
+        }
+        async Task<PrimaryTpmBrokerInterruptedPrepared> ReviewInterruptedPrepared(PrimaryTpmBrokerInterruptedPrepared saved)
+        {
+            Guard();
+            string nonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+            var expected=PrimaryTpmBrokerPackageClient.BuildInterruptedPreparedReview(nonce,saved);
+            var result=endpoint.Username=="root"
+                ? await SshRemote.ExecuteAsync(endpoint,"bash -s",expected.Script,TimeSpan.FromMinutes(12))
+                : await SshRemote.RunRootScriptAsync(endpoint,expected.Script,TimeSpan.FromMinutes(12));
+            Guard();
+            if(result.ExitCode!=0)throw new InvalidDataException("Prepared interrupted recovery review not verified.");
+            var fresh=PrimaryTpmBrokerPackageClient.ParseInterruptedPreparedReview(result.StdOut,nonce,expected,saved);
+            if(!fresh.SameReview(saved) || fresh.ReviewSha is null ||
+                (saved.ReviewSha is not null && fresh.ReviewSha!=saved.ReviewSha))
+                throw new InvalidDataException("Prepared interrupted recovery changed.");
+            WriteLine("Independent interrupted recovery journal reviewed; no rollback requested.");
+            return fresh;
+        }
+        async Task<PrimaryTpmBrokerInterruptedPrepared> PrepareInterruptedRecovery(PrimaryTpmBrokerInterruptedTarget reviewed)
+        {
+            Guard();
+            var fresh=await ReviewInterruptedNewBoot();
+            if(fresh.Target is not { } target || !target.SameReview(reviewed))
+                throw new InvalidOperationException("Interrupted recovery target changed before Prepare.");
+            Guard();
+            string nonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+            var expected=PrimaryTpmBrokerPackageClient.BuildInterruptedPrepare(nonce,target);
+            var result=endpoint.Username=="root"
+                ? await SshRemote.ExecuteAsync(endpoint,"bash -s",expected.Script,TimeSpan.FromMinutes(27))
+                : await SshRemote.RunRootScriptAsync(endpoint,expected.Script,TimeSpan.FromMinutes(27));
+            Guard();
+            if(result.ExitCode!=0)throw new InvalidDataException("Interrupted recovery Prepare refused or outcome unknown. Do not retry.");
+            var saved=PrimaryTpmBrokerPackageClient.ParseInterruptedPrepare(result.StdOut,nonce,expected,target);
+            var prepared=await ReviewInterruptedPrepared(saved);
+            Guard();
+            return prepared;
+        }
+        async Task<string> ExecuteInterruptedRecovery(PrimaryTpmBrokerInterruptedPrepared reviewed)
+        {
+            Guard();
+            if(reviewed.ReviewSha is null)
+                throw new InvalidOperationException("Separate prepared-journal review required.");
+            var fresh=await ReviewInterruptedPrepared(reviewed);
+            if(!fresh.SameReview(reviewed) || fresh.ReviewSha!=reviewed.ReviewSha)
+                throw new InvalidOperationException("Prepared interrupted recovery changed before Execute.");
+            Guard();
+            string nonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+            var expected=PrimaryTpmBrokerPackageClient.BuildInterruptedExecute(nonce,fresh);
+            var result=endpoint.Username=="root"
+                ? await SshRemote.ExecuteAsync(endpoint,"bash -s",expected.Script,TimeSpan.FromMinutes(37))
+                : await SshRemote.RunRootScriptAsync(endpoint,expected.Script,TimeSpan.FromMinutes(37));
+            Guard();
+            if(result.ExitCode!=0)throw new InvalidDataException("Interrupted recovery Execute refused or outcome unknown. Do not retry.");
+            string journal=PrimaryTpmBrokerPackageClient.ParseInterruptedExecute(result.StdOut,nonce,expected,fresh);
+            WriteLine("Experimental interrupted TPM rollback receipt verified; original history retained. No Postfix start or mail delivery requested.");
+            return journal;
         }
         async Task<PrimaryTpmBrokerRebootPlan> ReviewReboot(bool prepared)
         {
@@ -380,7 +436,7 @@ internal sealed partial class MainForm
             endpoint.Username+"@"+endpoint.Host+":"+endpoint.Port,
             PreferredDialogSize(area,DeviceDpi,760,600),
             PreferredDialogSize(area,DeviceDpi,440,360),
-            Discover,CheckPackage,StagePackage,ReviewMaintenance,ReviewAccountIds,ReviewPrepared,PrepareCandidate,ApplyCandidate,ReviewInstalled,RollbackCandidate,ReviewReboot,PrepareRecovery,ExecuteRecovery,Guard,(ru,en,he)=>T(ru,en,he),ShowPackageUpdate,ReviewInterruptedNewBoot);
+            Discover,CheckPackage,StagePackage,ReviewMaintenance,ReviewAccountIds,ReviewPrepared,PrepareCandidate,ApplyCandidate,ReviewInstalled,RollbackCandidate,ReviewReboot,PrepareRecovery,ExecuteRecovery,Guard,(ru,en,he)=>T(ru,en,he),ShowPackageUpdate,ReviewInterruptedNewBoot,PrepareInterruptedRecovery,ExecuteInterruptedRecovery);
         dialog.ShowDialog(this);
         return Task.CompletedTask;
     }
