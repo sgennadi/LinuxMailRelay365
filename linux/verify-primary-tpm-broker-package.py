@@ -77,6 +77,7 @@ PREPARE_CONFIRM = 'PREPARE_PRIMARY_TPM_BROKER_INSTALL'
 APPLY_CONFIRM = 'APPLY_PRIMARY_TPM_BROKER'
 ROLLBACK_CONFIRM = 'ROLLBACK_PRIMARY_TPM_BROKER'
 RECOVERY_PREPARE_CONFIRM = 'PREPARE_PRIMARY_TPM_BROKER_REBOOT_ROLLBACK'
+RECOVERY_EXECUTE_CONFIRM = 'EXECUTE_PRIMARY_TPM_BROKER_REBOOT_ROLLBACK'
 MAINTENANCE_CONFIRM = 'EXCLUSIVE_PRIMARY_TPM_BROKER_MAINTENANCE'
 DIR_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC
 READ_FLAGS = os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
@@ -669,6 +670,40 @@ def recovery_prepare(fd, expected, nonce, maintenance, install_approval, install
     return {"schema":1,"nonce":nonce,"manifest_sha256":expected,"recovery_prepare":value}
 
 
+def recovery_execute(fd, expected, nonce, maintenance, install_approval, install_journal,
+                     target, proposal, initial_journal, confirmation,
+                     maintenance_confirmation, runner=subprocess.run):
+    need(all(type(x) is str and re.fullmatch(r"[a-f0-9]{64}", x) for x in
+             (nonce, maintenance, install_approval, install_journal, target, proposal, initial_journal)) and
+         proposal != install_approval and initial_journal != install_journal and
+         confirmation == RECOVERY_EXECUTE_CONFIRM and
+         maintenance_confirmation == MAINTENANCE_CONFIRM, "candidate_recovery_execute_confirmation")
+    fresh = recovery_prepared_review(fd, expected, nonce, runner)["recovery_prepared_review"]
+    keys = ("maintenance","install_approval","install_journal","target_review","proposal")
+    need(tuple(fresh[k] for k in keys) == (maintenance,install_approval,install_journal,target,proposal) and
+         fresh["recovery_journal"] == initial_journal, "candidate_recovery_execute_review_changed")
+    request = dict(zip(keys,(maintenance,install_approval,install_journal,target,proposal)))
+    request.update(version=1,nonce=nonce,confirmation=confirmation,
+                   initial_recovery_journal=initial_journal,
+                   maintenance_confirmation=maintenance_confirmation)
+    value = invoke_verified(fd,expected,nonce,"--experimental-recovery-execute-json",request,1800,runner)
+    false_flags = ("future_device_dac_verified","kernel_exclusion_proven","production_ready",
+                   "cloud_delivery_verified","physical_tpm_verified","automatic_retry")
+    need(type(value) is dict and set(value) == set(keys) | set(false_flags) |
+         {"version","nonce","state","reverse_plan","current_boot","initial_recovery_journal",
+          "recovery_journal","completed","original_journal_unchanged","journal_written","changes_applied"} and
+         type(value["version"]) is int and value["version"] == 1 and value["nonce"] == nonce and
+         value["state"] == "recovery_rolled_back" and
+         all(value[k] == fresh[k] for k in (*keys,"reverse_plan","current_boot")) and
+         value["initial_recovery_journal"] == initial_journal and
+         type(value["recovery_journal"]) is str and re.fullmatch(r"[a-f0-9]{64}",value["recovery_journal"]) and
+         value["recovery_journal"] not in (initial_journal,install_journal) and
+         type(value["completed"]) is int and value["completed"] == 0 and
+         all(value[k] is True for k in ("original_journal_unchanged","journal_written","changes_applied")) and
+         all(value[k] is False for k in false_flags), "candidate_recovery_execute_receipt")
+    return {"schema":1,"nonce":nonce,"manifest_sha256":expected,"recovery_execute":value}
+
+
 @contextmanager
 def trusted_root():
     need(os.geteuid()==os.getegid()==0,"candidate_package_root_required")
@@ -699,6 +734,7 @@ def main():
     modes.add_argument("--inspect-installed-candidate", action="store_true")
     modes.add_argument("--review-reboot-candidate", action="store_true")
     modes.add_argument("--prepare-reboot-candidate", action="store_true")
+    modes.add_argument("--execute-reboot-candidate", action="store_true")
     modes.add_argument("--review-prepared-recovery", action="store_true")
     modes.add_argument("--rollback-managed-candidate", action="store_true")
     parser.add_argument("--confirm")
@@ -709,22 +745,34 @@ def main():
     parser.add_argument("--journal-sha")
     parser.add_argument("--target-sha")
     parser.add_argument("--proposal-sha")
+    parser.add_argument("--initial-recovery-sha")
     args = parser.parse_args()
     try:
         need(args.nonce is None or re.fullmatch(r"[a-f0-9]{64}",args.nonce),
              "candidate_package_nonce")
-        if not (args.prepare_managed_candidate or args.apply_managed_candidate or args.rollback_managed_candidate or args.prepare_reboot_candidate):
+        if not (args.prepare_managed_candidate or args.apply_managed_candidate or args.rollback_managed_candidate or args.prepare_reboot_candidate or args.execute_reboot_candidate):
             need(args.maintenance_sha is None and args.maintenance_confirmation is None,
                  "candidate_package_unexpected_maintenance_fields")
         need(args.prepare_managed_candidate or args.selected_id is None,
              "candidate_package_unexpected_selected_id")
-        need(args.apply_managed_candidate or args.rollback_managed_candidate or args.prepare_reboot_candidate or args.approval_sha is None,
+        need(args.apply_managed_candidate or args.rollback_managed_candidate or args.prepare_reboot_candidate or args.execute_reboot_candidate or args.approval_sha is None,
              "candidate_package_unexpected_approval")
-        need(args.rollback_managed_candidate or args.prepare_reboot_candidate or args.journal_sha is None,
+        need(args.rollback_managed_candidate or args.prepare_reboot_candidate or args.execute_reboot_candidate or args.journal_sha is None,
              "candidate_package_unexpected_journal")
-        need(args.prepare_reboot_candidate or (args.target_sha is None and args.proposal_sha is None),
+        need(args.prepare_reboot_candidate or args.execute_reboot_candidate or
+             (args.target_sha is None and args.proposal_sha is None),
              "candidate_package_unexpected_recovery_fields")
-        if args.prepare_reboot_candidate:
+        need(args.execute_reboot_candidate or args.initial_recovery_sha is None,
+             "candidate_package_unexpected_initial_recovery")
+        if args.execute_reboot_candidate:
+            need(os.geteuid() == os.getegid() == 0 and sys.flags.isolated and
+                 sys.dont_write_bytecode and args.nonce is not None,
+                 "candidate_recovery_execute_root_required")
+            with trusted_root() as fd:
+                result = recovery_execute(fd,args.expected_manifest_sha,args.nonce,
+                    args.maintenance_sha,args.approval_sha,args.journal_sha,args.target_sha,
+                    args.proposal_sha,args.initial_recovery_sha,args.confirm,args.maintenance_confirmation)
+        elif args.prepare_reboot_candidate:
             need(os.geteuid() == os.getegid() == 0 and sys.flags.isolated and
                  sys.dont_write_bytecode and args.nonce is not None,
                  "candidate_recovery_prepare_root_required")
