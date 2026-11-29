@@ -156,7 +156,8 @@ def main():
         mode = sys.argv[1:]
         need(mode in (["--experimental-managed-json"],["--experimental-prepared-json"],
                       ["--experimental-account-ids-json"],["--experimental-installed-json"],
-                      ["--experimental-reboot-review-json"],["--experimental-recovery-prepare-json"]))
+                      ["--experimental-reboot-review-json"],["--experimental-recovery-prepare-json"],
+                      ["--experimental-recovery-prepared-json"]))
         raw = sys.stdin.buffer.read(MAX_REQUEST + 1)
         value = (request(raw) if mode == ["--experimental-managed-json"] else
                  recovery_prepare_request(raw) if mode == ["--experimental-recovery-prepare-json"] else
@@ -171,6 +172,8 @@ def main():
             result = dict(I.prepare_reboot(value["maintenance"], value["install_approval"],
                 value["install_journal"], value["target_review"], value["proposal"],
                 value["confirmation"], value["maintenance_confirmation"]), version=1, nonce=value["nonce"])
+        elif mode == ["--experimental-recovery-prepared-json"]:
+            result = dict(I.inspect_recovery(), version=1, nonce=value["nonce"])
         elif mode == ["--experimental-reboot-review-json"]:
             result = dict(I.inspect_reboot(), version=1, nonce=value["nonce"])
         elif mode == ["--experimental-installed-json"]:
