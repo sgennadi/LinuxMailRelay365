@@ -1025,6 +1025,229 @@ def archive_terminal_history(fd, previous, expected, history_fd, approved, confi
             os.close(active)
 
 
+# Fixed read-only adapter run with the independently pinned HISTORICAL
+# package. Do not run the pending package against an old journal. No code,
+# paths, or operation names are accepted from a remote receipt or journal.
+RESTORED_PROBE = r"""
+import json
+import os
+from pathlib import Path
+import sys
+
+assert os.geteuid() == os.getegid() == 0 and sys.flags.isolated and sys.dont_write_bytecode
+root = Path("/opt/linuxmailrelay365/primary-tpm-broker-candidate")
+sys.path.insert(0, str(root))
+import m365_tpm_broker_installer as I
+import m365_tpm_broker_recovery_native as N
+C, J, T = N.C, N.J, N.T
+need = T.need
+need(C.HERE == root, "broker_retirement_wrong_package")
+raw = sys.stdin.buffer.read(4097)
+request = json.loads(raw.decode("ascii"), object_pairs_hook=T.unique)
+need(len(raw) <= 4096 and raw == T.canonical(request) and
+     set(request) == {"nonce", "history_state"} and T.sha(request["nonce"]) and
+     request["history_state"] in ("rolled_back", "recovery_complete"),
+     "broker_retirement_request")
+completed_recovery = request["history_state"] == "recovery_complete"
+inspector = C.load_preview()
+primary = N.Route.load_primary()
+boot = inspector.platform()
+
+def forbidden(*args, **kwargs):
+    raise T.Refused("broker_retirement_read_only")
+
+with C.files.open_trusted_directory(I.ROOT.parent) as parent:
+    fd = os.open(I.ROOT.name, C.files.DIR_FLAGS, dir_fd=parent)
+    try:
+        anchor = C.files.directory_id(fd, 0, 0, 0o700)
+        def check_path():
+            info = os.stat(I.ROOT.name, dir_fd=parent, follow_symlinks=False)
+            need(C.files.directory_id(fd, 0, 0, 0o700) == anchor and
+                 (info.st_dev, info.st_ino) == anchor[:2],
+                 "broker_retirement_journal_changed")
+
+        with I.read_prepared(fd, check_path, installed=True, recovery=completed_recovery) as original:
+            review, pp = C.read_review(original)
+            account, policy, device, activation = C.decode_review(review)
+            state = original.read()
+            approved = state["approval"]
+            binding_raw = C.files.read_regular(fd, I.BINDING, 0, 0, 0o600, I.MAX_BINDING)
+            binding = json.loads(binding_raw.decode("ascii"), object_pairs_hook=T.unique)
+            need(binding_raw == I.binding_bytes(original, binding["maintenance"], approved) and
+                 state["id"] == review["id"] and state["plan"]["preview"] == T.digest(review),
+                 "broker_retirement_history_binding")
+            def guard(stage=None, direction=None):
+                need((stage, direction) == (None, None), "broker_retirement_read_only")
+                original.check()
+                I.verify_binding(original, binding_raw)
+                need(original.read() == state and C.read_review(original) == (review, pp) and
+                     inspector.platform() == boot and
+                     C.identity.read_primary_snapshot().approval_digest() == review["identity"],
+                     "broker_retirement_history_or_identity_changed")
+                N.verify_route_free(inspector, primary)
+                C.account.ensure_idle(account)
+                inspector.absent_install()
+
+            def sample():
+                guard()
+                maintenance = I.M.native_review(inspector, primary)
+                need(maintenance["digest"] == T.digest(maintenance["evidence"]) and
+                     maintenance["kernel_exclusion_proven"] is False and
+                     maintenance["operator_exclusion_required"] is True,
+                     "broker_retirement_maintenance_unverified")
+                return {"maintenance": maintenance["digest"], "boot": boot,
+                        "identity": review["identity"], "device": T.digest(N.D.observe_native()._asdict()),
+                        "udev": T.digest(N.V.udev_inventory())}
+
+            guard()
+            baseline = sample()
+            recovery_sha = None
+            if not completed_recovery:
+                need(state["phase"] == "rolled_back" and state["completed"] == 0 and
+                     state["pending"] is None and boot == review["boot"],
+                     "broker_retirement_same_boot_required")
+                with C.native_coordinator(review, pp, guard, inspector) as coordinator:
+                    need(coordinator.plan() == state["plan"], "broker_retirement_plan_changed")
+                    T.check_completed(state, guard, coordinator.probe)
+                    need(coordinator.plan() == state["plan"], "broker_retirement_plan_changed")
+            else:
+                with I.read_recovery_child(original) as child:
+                    saved_raw = C.files.read_regular(child.fd, J.PROPOSAL, 0, 0, 0o600, J.MAX_PROPOSAL)
+                    saved = json.loads(saved_raw.decode("ascii"), object_pairs_hook=T.unique)
+                    need(saved_raw == T.canonical(saved), "broker_retirement_proposal_noncanonical")
+                    proposal = J.validate(saved, original, approved, saved["digest"], boot)
+                    cursor = child.read()
+                    need(cursor["phase"] == "rolled_back" and cursor["completed"] == 0 and
+                         cursor["pending"] is None and cursor["id"] == review["id"] and
+                         cursor["plan"] == proposal["plan"], "broker_retirement_recovery_incomplete")
+                    target = N.D.Evidence(**proposal["binding"]["target_device"])
+                    spec = N.D.Spec(target, device.signer_uid, device.signer_gid)
+                    payloads = C.files.reviewed_payloads(C.HERE, review["sources"])
+                    def recovery_guard(stage=None, direction=None):
+                        guard(stage, direction)
+                        child.check()
+                        need(child.read() == cursor and C.files.read_regular(
+                             child.fd, J.PROPOSAL, 0, 0, 0o600, J.MAX_PROPOSAL) == saved_raw,
+                             "broker_retirement_recovery_changed")
+                    with C.files.open_candidate_files(C.HERE, review["sources"], review["id"], forbidden) as files:
+                        backend = N.NativeBackend(original, approved, saved["digest"], saved,
+                            inspector, primary, recovery_guard, files,
+                            C.account.AccountStage(account, forbidden),
+                            C.policy.PolicyStage(policy, pp, forbidden),
+                            N.D.DeviceStage(spec, forbidden),
+                            N.A.ActivationStage(activation, forbidden),
+                            payloads["udev_rule"][C.files.RULE], udev=forbidden, systemctl=forbidden)
+                        def verify_guard():
+                            recovery_guard()
+                            backend.guard(proposal, cursor, None, None)
+                        T.check_completed(cursor, verify_guard, backend.probe)
+                        verify_guard()
+                    recovery_guard()
+                    recovery_sha = T.digest(cursor)
+            need(sample() == baseline, "broker_retirement_baseline_changed")
+            guard()
+            result = {"schema": 1, "nonce": request["nonce"], "state": "restored_baseline_observed",
+                      "history_state": request["history_state"], "original_journal": T.digest(state),
+                      "recovery_journal": recovery_sha, "baseline": baseline,
+                      "stages": list(T.STAGES), "changes_applied": False}
+            sys.stdout.buffer.write(T.canonical(result))
+    finally:
+        os.close(fd)
+"""
+
+
+def invoke_restored_probe(active, previous, nonce, label, runner=subprocess.run):
+    """Execute fixed diagnostic against the verified active historical package."""
+    need(sha_value(nonce) and label in ("rolled_back", "recovery_complete"),
+         "candidate_retirement_probe_scope")
+    verified = verify(active, previous)
+    anchor = stamp(os.fstat(active))
+    def check():
+        need(stamp(os.stat(str(ROOT), follow_symlinks=False)) == stamp(os.fstat(active)) == anchor,
+             "candidate_retirement_package_changed")
+    check()
+    response = runner(["/usr/bin/python3", "-I", "-B", "-c", RESTORED_PROBE],
+                      input=canonical({"nonce": nonce, "history_state": label}),
+                      stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                      timeout=300, check=True, cwd="/",
+                      env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C"})
+    check()
+    need(verify(active, previous) == verified, "candidate_retirement_package_changed")
+    check()
+    raw = response.stdout
+    need(type(raw) is bytes and 0 < len(raw) <= 8192, "candidate_retirement_probe_size")
+    value = json.loads(raw.decode("ascii"), object_pairs_hook=unique)
+    need(raw == canonical(value), "candidate_retirement_probe_noncanonical")
+    return value
+
+
+def review_restored_baseline(fd, previous, expected, history_fd, nonce, approved,
+                             owner=0, group=0, parent_check=lambda: None,
+                             history_check=lambda: None, probe=invoke_restored_probe):
+    """Read-only prerequisite for retirement; no journal is moved or edited."""
+    need(sha_value(nonce) and sha_value(approved), "candidate_retirement_plan_required")
+    with update_pair(fd, previous, expected, history_fd, owner, group,
+                     parent_check, history_check, False, False) as (evidence, recheck):
+        plan = migration_plan(evidence)
+        history = plan["history"]
+        label = history["state"]
+        need(sha(canonical(plan)) == approved and plan["archive_copy_supported"] is True,
+             "candidate_retirement_plan_changed")
+        target = archive_name(previous, history["digest"])
+        completed = label == "recovery_complete"
+        active = os.open(ROOT.name, DIR_FLAGS, dir_fd=fd)
+        try:
+            manifest = verified_manifest(active, previous, owner, group)
+            source = archive_read_files(history_fd, HISTORY_ROOT.name, owner, group, completed)
+            def check():
+                recheck()
+                need(verified_manifest(active, previous, owner, group) == manifest and
+                     archive_read_files(history_fd, HISTORY_ROOT.name, owner, group, completed) == source and
+                     history_snapshot(history_fd, manifest, owner, group, journal_name=target) == history and
+                     archive_read_files(history_fd, target, owner, group, completed) == source and
+                     not any(n.startswith(ARCHIVE_SCRATCH) for n in os.listdir(history_fd)),
+                     "candidate_retirement_archive_or_history_changed")
+            check()
+            original_review = json.loads(source["review.json"].decode("ascii"), object_pairs_hook=unique)
+            expected_boot = original_review["boot"]
+            expected_recovery = None
+            if completed:
+                report = json.loads(source["reboot-rollback/proposal.json"].decode("ascii"),
+                                    object_pairs_hook=unique)
+                expected_boot = report["proposal"]["binding"]["current_boot"]
+                expected_recovery = sha(source["reboot-rollback/transaction.json"])
+            value = probe(active, previous, nonce, label)
+            need(type(value) is dict and set(value) == {"schema","nonce","state","history_state",
+                 "original_journal","recovery_journal","baseline","stages","changes_applied"} and
+                 type(value["schema"]) is int and value["schema"] == 1 and value["nonce"] == nonce and
+                 value["state"] == "restored_baseline_observed" and value["history_state"] == label and
+                 value["original_journal"] == sha(source["transaction.json"]) and
+                 value["recovery_journal"] == expected_recovery and
+                 value["stages"] == list(PLAN_STAGES) and value["changes_applied"] is False,
+                 "candidate_retirement_probe_receipt")
+            baseline = value["baseline"]
+            need(type(baseline) is dict and set(baseline) == {"maintenance","boot","identity","device","udev"} and
+                 all(sha_value(baseline[k]) for k in ("maintenance","identity","device","udev")) and
+                 type(expected_boot) is str and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", expected_boot) and
+                 baseline["boot"] == expected_boot and baseline["identity"] == original_review["identity"],
+                 "candidate_retirement_baseline_receipt")
+            check()
+            # The digest excludes the request nonce and binds the exact
+            # observed current boot, terminal history and verified archive.
+            reviewed = {"schema":1,"previous_manifest_sha256":previous,"manifest_sha256":expected,
+                        "migration_plan_sha256":approved,"history":history,"archive":target,
+                        "original_journal":value["original_journal"],"recovery_journal":expected_recovery,
+                        "baseline":baseline,"stages":value["stages"]}
+            return {"schema":1,"state":"candidate_restored_baseline_reviewed",
+                    "evidence":reviewed,"review_sha256":sha(canonical(reviewed)),
+                    "native_baseline_verified":True,"archive_verified":True,
+                    "source_history_retired":False,"retirement_supported":False,
+                    "kernel_exclusion_proven":False,"changes_applied":False,
+                    "future_boot_verified":False,"production_ready":False}
+        finally:
+            os.close(active)
+
+
 SWITCH_CONFIRM = "SWITCH_EXPERIMENTAL_PRIMARY_TPM_BROKER_PACKAGE"
 SWITCH_BACK_CONFIRM = "RESTORE_EXPERIMENTAL_PRIMARY_TPM_BROKER_PACKAGE"
 PACKAGE_EXCLUSION = "EXCLUDE_ALL_PRIMARY_TPM_BROKER_PACKAGE_MANAGERS"
@@ -1428,6 +1651,7 @@ def main():
     modes.add_argument("--review-update-candidate", action="store_true")
     modes.add_argument("--review-runtime-migration", action="store_true")
     modes.add_argument("--archive-runtime-history", action="store_true")
+    modes.add_argument("--review-restored-baseline", action="store_true")
     parser.add_argument("--migration-plan-sha")
     modes.add_argument("--switch-update-candidate", action="store_true")
     modes.add_argument("--review-restore-candidate", action="store_true")
@@ -1464,9 +1688,9 @@ def main():
         reverse = args.review_restore_candidate or args.restore_update_candidate
         need(switching or (args.update_review_sha is None and args.package_exclusion is None),
              "candidate_package_unexpected_switch_fields")
-        need(args.archive_runtime_history or args.migration_plan_sha is None,
+        need(args.archive_runtime_history or args.review_restored_baseline or args.migration_plan_sha is None,
              "candidate_archive_unexpected_plan")
-        need(args.stage_update_candidate or reviewing or switching or args.review_runtime_migration or args.archive_runtime_history or args.previous_manifest_sha is None,
+        need(args.stage_update_candidate or reviewing or switching or args.review_runtime_migration or args.archive_runtime_history or args.review_restored_baseline or args.previous_manifest_sha is None,
              "candidate_package_unexpected_previous_digest")
         if not (args.prepare_managed_candidate or args.apply_managed_candidate or args.rollback_managed_candidate or args.prepare_reboot_candidate or args.execute_reboot_candidate):
             need(args.maintenance_sha is None and args.maintenance_confirmation is None,
@@ -1530,6 +1754,15 @@ def main():
                 result = switch_update(fd, args.previous_manifest_sha, args.expected_manifest_sha,
                     hfd, args.update_review_sha, args.confirm, args.package_exclusion,
                     parent_check=check, history_check=hcheck, reverse=reverse)
+        elif args.review_restored_baseline:
+            need(args.confirm is None and args.nonce is not None and
+                 sha_value(args.previous_manifest_sha) and sha_value(args.expected_manifest_sha) and
+                 args.previous_manifest_sha != args.expected_manifest_sha and
+                 sha_value(args.migration_plan_sha), "candidate_retirement_plan_required")
+            with staging_parent(create=False) as (fd, check), history_parent() as (hfd, hcheck):
+                result = review_restored_baseline(fd, args.previous_manifest_sha,
+                    args.expected_manifest_sha, hfd, args.nonce, args.migration_plan_sha,
+                    parent_check=check, history_check=hcheck)
         elif args.archive_runtime_history:
             need(args.nonce is not None and sha_value(args.previous_manifest_sha) and
                  sha_value(args.expected_manifest_sha) and
