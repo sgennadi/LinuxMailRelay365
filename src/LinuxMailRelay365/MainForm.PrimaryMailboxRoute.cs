@@ -230,6 +230,39 @@ internal sealed partial class MainForm
             WriteLine("Experimental TPM Broker same-boot rollback verified by native transaction.");
             return receipt;
         }
+        async Task<string> ReviewInterruptedNewBoot()
+        {
+            Guard();
+            var current=await Discover();
+            if(!PrimaryTpmBrokerWizardPlan.CanReviewInterruptedNewBoot(current))
+                throw new InvalidOperationException("Fresh inventory does not permit interrupted new-boot review.");
+            Guard();
+            string nonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+            var expected=PrimaryTpmBrokerPackageClient.BuildInterruptedNewBootReview(nonce);
+            var result=endpoint.Username=="root"
+                ? await SshRemote.ExecuteAsync(endpoint,"bash -s",expected.Script,TimeSpan.FromMinutes(7))
+                : await SshRemote.RunRootScriptAsync(endpoint,expected.Script,TimeSpan.FromMinutes(7));
+            Guard();
+            if(result.ExitCode!=0)throw new InvalidDataException("Interrupted installation observation not verified.");
+            var observed=PrimaryTpmBrokerPackageClient.ParseInterruptedNewBootReview(result.StdOut,nonce,expected);
+            if(!observed.Contiguous)
+            {
+                WriteLine("Interrupted TPM Broker: non-contiguous native state observed. No rollback proposed.");
+                return observed.Report;
+            }
+            string nextNonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+            var target=PrimaryTpmBrokerPackageClient.BuildInterruptedNewBootReview(nextNonce,observed.ObservationSha);
+            if(target.ManifestSha!=observed.Manifest)
+                throw new InvalidDataException("Candidate package changed.");
+            var targetResult=endpoint.Username=="root"
+                ? await SshRemote.ExecuteAsync(endpoint,"bash -s",target.Script,TimeSpan.FromMinutes(7))
+                : await SshRemote.RunRootScriptAsync(endpoint,target.Script,TimeSpan.FromMinutes(7));
+            Guard();
+            if(targetResult.ExitCode!=0)throw new InvalidDataException("Independent interrupted target review not verified.");
+            string report=PrimaryTpmBrokerPackageClient.ParseInterruptedTargetReview(targetResult.StdOut,nextNonce,target,observed);
+            WriteLine("Interrupted TPM Broker target reviewed; no journal or runtime changes requested.");
+            return report;
+        }
         async Task<PrimaryTpmBrokerRebootPlan> ReviewReboot(bool prepared)
         {
             Guard();
@@ -347,7 +380,7 @@ internal sealed partial class MainForm
             endpoint.Username+"@"+endpoint.Host+":"+endpoint.Port,
             PreferredDialogSize(area,DeviceDpi,760,600),
             PreferredDialogSize(area,DeviceDpi,440,360),
-            Discover,CheckPackage,StagePackage,ReviewMaintenance,ReviewAccountIds,ReviewPrepared,PrepareCandidate,ApplyCandidate,ReviewInstalled,RollbackCandidate,ReviewReboot,PrepareRecovery,ExecuteRecovery,Guard,(ru,en,he)=>T(ru,en,he),ShowPackageUpdate);
+            Discover,CheckPackage,StagePackage,ReviewMaintenance,ReviewAccountIds,ReviewPrepared,PrepareCandidate,ApplyCandidate,ReviewInstalled,RollbackCandidate,ReviewReboot,PrepareRecovery,ExecuteRecovery,Guard,(ru,en,he)=>T(ru,en,he),ShowPackageUpdate,ReviewInterruptedNewBoot);
         dialog.ShowDialog(this);
         return Task.CompletedTask;
     }
