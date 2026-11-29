@@ -1044,6 +1044,7 @@ RESTORED_PROBE = r"""
 import json
 import os
 from pathlib import Path
+import re
 import sys
 
 assert os.geteuid() == os.getegid() == 0 and sys.flags.isolated and sys.dont_write_bytecode
@@ -1057,9 +1058,15 @@ need(C.HERE == root, "broker_retirement_wrong_package")
 raw = sys.stdin.buffer.read(4097)
 request = json.loads(raw.decode("ascii"), object_pairs_hook=T.unique)
 need(len(raw) <= 4096 and raw == T.canonical(request) and
-     set(request) == {"nonce", "history_state"} and T.sha(request["nonce"]) and
+     set(request) in ({"nonce", "history_state"}, {"nonce", "history_state", "retired_name"}) and
+     T.sha(request["nonce"]) and
      request["history_state"] in ("rolled_back", "recovery_complete"),
      "broker_retirement_request")
+journal_name = request.get("retired_name", I.ROOT.name)
+if "retired_name" in request:
+    need(type(journal_name) is str and re.fullmatch(re.escape(I.ROOT.name) +
+         r"-retired-[a-f0-9]{64}-[a-f0-9]{64}", journal_name) and
+         not os.path.lexists(str(I.ROOT)), "broker_retirement_retained_scope")
 completed_recovery = request["history_state"] == "recovery_complete"
 inspector = C.load_preview()
 primary = N.Route.load_primary()
@@ -1069,11 +1076,13 @@ def forbidden(*args, **kwargs):
     raise T.Refused("broker_retirement_read_only")
 
 with C.files.open_trusted_directory(I.ROOT.parent) as parent:
-    fd = os.open(I.ROOT.name, C.files.DIR_FLAGS, dir_fd=parent)
+    fd = os.open(journal_name, C.files.DIR_FLAGS, dir_fd=parent)
     try:
         anchor = C.files.directory_id(fd, 0, 0, 0o700)
         def check_path():
-            info = os.stat(I.ROOT.name, dir_fd=parent, follow_symlinks=False)
+            info = os.stat(journal_name, dir_fd=parent, follow_symlinks=False)
+            need(journal_name == I.ROOT.name or not os.path.lexists(str(I.ROOT)),
+                 "broker_retirement_live_history_reappeared")
             need(C.files.directory_id(fd, 0, 0, 0o700) == anchor and
                  (info.st_dev, info.st_ino) == anchor[:2],
                  "broker_retirement_journal_changed")
@@ -1168,7 +1177,7 @@ with C.files.open_trusted_directory(I.ROOT.parent) as parent:
 """
 
 
-def invoke_restored_probe(active, previous, nonce, label, runner=subprocess.run):
+def invoke_restored_probe(active, previous, nonce, label, runner=subprocess.run, *, journal_name=None):
     """Execute fixed diagnostic against the verified active historical package."""
     need(sha_value(nonce) and label in ("rolled_back", "recovery_complete"),
          "candidate_retirement_probe_scope")
@@ -1178,8 +1187,14 @@ def invoke_restored_probe(active, previous, nonce, label, runner=subprocess.run)
         need(stamp(os.stat(str(ROOT), follow_symlinks=False)) == stamp(os.fstat(active)) == anchor,
              "candidate_retirement_package_changed")
     check()
+    request = {"nonce": nonce, "history_state": label}
+    if journal_name is not None:
+        need(type(journal_name) is str and re.fullmatch(
+             re.escape(RETIRED_PREFIX + previous + "-") + r"[a-f0-9]{64}", journal_name),
+             "candidate_retirement_probe_retained_scope")
+        request["retired_name"] = journal_name
     response = runner(["/usr/bin/python3", "-I", "-B", "-c", RESTORED_PROBE],
-                      input=canonical({"nonce": nonce, "history_state": label}),
+                      input=canonical(request),
                       stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                       timeout=300, check=True, cwd="/",
                       env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C"})
@@ -1205,7 +1220,7 @@ def review_restored_baseline(fd, previous, expected, history_fd, nonce, approved
 
 
 def restored_baseline_locked(fd, previous, expected, history_fd, nonce, approved,
-                             owner, group, evidence, recheck, probe):
+                             owner, group, evidence, recheck, probe, *, source_name=None):
     """Use the caller's existing package and journal locks for native evidence."""
     plan = migration_plan(evidence)
     history = plan["history"]
@@ -1214,14 +1229,17 @@ def restored_baseline_locked(fd, previous, expected, history_fd, nonce, approved
          "candidate_retirement_plan_changed")
     target = archive_name(previous, history["digest"])
     completed = label == "recovery_complete"
+    name = HISTORY_ROOT.name if source_name is None else source_name
+    need(name in (HISTORY_ROOT.name, retired_name(previous, history["digest"])),
+         "candidate_retirement_source_scope")
     active = os.open(ROOT.name, DIR_FLAGS, dir_fd=fd)
     try:
         manifest = verified_manifest(active, previous, owner, group)
-        source = archive_read_files(history_fd, HISTORY_ROOT.name, owner, group, completed)
+        source = archive_read_files(history_fd, name, owner, group, completed)
         def check():
             recheck()
             need(verified_manifest(active, previous, owner, group) == manifest and
-                 archive_read_files(history_fd, HISTORY_ROOT.name, owner, group, completed) == source and
+                 archive_read_files(history_fd, name, owner, group, completed) == source and
                  history_snapshot(history_fd, manifest, owner, group, journal_name=target) == history and
                  archive_read_files(history_fd, target, owner, group, completed) == source and
                  not any(n.startswith(ARCHIVE_SCRATCH) for n in os.listdir(history_fd)),
@@ -1235,7 +1253,8 @@ def restored_baseline_locked(fd, previous, expected, history_fd, nonce, approved
                                 object_pairs_hook=unique)
             expected_boot = report["proposal"]["binding"]["current_boot"]
             expected_recovery = sha(source["reboot-rollback/transaction.json"])
-        value = probe(active, previous, nonce, label)
+        value = (probe(active, previous, nonce, label) if source_name is None else
+                 probe(active, previous, nonce, label, journal_name=name))
         need(type(value) is dict and set(value) == {"schema","nonce","state","history_state",
              "original_journal","recovery_journal","baseline","stages","changes_applied"} and
              type(value["schema"]) is int and value["schema"] == 1 and value["nonce"] == nonce and
@@ -1361,6 +1380,139 @@ def retire_terminal_history(fd, previous, expected, history_fd, nonce, approved,
                     "automatic_retry":False,"production_ready":False}
         finally:
             os.close(active)
+
+
+COLD_ACTIVATE_CONFIRM = "ACTIVATE_REVIEWED_COLD_PRIMARY_TPM_BROKER_PACKAGE"
+
+
+@contextmanager
+def hold_retained_history(parent, name, owner, group):
+    """Keep both root and child journal locks for a retained terminal tree."""
+    with history_locked(parent, name, owner, group) as (fd, root_check):
+        if "reboot-rollback" in os.listdir(fd):
+            with history_locked(fd, "reboot-rollback", owner, group) as (_, child_check):
+                def check():
+                    root_check()
+                    child_check()
+                yield check
+                check()
+        else:
+            yield root_check
+            root_check()
+
+
+@contextmanager
+def cold_activation_pair(fd, previous, expected, history_fd, nonce, history_sha,
+                         migration_approval, baseline_approval, owner, group,
+                         parent_check, history_check, exclusive, probe):
+    """Repeat the historical native baseline after journal retirement.
+
+    No new code is executed until a later separately reviewed install.
+    The old package, original journal and archive remain available.
+    """
+    need(all(sha_value(x) for x in (nonce, history_sha, migration_approval, baseline_approval)),
+         "candidate_cold_activation_review_required")
+    with update_pair(fd, previous, expected, history_fd, owner, group,
+                     parent_check, history_check, False, exclusive) as (current, recheck_pair):
+        need(current["history"]["state"] == "absent" and
+             not current["verifier_only_compatible"] and
+             bool(set(migration_domains(current["changed_files"])) - {"verifier"}),
+             "candidate_cold_activation_live_history_or_scope")
+        retained = retired_name(previous, history_sha)
+        archive = archive_name(previous, history_sha)
+        with hold_retained_history(history_fd, retained, owner, group) as retained_check, \
+             hold_retained_history(history_fd, archive, owner, group) as archive_check:
+            active = os.open(ROOT.name, DIR_FLAGS, dir_fd=fd)
+            try:
+                old_manifest = verified_manifest(active, previous, owner, group)
+                history = history_snapshot(history_fd, old_manifest, owner, group, journal_name=retained)
+                need(history["digest"] == history_sha and history["source_bindings_match"] is True and
+                     history["state"] in ("rolled_back", "recovery_complete"),
+                     "candidate_cold_activation_history_changed")
+                completed = history["state"] == "recovery_complete"
+                source = archive_read_files(history_fd, retained, owner, group, completed)
+                need(stamp(os.stat(retained, dir_fd=history_fd, follow_symlinks=False))[:2] !=
+                     stamp(os.stat(archive, dir_fd=history_fd, follow_symlinks=False))[:2],
+                     "candidate_cold_activation_history_alias")
+                historical = dict(current, history=history)
+
+                def recheck(swapped=False):
+                    recheck_pair(swapped)
+                    retained_check()
+                    archive_check()
+                    need(not entry_exists(history_fd, HISTORY_ROOT.name) and
+                         verified_manifest(active, previous, owner, group) == old_manifest and
+                         history_snapshot(history_fd, old_manifest, owner, group, journal_name=retained) == history and
+                         history_snapshot(history_fd, old_manifest, owner, group, journal_name=archive) == history and
+                         archive_read_files(history_fd, retained, owner, group, completed) == source and
+                         archive_read_files(history_fd, archive, owner, group, completed) == source and
+                         not any(n.startswith(ARCHIVE_SCRATCH) for n in os.listdir(history_fd)),
+                         "candidate_cold_activation_history_changed")
+
+                recheck()
+                fresh = restored_baseline_locked(fd, previous, expected, history_fd, nonce,
+                            migration_approval, owner, group, historical, recheck, probe,
+                            source_name=retained)
+                need(fresh["review_sha256"] == baseline_approval and
+                     fresh["native_baseline_verified"] is True and fresh["archive_verified"] is True,
+                     "candidate_cold_activation_baseline_changed")
+                reviewed = {"schema": 1, "previous_manifest_sha256": previous,
+                            "manifest_sha256": expected, "history": history,
+                            "migration_plan_sha256": migration_approval,
+                            "baseline_review_sha256": baseline_approval,
+                            "baseline": fresh["evidence"]["baseline"],
+                            "retired_history": retained, "archive": archive,
+                            "exchange_slot": current["exchange_slot"],
+                            "changed_files": current["changed_files"],
+                            "working_history_absent": True}
+                recheck()
+                yield reviewed, recheck
+            finally:
+                os.close(active)
+
+
+def review_cold_activation(fd, previous, expected, history_fd, nonce, history_sha,
+                           migration_approval, baseline_approval, owner=0, group=0,
+                           parent_check=lambda: None, history_check=lambda: None,
+                           probe=invoke_restored_probe):
+    with cold_activation_pair(fd, previous, expected, history_fd, nonce, history_sha,
+             migration_approval, baseline_approval, owner, group, parent_check,
+             history_check, False, probe) as (evidence, recheck):
+        recheck()
+        return {"schema":1,"state":"candidate_cold_activation_reviewed",
+                "evidence":evidence,"review_sha256":sha(canonical(evidence)),
+                "changes_applied":False,"native_baseline_verified":True,
+                "installer_executed":False,"kernel_exclusion_proven":False,
+                "production_ready":False}
+
+
+def activate_cold_package(fd, previous, expected, history_fd, nonce, history_sha,
+                          migration_approval, baseline_approval, approved,
+                          confirmation, exclusion, owner=0, group=0,
+                          parent_check=lambda: None, history_check=lambda: None,
+                          probe=invoke_restored_probe):
+    """Exchange only the cold candidate bundle. Do not install the new runtime."""
+    need(sha_value(approved) and confirmation == COLD_ACTIVATE_CONFIRM and
+         exclusion == RETIRE_EXCLUSION, "candidate_cold_activation_confirmation")
+    with cold_activation_pair(fd, previous, expected, history_fd, nonce, history_sha,
+             migration_approval, baseline_approval, owner, group, parent_check,
+             history_check, True, probe) as (evidence, recheck):
+        need(sha(canonical(evidence)) == approved, "candidate_cold_activation_review_changed")
+        recheck()
+        exchange(fd, ROOT.name, evidence["exchange_slot"])
+        os.fsync(fd)
+        recheck(True)
+        return {"schema":1,"state":"candidate_cold_package_activated",
+                "previous_manifest_sha256":previous,"manifest_sha256":expected,
+                "review_sha256":approved,"exchange_slot":evidence["exchange_slot"],
+                "identity_sha256":evidence["baseline"]["identity"],
+                "retired_history":evidence["retired_history"],"archive":evidence["archive"],
+                "active_package_changed":True,"previous_package_retained":True,
+                "history_retained":True,"working_history_absent":True,
+                "fresh_install_review_required":True,"installer_executed":False,
+                "services_changed":False,"identity_changed":False,
+                "kernel_exclusion_proven":False,"automatic_retry":False,
+                "production_ready":False}
 
 
 SWITCH_CONFIRM = "SWITCH_EXPERIMENTAL_PRIMARY_TPM_BROKER_PACKAGE"
@@ -1768,6 +1920,10 @@ def main():
     modes.add_argument("--archive-runtime-history", action="store_true")
     modes.add_argument("--review-restored-baseline", action="store_true")
     modes.add_argument("--retire-runtime-history", action="store_true")
+    modes.add_argument("--review-cold-activation", action="store_true")
+    modes.add_argument("--activate-cold-package", action="store_true")
+    parser.add_argument("--retired-history-sha")
+    parser.add_argument("--cold-review-sha")
     parser.add_argument("--baseline-review-sha")
     parser.add_argument("--retirement-exclusion")
     parser.add_argument("--migration-plan-sha")
@@ -1806,11 +1962,14 @@ def main():
         reverse = args.review_restore_candidate or args.restore_update_candidate
         need(switching or (args.update_review_sha is None and args.package_exclusion is None),
              "candidate_package_unexpected_switch_fields")
-        need(args.retire_runtime_history or (args.baseline_review_sha is None and args.retirement_exclusion is None),
+        cold = args.review_cold_activation or args.activate_cold_package
+        need(cold or args.retired_history_sha is None, "candidate_cold_unexpected_history")
+        need(args.activate_cold_package or args.cold_review_sha is None, "candidate_cold_unexpected_review")
+        need(args.retire_runtime_history or cold or (args.baseline_review_sha is None and args.retirement_exclusion is None),
              "candidate_retirement_unexpected_fields")
-        need(args.archive_runtime_history or args.review_restored_baseline or args.retire_runtime_history or args.migration_plan_sha is None,
+        need(args.archive_runtime_history or args.review_restored_baseline or args.retire_runtime_history or cold or args.migration_plan_sha is None,
              "candidate_archive_unexpected_plan")
-        need(args.stage_update_candidate or reviewing or switching or args.review_runtime_migration or args.archive_runtime_history or args.review_restored_baseline or args.retire_runtime_history or args.previous_manifest_sha is None,
+        need(args.stage_update_candidate or reviewing or switching or args.review_runtime_migration or args.archive_runtime_history or args.review_restored_baseline or args.retire_runtime_history or cold or args.previous_manifest_sha is None,
              "candidate_package_unexpected_previous_digest")
         if not (args.prepare_managed_candidate or args.apply_managed_candidate or args.rollback_managed_candidate or args.prepare_reboot_candidate or args.execute_reboot_candidate):
             need(args.maintenance_sha is None and args.maintenance_confirmation is None,
@@ -1874,6 +2033,22 @@ def main():
                 result = switch_update(fd, args.previous_manifest_sha, args.expected_manifest_sha,
                     hfd, args.update_review_sha, args.confirm, args.package_exclusion,
                     parent_check=check, history_check=hcheck, reverse=reverse)
+        elif cold:
+            need(all(sha_value(x) for x in (args.nonce,args.previous_manifest_sha,args.expected_manifest_sha,
+                 args.retired_history_sha,args.migration_plan_sha,args.baseline_review_sha)) and
+                 args.previous_manifest_sha != args.expected_manifest_sha and
+                 ((args.review_cold_activation and args.confirm is None and args.retirement_exclusion is None) or
+                  (args.activate_cold_package and sha_value(args.cold_review_sha) and
+                   args.confirm == COLD_ACTIVATE_CONFIRM and args.retirement_exclusion == RETIRE_EXCLUSION)),
+                 "candidate_cold_activation_confirmation")
+            with staging_parent(create=False) as (fd, check), history_parent() as (hfd, hcheck):
+                params = (fd,args.previous_manifest_sha,args.expected_manifest_sha,hfd,args.nonce,
+                          args.retired_history_sha,args.migration_plan_sha,args.baseline_review_sha)
+                if args.activate_cold_package:
+                    result = activate_cold_package(*params,args.cold_review_sha,args.confirm,args.retirement_exclusion,
+                        parent_check=check,history_check=hcheck)
+                else:
+                    result = review_cold_activation(*params,parent_check=check,history_check=hcheck)
         elif args.retire_runtime_history:
             need(all(sha_value(x) for x in (args.nonce, args.previous_manifest_sha,
                      args.expected_manifest_sha, args.migration_plan_sha, args.baseline_review_sha)) and
