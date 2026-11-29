@@ -514,5 +514,115 @@ class RebootReviewTests(unittest.TestCase):
                 self.assertEqual(cursor.read(), state)
 
 
+    def test_native_recovery_rebases_only_temporary_device_and_boot(self):
+        import m365_tpm_broker_recovery_backend as N
+        with self.journal.exclusive():
+            self.installed()
+            historical = C.plain(self.review)
+            report = self.recovery_report()
+            p = report["proposal"]
+            rebased = N.rebase_review(self.review, p)
+            self.assertEqual(rebased["boot"], self.new_boot)
+            self.assertEqual(rebased["device"]["baseline"], p["binding"]["target_device"])
+            self.assertEqual(self.review, historical)
+            for key in historical:
+                if key not in ("boot", "device"):
+                    self.assertEqual(rebased[key], historical[key])
+            _, _, spec, _ = C.decode_review(rebased)
+            self.assertEqual(D.DeviceStage(spec, Mock()).stage_plan(),
+                             p["plan"]["stages"][T.STAGES.index("device")])
+            changed = C.plain(p)
+            changed["binding"]["target_device"]["inode"] += 1
+            with self.assertRaises(T.Refused):
+                N.rebase_review(self.review, changed)
+            changed = C.plain(p)
+            changed["plan"]["stages"][T.STAGES.index("device")]["before"] = "f" * 64
+            with self.assertRaises(T.Refused):
+                N.rebase_review(self.review, changed)
+
+    def test_native_recovery_device_guard_tracks_reverse_cursor(self):
+        import m365_tpm_broker_recovery_backend as N
+        with self.journal.exclusive():
+            self.installed()
+            report, mock, values, before = self.executor_fixture()
+            p = report["proposal"]
+            current = D.Evidence(**p["binding"]["current_device"])
+            target = D.Evidence(**p["binding"]["target_device"])
+            state = {"schema": 1, "id": p["binding"]["id"], "plan": p["plan"],
+                     "approval": T.digest(p["plan"]), "phase": "rollback",
+                     "completed": len(T.STAGES), "pending": None, "revision": 0}
+            N.verify_device(p, state, current)
+            with self.assertRaises(T.Refused):
+                N.verify_device(p, state, target)
+            index = T.STAGES.index("device")
+            pending = dict(state, completed=index + 1, pending={
+                "name": "device", "direction": "rollback"})
+            N.verify_device(p, pending, current)
+            N.verify_device(p, pending, target)
+            for actual in (current._replace(inode=current.inode + 1),
+                           current._replace(gid=999), current._replace(boot=self.old_boot)):
+                with self.assertRaises(T.Refused):
+                    N.verify_device(p, pending, actual)
+            done = dict(state, completed=index)
+            N.verify_device(p, done, target)
+            with self.assertRaises(T.Refused):
+                N.verify_device(p, done, current)
+
+    def test_native_recovery_dispatch_reuses_all_seven_reverse_stages(self):
+        import m365_tpm_broker_recovery_backend as N
+        with self.journal.exclusive():
+            self.installed()
+            original = self.journal.read()
+            report, coordinator, values, before = self.executor_fixture()
+            p = report["proposal"]
+            coordinator.plan.return_value = {"preview": "e" * 64,
+                                               "stages": p["plan"]["stages"]}
+            lifecycle = Mock()
+            backend = N.Backend(p, coordinator, lifecycle)
+            with self.assertRaises(T.Refused):
+                backend.mutate("device", "install")
+            with self.assertRaises(T.Refused):
+                backend.mutate("device", "rollback")
+            coordinator.mutate.assert_not_called()
+            result = self.execute_recovery(report, backend)
+            self.assertEqual(result["state"], "rollback_verified_current_boot")
+            self.assertEqual(values, before)
+            self.assertEqual([call[0] for call in coordinator.mutate.call_args_list],
+                             [(name, "rollback") for name in reversed(T.STAGES)])
+            self.assertEqual(self.journal.read(), original)
+            self.assertFalse(result["production_ready"])
+            self.assertGreater(lifecycle.call_count, len(T.STAGES))
+
+    def test_native_recovery_guard_refuses_drift_and_wrong_intent(self):
+        import m365_tpm_broker_recovery_backend as N
+        with self.journal.exclusive():
+            self.installed()
+            report, coordinator, values, before = self.executor_fixture()
+            p = report["proposal"]
+            coordinator.plan.return_value = p["plan"]
+            lifecycle = Mock()
+            backend = N.Backend(p, coordinator, lifecycle)
+            state = {"schema": 1, "id": p["binding"]["id"], "plan": p["plan"],
+                     "approval": T.digest(p["plan"]), "phase": "rollback",
+                     "completed": len(T.STAGES), "pending": {
+                         "name": "activation", "direction": "rollback"}, "revision": 1}
+            backend.guard(p, state, "activation", "rollback")
+            with self.assertRaises(T.Refused):
+                backend.mutate("device", "rollback")
+            coordinator.mutate.assert_not_called()
+            self.assertIsNone(backend.state)
+            backend.guard(p, state, "activation", "rollback")
+            lifecycle.side_effect = T.Refused("maintenance_lost")
+            with self.assertRaisesRegex(T.Refused, "maintenance_lost"):
+                backend.mutate("activation", "rollback")
+            coordinator.mutate.assert_not_called()
+            self.assertIsNone(backend.state)
+            changed = C.plain(p["plan"])
+            changed["stages"][0]["before"] = "f" * 64
+            coordinator.plan.return_value = changed
+            with self.assertRaises(T.Refused):
+                N.Backend(p, coordinator, lifecycle)
+
+
 if __name__ == "__main__":
     unittest.main()
