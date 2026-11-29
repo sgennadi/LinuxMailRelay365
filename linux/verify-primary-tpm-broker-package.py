@@ -2423,6 +2423,205 @@ def interrupted_review(fd, expected, nonce, runner=subprocess.run):
             "kernel_exclusion_proven":False,"automatic_retry":False,"production_ready":False}
 
 
+INTERRUPTED_ROLLBACK_CONFIRM = "ROLLBACK_REVIEWED_INTERRUPTED_PRIMARY_TPM_BROKER"
+
+# Fixed adapter compatible with historical managed packages. The native
+# maintenance lock and existing journal's exclusive lock remain held from
+# re-observation through the last rollback commit.
+INTERRUPTED_ROLLBACK = r"""
+import json
+import os
+from pathlib import Path
+import sys
+
+if not (os.geteuid() == os.getegid() == 0 and sys.flags.isolated and sys.dont_write_bytecode):
+    raise ValueError("broker_interrupted_root_required")
+root = Path("/opt/linuxmailrelay365/primary-tpm-broker-candidate")
+sys.path.insert(0, str(root))
+import m365_tpm_broker_installer as I
+C, T, M = I.C, I.T, I.M
+need = T.need
+raw = sys.stdin.buffer.read(8193)
+request = json.loads(raw.decode("ascii"), object_pairs_hook=T.unique)
+need(C.HERE == root and len(raw) <= 8192 and type(request) is dict and
+     set(request) == {"nonce","evidence","approval","confirmation","exclusion","maintenance_confirmation"} and
+     T.sha(request["nonce"]) and T.sha(request["approval"]) and
+     raw == T.canonical(request) and
+     request["confirmation"] == "ROLLBACK_REVIEWED_INTERRUPTED_PRIMARY_TPM_BROKER" and
+     request["exclusion"] == "EXCLUDE_ALL_PRIMARY_TPM_BROKER_MANAGERS_AND_CONSUMERS" and
+     request["maintenance_confirmation"] == M.CONFIRM and
+     T.digest(request["evidence"]) == request["approval"],
+     "broker_interrupted_rollback_request")
+evidence = request["evidence"]
+maintenance = evidence["maintenance_sha256"]
+inspector = C.load_preview()
+with M.native_session(maintenance, M.CONFIRM, inspector, action="rollback") as active:
+    with I.journal(existing_lock=True) as (record, check):
+        fd = record.fd
+        artifacts = {T.LOCK, T.STATE, C.REVIEW, C.POLICY_PACKAGE, I.BINDING}
+        need(set(os.listdir(fd)) == artifacts, "broker_interrupted_artifacts")
+        state = record.read()
+        need(state is not None and state["phase"] in ("install","rollback") and
+             T.digest(state) == evidence["journal_sha256"] and
+             state["approval"] == evidence["approval"] and
+             state["id"] == evidence["transaction_id"],
+             "broker_interrupted_rollback_cursor_changed")
+        # Also enforce group and canonical bytes on the original cursor.
+        need(C.files.read_regular(fd, T.STATE, 0, 0, 0o600, T.MAX_STATE) == T.canonical(state),
+             "broker_interrupted_cursor_metadata")
+        review, pp = C.read_review(record)
+        bound = C.files.read_regular(fd, I.BINDING, 0, 0, 0o600, I.MAX_BINDING)
+        need(bound == I.binding_bytes(record, maintenance, state["approval"]) and
+             review["id"] == state["id"] and state["plan"]["preview"] == T.digest(review) and
+             review["boot"] == evidence["boot"] and review["identity"] == evidence["identity_sha256"],
+             "broker_interrupted_rollback_binding_changed")
+        original = state
+        execution = False
+        remaining = list(evidence["rollback_order"])
+
+        def guard(stage=None, direction=None):
+            need((stage, direction) == (None, None) or
+                 (execution and stage in T.STAGES and direction == "rollback"),
+                 "broker_interrupted_rollback_scope")
+            check()
+            I.verify_binding(record, bound)
+            cursor = record.read()
+            need(cursor is not None and cursor["id"] == original["id"] and
+                 cursor["plan"] == original["plan"] and cursor["approval"] == original["approval"] and
+                 (execution or cursor == original) and
+                 C.read_review(record) == (review, pp) and
+                 inspector.platform() == review["boot"] and
+                 C.identity.read_primary_snapshot().approval_digest() == review["identity"] and
+                 set(os.listdir(fd)) == artifacts,
+                 "broker_interrupted_rollback_evidence_changed")
+            active.guard(stage, direction)
+            inspector.postfix_evidence()
+            check()
+
+        guard()
+        with C.native_coordinator(review, pp, guard, inspector) as coordinator:
+            need(coordinator.plan() == original["plan"], "broker_interrupted_rollback_plan_changed")
+            def sample():
+                result = []
+                for index, item in enumerate(original["plan"]["stages"]):
+                    coordinator.global_guard()
+                    actual = T.observe(item, coordinator.probe)
+                    position = "after" if actual == item["after"] else "before"
+                    if original["pending"] is None or item["name"] != original["pending"]["name"]:
+                        need(position == ("after" if index < original["completed"] else "before"),
+                             "broker_interrupted_unexpected_stage")
+                    result.append({"name":item["name"],"position":position,"fingerprint":actual})
+                coordinator.global_guard()
+                return result
+            observed = sample()
+            effective = [item["name"] for item in observed if item["position"] == "after"]
+            pending_position = next((item["position"] for item in observed
+                if original["pending"] is not None and item["name"] == original["pending"]["name"]), None)
+            current = {"schema":1,"manifest_sha256":evidence["manifest_sha256"],
+                "journal_sha256":T.digest(original),"approval":original["approval"],
+                "review_sha256":original["plan"]["preview"],"identity_sha256":review["identity"],
+                "maintenance_sha256":maintenance,"boot":review["boot"],"transaction_id":original["id"],
+                "phase":original["phase"],"revision":original["revision"],"completed":original["completed"],
+                "pending":original["pending"],"pending_position":pending_position,"observations":observed,
+                "observed_installed":len(effective),"rollback_order":list(reversed(effective))}
+            need(current == evidence and T.digest(current) == request["approval"] and
+                 sample() == observed and coordinator.plan() == original["plan"],
+                 "broker_interrupted_rollback_review_changed")
+            initial = {item["name"]:item["fingerprint"] for item in observed}
+            def probe(stage):
+                actual = coordinator.probe(stage)
+                if record.read() == original:
+                    need(actual == initial[stage], "broker_interrupted_rollback_review_changed")
+                return actual
+
+            def mutate(stage, direction):
+                need(direction == "rollback" and remaining and stage == remaining[0],
+                     "broker_interrupted_rollback_order_changed")
+                coordinator.mutate(stage, direction)
+                remaining.pop(0)
+
+            execution = True
+            final = T.rollback(record, original["approval"], T.ROLLBACK,
+                               coordinator.global_guard, probe, mutate)
+            need(not remaining and final["phase"] == "rolled_back" and final["completed"] == 0 and
+                 final["pending"] is None and final["id"] == original["id"] and
+                 final["plan"] == original["plan"] and final["approval"] == original["approval"] and
+                 final["revision"] > original["revision"] and record.read() == final,
+                 "broker_interrupted_rollback_outcome_unverified")
+            T.check_completed(final, coordinator.global_guard, coordinator.probe)
+            guard()
+        need(C.files.read_regular(fd, T.STATE, 0, 0, 0o600, T.MAX_STATE) == T.canonical(final),
+             "broker_interrupted_rollback_final_metadata")
+        guard()
+        result = {"schema":1,"nonce":request["nonce"],"state":"interrupted_install_rolled_back",
+                  "review_sha256":request["approval"],"previous_journal":T.digest(original),
+                  "journal":final,"identity":review["identity"],"boot":review["boot"],
+                  "restored_order":evidence["rollback_order"],"native_baseline_verified":True,
+                  "automatic_retry":False,"production_ready":False}
+sys.stdout.buffer.write(T.canonical(result))
+"""
+
+
+def interrupted_rollback_receipt(value, evidence, approved, nonce):
+    need(type(value) is dict and set(value) == {"schema","nonce","state","review_sha256",
+         "previous_journal","journal","identity","boot","restored_order","native_baseline_verified",
+         "automatic_retry","production_ready"} and type(value["schema"]) is int and
+         value["schema"] == 1 and value["nonce"] == nonce and
+         value["state"] == "interrupted_install_rolled_back" and
+         value["review_sha256"] == approved and value["previous_journal"] == evidence["journal_sha256"] and
+         value["identity"] == evidence["identity_sha256"] and value["boot"] == evidence["boot"] and
+         value["restored_order"] == evidence["rollback_order"] and
+         value["native_baseline_verified"] is True and value["automatic_retry"] is False and
+         value["production_ready"] is False, "candidate_interrupted_rollback_receipt")
+    final = value["journal"]
+    need(type(final) is dict, "candidate_interrupted_rollback_final")
+    history_cursor(final, evidence["transaction_id"])
+    need(final["phase"] == "rolled_back" and final["completed"] == 0 and
+         final["approval"] == evidence["approval"] and final["plan"]["preview"] == evidence["review_sha256"] and
+         final["revision"] > evidence["revision"] and sha(canonical(final)) != evidence["journal_sha256"],
+         "candidate_interrupted_rollback_final")
+    return sha(canonical(final))
+
+
+def rollback_interrupted(fd, expected, nonce, approved, confirmation, exclusion,
+                         maintenance_confirmation, runner=subprocess.run):
+    """Explicit rollback only, no resume-install path or automatic retry."""
+    need(all(sha_value(x) for x in (expected,nonce,approved)) and
+         confirmation == INTERRUPTED_ROLLBACK_CONFIRM and exclusion == RETIRE_EXCLUSION and
+         maintenance_confirmation == MAINTENANCE_CONFIRM, "candidate_interrupted_rollback_confirmation")
+    fresh = interrupted_review(fd, expected, nonce, runner)
+    evidence = fresh["evidence"]
+    need(fresh["review_sha256"] == approved and sha(canonical(evidence)) == approved,
+         "candidate_interrupted_rollback_review_changed")
+    verified = verify(fd, expected)
+    anchor = stamp(os.fstat(fd))
+    def check():
+        need(stamp(os.stat(str(ROOT), follow_symlinks=False)) == stamp(os.fstat(fd)) == anchor,
+             "candidate_interrupted_package_changed")
+    check()
+    request = {"nonce":nonce,"evidence":evidence,"approval":approved,"confirmation":confirmation,
+               "exclusion":exclusion,"maintenance_confirmation":maintenance_confirmation}
+    response = runner(["/usr/bin/python3","-I","-B","-c",INTERRUPTED_ROLLBACK],
+                      input=canonical(request), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                      timeout=600, check=True, cwd="/",
+                      env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C"})
+    check()
+    need(verify(fd, expected) == verified, "candidate_interrupted_package_changed")
+    check()
+    raw = response.stdout
+    need(type(raw) is bytes and 0 < len(raw) <= 8192, "candidate_interrupted_rollback_receipt_size")
+    value = json.loads(raw.decode("ascii"), object_pairs_hook=unique)
+    need(raw == canonical(value), "candidate_interrupted_rollback_noncanonical")
+    final_sha = interrupted_rollback_receipt(value, evidence, approved, nonce)
+    return {"schema":1,"nonce":nonce,"manifest_sha256":expected,
+            "state":"candidate_interrupted_install_rolled_back","review_sha256":approved,
+            "previous_journal_sha256":evidence["journal_sha256"],"journal_sha256":final_sha,
+            "identity_sha256":evidence["identity_sha256"],"restored_order":evidence["rollback_order"],
+            "native_baseline_verified":True,"journal_written":True,"runtime_restored":True,
+            "resume_supported":False,"kernel_exclusion_proven":False,
+            "automatic_retry":False,"production_ready":False}
+
+
 def installed_review(fd, expected, nonce, runner=subprocess.run):
     return prepared_review(fd, expected, nonce, runner, installed=True)
 
@@ -2621,6 +2820,8 @@ def main():
     modes.add_argument("--apply-managed-candidate", action="store_true")
     modes.add_argument("--inspect-installed-candidate", action="store_true")
     modes.add_argument("--review-interrupted-candidate", action="store_true")
+    modes.add_argument("--rollback-interrupted-candidate", action="store_true")
+    parser.add_argument("--interrupted-review-sha")
     modes.add_argument("--review-reboot-candidate", action="store_true")
     modes.add_argument("--prepare-reboot-candidate", action="store_true")
     modes.add_argument("--execute-reboot-candidate", action="store_true")
@@ -2657,7 +2858,9 @@ def main():
              "candidate_reverse_migration_scope")
         need(cold or cold_installing or reverse_migration or args.retired_history_sha is None, "candidate_cold_unexpected_history")
         need(args.activate_cold_package or args.restore_cold_package or args.cold_review_sha is None, "candidate_cold_unexpected_review")
-        need(args.retire_runtime_history or cold or cold_installing or args.retirement_exclusion is None,
+        need(args.rollback_interrupted_candidate or args.interrupted_review_sha is None,
+             "candidate_interrupted_unexpected_review")
+        need(args.retire_runtime_history or cold or cold_installing or args.rollback_interrupted_candidate or args.retirement_exclusion is None,
              "candidate_retirement_unexpected_exclusion")
         need(args.retire_runtime_history or cold or args.baseline_review_sha is None,
              "candidate_retirement_unexpected_fields")
@@ -2665,7 +2868,7 @@ def main():
              "candidate_archive_unexpected_plan")
         need(args.stage_update_candidate or reviewing or switching or args.review_runtime_migration or args.archive_runtime_history or args.review_restored_baseline or args.retire_runtime_history or cold or cold_installing or args.previous_manifest_sha is None,
              "candidate_package_unexpected_previous_digest")
-        if not (cold_installing or args.prepare_managed_candidate or args.apply_managed_candidate or args.rollback_managed_candidate or args.prepare_reboot_candidate or args.execute_reboot_candidate):
+        if not (args.rollback_interrupted_candidate or cold_installing or args.prepare_managed_candidate or args.apply_managed_candidate or args.rollback_managed_candidate or args.prepare_reboot_candidate or args.execute_reboot_candidate):
             need(args.maintenance_sha is None and args.maintenance_confirmation is None,
                  "candidate_package_unexpected_maintenance_fields")
         need(args.prepare_managed_candidate or args.prepare_cold_install or args.prepare_cold_reinstall or args.selected_id is None,
@@ -2696,6 +2899,25 @@ def main():
                     args.maintenance_confirmation,args.retirement_exclusion,selected=args.selected_id,
                     approval=args.approval_sha,parent_check=check,history_check=hcheck,
                     restoring=reinstalling,newer_history_sha=args.newer_history_sha)
+        elif args.rollback_interrupted_candidate:
+            need(args.maintenance_sha is None and all(sha_value(x) for x in (args.nonce,
+                 args.expected_manifest_sha,args.interrupted_review_sha)) and
+                 args.confirm == INTERRUPTED_ROLLBACK_CONFIRM and args.retirement_exclusion == RETIRE_EXCLUSION and
+                 args.maintenance_confirmation == MAINTENANCE_CONFIRM,
+                 "candidate_interrupted_rollback_confirmation")
+            with staging_parent(create=False) as (parent, check):
+                fcntl.flock(parent, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    check()
+                    fd = os.open(ROOT.name, DIR_FLAGS, dir_fd=parent)
+                    try:
+                        result = rollback_interrupted(fd,args.expected_manifest_sha,args.nonce,
+                            args.interrupted_review_sha,args.confirm,args.retirement_exclusion,args.maintenance_confirmation)
+                        check()
+                    finally:
+                        os.close(fd)
+                finally:
+                    fcntl.flock(parent, fcntl.LOCK_UN)
         elif args.review_interrupted_candidate:
             need(args.confirm is None and sha_value(args.nonce), "candidate_interrupted_review_scope")
             with staging_parent(create=False) as (parent, check):
