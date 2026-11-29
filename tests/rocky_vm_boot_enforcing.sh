@@ -401,7 +401,9 @@ ROCKY10_DATA_CONTEXT
             esac
             case "${LMR365_KVM_TPM_BROKER_MANAGED_INSTALL_ACCEPTANCE:-false}" in
                 true)
-                    test "${LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE:-false}" = false
+                    if test "${LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE:-false}" = true; then
+                        test "${LMR365_KVM_TPM_BROKER_RECOVERY_ACCEPTANCE:-false}" = true
+                    fi
                     test "${LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE:-false}" = false
                     ;;
                 false) ;;
@@ -420,7 +422,7 @@ sudo install -o root -g root -m 0644 /home/ci/99-lmr365-primary-tpm-broker.rules
 sudo restorecon -R "$root"
 sudo env LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE="$1" LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE="$2" LMR365_KVM_TPM_BROKER_RECOVERY_ACCEPTANCE="$3" LMR365_KVM_TPM_BROKER_MANAGED_INSTALL_ACCEPTANCE="$4" GITHUB_ACTIONS=true LMR365_KVM_TPM_BROKER_INSTALL_ACCEPTANCE=true timeout 1200 python3 -I -B "$root/rocky_vm_primary_tpm_pipe.py"
 BROKER_INSTALL
-            if test "${LMR365_KVM_TPM_BROKER_MANAGED_INSTALL_ACCEPTANCE:-false}" = true; then
+            if test "${LMR365_KVM_TPM_BROKER_MANAGED_INSTALL_ACCEPTANCE:-false}" = true && test "${LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE:-false}" = false; then
                 for expected in \
                     'LMR365_BROKER_MANAGED_FOREIGN_TPM=refused' \
                     'LMR365_BROKER_MANAGED_CONCURRENT=refused' \
@@ -446,14 +448,33 @@ BROKER_INSTALL
                     grep -Fxq "$expected" "$work/tpm-broker-install"
                 done
             elif test "${LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE:-false}" = true; then
-                for expected in \
-                    'LMR365_BROKER_INSTALL_REVIEW=verified' \
-                    'LMR365_BROKER_INSTALL_APPLY=all_seven_native_stages' \
-                    'LMR365_BROKER_INSTALL_PS256=verified_startup' \
-                    'LMR365_BROKER_INSTALL_RESTART=new_verified_invocation' \
-                    'LMR365_BROKER_REBOOT_PREPARED=installed_durable_journal'; do
-                    grep -Fxq "$expected" "$work/tpm-broker-install"
-                done
+                if test "${LMR365_KVM_TPM_BROKER_MANAGED_INSTALL_ACCEPTANCE:-false}" = true; then
+                    for expected in \
+                        'LMR365_BROKER_MANAGED_FOREIGN_TPM=refused' \
+                        'LMR365_BROKER_MANAGED_CONCURRENT=refused' \
+                        'LMR365_BROKER_MANAGED_PACKAGE=verified_fixed_path' \
+                        'LMR365_BROKER_MANAGED_IDS=native_candidates' \
+                        'LMR365_BROKER_MANAGED_PREPARE_WRAPPER=verified' \
+                        'LMR365_BROKER_MANAGED_PREPARED_REVIEW=seven_native_baselines_verified' \
+                        'LMR365_BROKER_MANAGED_WRONG_APPROVAL=refused' \
+                        'LMR365_BROKER_MANAGED_APPLY=all_seven_native_stages' \
+                        'LMR365_BROKER_MANAGED_APPLY_WRAPPER=verified' \
+                        'LMR365_BROKER_MANAGED_PS256=verified_startup' \
+                        'LMR365_BROKER_MANAGED_REPEAT_APPLY=refused' \
+                        'LMR365_BROKER_MANAGED_REBOOT=installed_fixed_package' \
+                        'LMR365_BROKER_REBOOT_PREPARED=installed_durable_journal'; do
+                        grep -Fxq "$expected" "$work/tpm-broker-install"
+                    done
+                else
+                    for expected in \
+                        'LMR365_BROKER_INSTALL_REVIEW=verified' \
+                        'LMR365_BROKER_INSTALL_APPLY=all_seven_native_stages' \
+                        'LMR365_BROKER_INSTALL_PS256=verified_startup' \
+                        'LMR365_BROKER_INSTALL_RESTART=new_verified_invocation' \
+                        'LMR365_BROKER_REBOOT_PREPARED=installed_durable_journal'; do
+                        grep -Fxq "$expected" "$work/tpm-broker-install"
+                    done
+                fi
                 old_boot="$(ssh "${ssh_opts[@]}" ci@127.0.0.1 'cat /proc/sys/kernel/random/boot_id')"
                 [[ "$old_boot" =~ ^[0-9a-f-]{36}$ ]]
                 ssh "${ssh_opts[@]}" ci@127.0.0.1 'sudo systemctl reboot' >/dev/null 2>&1 || true
@@ -470,7 +491,7 @@ BROKER_INSTALL
                 test "$rebooted" = yes || { echo LMR365_BROKER_REBOOT_TIMEOUT; exit 1; }
                 # No manual start/restart or udev trigger after boot.
                 ssh "${ssh_opts[@]}" ci@127.0.0.1 \
-                    'state=$(sudo timeout 180 systemctl is-system-running --wait || true); case "$state" in running|degraded) ;; *) exit 1;; esac; sudo env GITHUB_ACTIONS=true LMR365_KVM_TPM_BROKER_INSTALL_ACCEPTANCE=true LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE=true timeout 300 python3 -I -B /usr/local/libexec/lmr365-kvm-vtpm/rocky_vm_primary_broker_reboot.py --verify-reboot' | tee "$work/tpm-broker-reboot"
+                    'state=$(sudo timeout 180 systemctl is-system-running --wait || true); case "$state" in running|degraded) ;; *) exit 1;; esac; sudo env GITHUB_ACTIONS=true LMR365_KVM_TPM_BROKER_INSTALL_ACCEPTANCE=true LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE=true LMR365_KVM_TPM_BROKER_MANAGED_INSTALL_ACCEPTANCE='"${LMR365_KVM_TPM_BROKER_MANAGED_INSTALL_ACCEPTANCE:-false}"' timeout 300 python3 -I -B /usr/local/libexec/lmr365-kvm-vtpm/rocky_vm_primary_broker_reboot.py --verify-reboot' | tee "$work/tpm-broker-reboot"
                 for expected in \
                     'LMR365_BROKER_REBOOT_BOOT=changed' \
                     'LMR365_BROKER_REBOOT_AUTOSTART=current_boot_ps256' \
@@ -485,17 +506,26 @@ BROKER_INSTALL
                 if test "${LMR365_KVM_TPM_BROKER_RECOVERY_ACCEPTANCE:-false}" = true; then
                     grep -Fxq 'LMR365_BROKER_RECOVERY_BASELINE_RULE=explicit_fixture_only' "$work/tpm-broker-install"
                     ssh "${ssh_opts[@]}" ci@127.0.0.1 \
-                        'sudo env GITHUB_ACTIONS=true LMR365_KVM_TPM_BROKER_INSTALL_ACCEPTANCE=true LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE=true LMR365_KVM_TPM_BROKER_RECOVERY_ACCEPTANCE=true timeout 1500 python3 -I -B /usr/local/libexec/lmr365-kvm-vtpm/rocky_vm_primary_broker_recovery.py --rollback' | tee "$work/tpm-broker-recovery"
+                        'sudo env GITHUB_ACTIONS=true LMR365_KVM_TPM_BROKER_INSTALL_ACCEPTANCE=true LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE=true LMR365_KVM_TPM_BROKER_RECOVERY_ACCEPTANCE=true LMR365_KVM_TPM_BROKER_MANAGED_INSTALL_ACCEPTANCE='"${LMR365_KVM_TPM_BROKER_MANAGED_INSTALL_ACCEPTANCE:-false}"' timeout 2400 python3 -I -B /usr/local/libexec/lmr365-kvm-vtpm/rocky_vm_primary_broker_recovery.py --rollback' | tee "$work/tpm-broker-recovery"
                     for expected in \
                         'LMR365_BROKER_RECOVERY_REVIEW=separate_native_target' \
                         'LMR365_BROKER_RECOVERY_PREPARE=durable_reverse_journal' \
                         'LMR365_BROKER_RECOVERY_EXECUTE=all_seven_native_stages' \
                         'LMR365_BROKER_RECOVERY_CURRENT_DAC=exact_reviewed_node' \
-                        'LMR365_BROKER_RECOVERY_IDEMPOTENT=verified' \
                         'LMR365_BROKER_RECOVERY_HISTORY=unchanged' \
                         'LMR365_BROKER_RECOVERY_PREPARED_THIRD_BOOT=durable_receipt'; do
                         grep -Fxq "$expected" "$work/tpm-broker-recovery"
                     done
+                    if test "${LMR365_KVM_TPM_BROKER_MANAGED_INSTALL_ACCEPTANCE:-false}" = true; then
+                        for expected in \
+                            'LMR365_BROKER_MANAGED_RECOVERY_PREPARED_REVIEW=verified' \
+                            'LMR365_BROKER_MANAGED_RECOVERY_REPEAT=refused' \
+                            'LMR365_BROKER_MANAGED_RECOVERY_WRONG_DIGEST=refused'; do
+                            grep -Fxq "$expected" "$work/tpm-broker-recovery"
+                        done
+                    else
+                        grep -Fxq 'LMR365_BROKER_RECOVERY_IDEMPOTENT=verified' "$work/tpm-broker-recovery"
+                    fi
                     second_boot="$new_boot"
                     test "$(ssh "${ssh_opts[@]}" ci@127.0.0.1 'cat /proc/sys/kernel/random/boot_id')" = "$second_boot"
                     ssh "${ssh_opts[@]}" ci@127.0.0.1 'sudo systemctl reboot' >/dev/null 2>&1 || true
@@ -512,7 +542,7 @@ BROKER_INSTALL
                     test "$third_boot_verified" = yes || { echo LMR365_BROKER_RECOVERY_THIRD_BOOT_TIMEOUT; exit 1; }
                     # No post-rollback device permission repair or service start.
                     ssh "${ssh_opts[@]}" ci@127.0.0.1 \
-                        'state=$(sudo timeout 180 systemctl is-system-running --wait || true); case "$state" in running|degraded) ;; *) exit 1;; esac; sudo env GITHUB_ACTIONS=true LMR365_KVM_TPM_BROKER_INSTALL_ACCEPTANCE=true LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE=true LMR365_KVM_TPM_BROKER_RECOVERY_ACCEPTANCE=true timeout 300 python3 -I -B /usr/local/libexec/lmr365-kvm-vtpm/rocky_vm_primary_broker_recovery.py --verify-third-boot' | tee "$work/tpm-broker-recovery-third"
+                        'state=$(sudo timeout 180 systemctl is-system-running --wait || true); case "$state" in running|degraded) ;; *) exit 1;; esac; sudo env GITHUB_ACTIONS=true LMR365_KVM_TPM_BROKER_INSTALL_ACCEPTANCE=true LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE=true LMR365_KVM_TPM_BROKER_RECOVERY_ACCEPTANCE=true LMR365_KVM_TPM_BROKER_MANAGED_INSTALL_ACCEPTANCE='"${LMR365_KVM_TPM_BROKER_MANAGED_INSTALL_ACCEPTANCE:-false}"' timeout 300 python3 -I -B /usr/local/libexec/lmr365-kvm-vtpm/rocky_vm_primary_broker_recovery.py --verify-third-boot' | tee "$work/tpm-broker-recovery-third"
                     for expected in \
                         'LMR365_BROKER_RECOVERY_THIRD_BOOT=changed' \
                         'LMR365_BROKER_RECOVERY_FUTURE_DAC=fixture_rule_verified' \
