@@ -385,6 +385,11 @@ ROCKY10_DATA_CONTEXT
                 true|false) ;;
                 *) exit 1 ;;
             esac
+            case "${LMR365_KVM_TPM_BROKER_REBOOT_ROLLBACK_ACCEPTANCE:-false}" in
+                true) test "${LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE:-false}" = true ;;
+                false) ;;
+                *) exit 1 ;;
+            esac
             case "${LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE:-false}" in
                 true|false) ;;
                 *) exit 1 ;;
@@ -430,8 +435,19 @@ BROKER_INSTALL
                 done
                 test "$rebooted" = yes || { echo LMR365_BROKER_REBOOT_TIMEOUT; exit 1; }
                 # No manual start/restart or udev trigger after boot.
+                # Only the separate rollback fixture may subsequently mutate.
+                reboot_action=--verify-reboot
+                if test "${LMR365_KVM_TPM_BROKER_REBOOT_ROLLBACK_ACCEPTANCE:-false}" = true; then
+                    reboot_action=--verify-and-rollback
+                fi
                 ssh "${ssh_opts[@]}" ci@127.0.0.1 \
-                    'state=$(sudo timeout 180 systemctl is-system-running --wait || true); case "$state" in running|degraded) ;; *) exit 1;; esac; sudo env GITHUB_ACTIONS=true LMR365_KVM_TPM_BROKER_INSTALL_ACCEPTANCE=true LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE=true timeout 300 python3 -I -B /usr/local/libexec/lmr365-kvm-vtpm/rocky_vm_primary_broker_reboot.py --verify-reboot' | tee "$work/tpm-broker-reboot"
+                    "bash -s -- $reboot_action" <<'BROKER_REBOOT' | tee "$work/tpm-broker-reboot"
+set -Eeuo pipefail
+state=$(sudo timeout 180 systemctl is-system-running --wait || true)
+case "$state" in running|degraded) ;; *) exit 1;; esac
+case "$1" in --verify-reboot|--verify-and-rollback) ;; *) exit 1;; esac
+sudo env GITHUB_ACTIONS=true LMR365_KVM_TPM_BROKER_INSTALL_ACCEPTANCE=true LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE=true timeout 900 python3 -I -B /usr/local/libexec/lmr365-kvm-vtpm/rocky_vm_primary_broker_reboot.py "$1"
+BROKER_REBOOT
                 for expected in \
                     'LMR365_BROKER_REBOOT_BOOT=changed' \
                     'LMR365_BROKER_REBOOT_AUTOSTART=current_boot_ps256' \
@@ -443,6 +459,17 @@ BROKER_INSTALL
                     'LMR365_BROKER_REBOOT_PHYSICAL_TPM_TESTED=no'; do
                     grep -Fxq "$expected" "$work/tpm-broker-reboot"
                 done
+                if test "${LMR365_KVM_TPM_BROKER_REBOOT_ROLLBACK_ACCEPTANCE:-false}" = true; then
+                    for expected in \
+                        'LMR365_BROKER_REBOOT_ROLLBACK_PLAN=separate_current_boot_approval' \
+                        'LMR365_BROKER_REBOOT_ROLLBACK=all_seven_native_stages' \
+                        'LMR365_BROKER_REBOOT_ROLLBACK_BASELINE=verified_current_boot' \
+                        'LMR365_BROKER_REBOOT_ROLLBACK_HISTORY=unchanged' \
+                        'LMR365_BROKER_REBOOT_ROLLBACK_REPEAT=no_mutation' \
+                        'LMR365_BROKER_REBOOT_FUTURE_DAC_TESTED=no'; do
+                        grep -Fxq "$expected" "$work/tpm-broker-reboot"
+                    done
+                fi
                 echo LMR365_BROKER_REBOOT_GUEST=discard_after_acceptance
             else
                 for expected in \
