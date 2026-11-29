@@ -114,5 +114,24 @@ class ManagedCommandTests(unittest.TestCase):
                 P.recovery_prepare_request(json.dumps(bad).encode())
 
 
+    def test_recovery_execute_has_distinct_confirmation_and_initial_cursor(self):
+        good={"version":1,"nonce":"a"*64,"maintenance":"b"*64,"install_approval":"c"*64,
+              "install_journal":"d"*64,"target_review":"e"*64,"proposal":"f"*64,
+              "initial_recovery_journal":"1"*64,"confirmation":P.RECOVERY_EXECUTE,
+              "maintenance_confirmation":P.MAINTENANCE}
+        self.assertEqual(P.recovery_prepare_request(json.dumps(good).encode(), execute=True),good)
+        for bad in (dict(good,confirmation=P.RECOVERY_PREPARE),
+                    dict(good,initial_recovery_journal=good["install_journal"]),
+                    dict(good,initial_recovery_journal=None),dict(good,action="resume")):
+            with self.assertRaises(ValueError):
+                P.recovery_prepare_request(json.dumps(bad).encode(), execute=True)
+        missing=dict(good)
+        del missing["initial_recovery_journal"]
+        with self.assertRaises(ValueError):
+            P.recovery_prepare_request(json.dumps(missing).encode(),execute=True)
+        with self.assertRaises(ValueError):
+            P.recovery_prepare_request(json.dumps(good).encode())
+
+
 if __name__ == "__main__":
     unittest.main()
