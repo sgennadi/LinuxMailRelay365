@@ -528,5 +528,95 @@ class CandidatePackageTests(unittest.TestCase):
             self.assertEqual(invoke.call_count,before+1)
 
 
+    def test_update_stages_versioned_sibling_without_touching_active_package(self):
+        with tempfile.TemporaryDirectory() as d:
+            parent=Path(d)
+            parent.chmod(0o755)
+            fd=os.open(d,V.DIR_FLAGS)
+            try:
+                payload=B.payloads(ROOT/"linux")
+                previous=V.sha(V.canonical(V.make_manifest(payload)))
+                V.stage(fd,payload,previous,os.getuid(),os.getgid())
+                active=parent/V.ROOT.name
+                before=V.stamp(active.stat())
+                changed=dict(payload)
+                changed["manage-primary-tpm-broker-candidate.py"]+=b"\n# update fixture\n"
+                expected=V.sha(V.canonical(V.make_manifest(changed)))
+                pending=parent/(V.UPDATE_PREFIX+expected)
+                with self.assertRaisesRegex(ValueError,"manifest_digest"):
+                    V.stage(fd,changed,expected,os.getuid(),os.getgid(),previous="0"*64)
+                self.assertFalse(pending.exists())
+                first=V.stage(fd,changed,expected,os.getuid(),os.getgid(),previous=previous)
+                self.assertEqual(first["state"],"candidate_update_staged")
+                self.assertEqual(first["previous_manifest_sha256"],previous)
+                self.assertTrue(first["package_files_written"])
+                for key in ("active_package_changed","journals_changed","services_changed",
+                            "installer_executed","activation_supported","publisher_verified","production_ready"):
+                    self.assertIs(first[key],False)
+                self.assertEqual(V.stamp(active.stat()),before)
+                self.assertEqual(self.verify(active,previous)["manifest_sha256"],previous)
+                self.assertEqual(self.verify(pending,expected)["manifest_sha256"],expected)
+                pending_stamp=V.stamp(pending.stat())
+                again=V.stage(fd,changed,expected,os.getuid(),os.getgid(),previous=previous)
+                self.assertEqual(again["state"],"candidate_update_already_present")
+                self.assertFalse(again["package_files_written"])
+                self.assertEqual(V.stamp(pending.stat()),pending_stamp)
+                self.assertEqual(set(os.listdir(d)),{active.name,pending.name})
+                with self.assertRaisesRegex(ValueError,"previous_digest_required"):
+                    V.stage(fd,changed,expected,os.getuid(),os.getgid(),previous=expected)
+            finally:
+                os.close(fd)
+
+    def test_update_refuses_untrusted_active_or_pending_and_interrupted_scratch(self):
+        with tempfile.TemporaryDirectory() as d:
+            parent=Path(d)
+            parent.chmod(0o755)
+            fd=os.open(d,V.DIR_FLAGS)
+            try:
+                data=B.payloads(ROOT/"linux")
+                old=V.sha(V.canonical(V.make_manifest(data)))
+                changed=dict(data)
+                changed[V.FILES[0]]+=b"\n# another version"
+                new=V.sha(V.canonical(V.make_manifest(changed)))
+                def stage_update():
+                    return V.stage(fd,changed,new,os.getuid(),os.getgid(),previous=old)
+                with self.assertRaises(FileNotFoundError):
+                    stage_update()
+                self.assertEqual(os.listdir(d),[])
+                V.stage(fd,data,old,os.getuid(),os.getgid())
+                pending=parent/(V.UPDATE_PREFIX+new)
+                pending.symlink_to(parent/V.ROOT.name)
+                with self.assertRaises(OSError):
+                    stage_update()
+                self.assertTrue(pending.is_symlink())
+                pending.unlink()
+                orphan=parent/(V.STAGE_PREFIX+"fixture")
+                orphan.mkdir()
+                with self.assertRaisesRegex(ValueError,"interrupted_review_required"):
+                    stage_update()
+                self.assertFalse(pending.exists())
+                orphan.rmdir()
+                active=parent/V.ROOT.name
+                (active/V.FILES[0]).write_bytes(b"tampered")
+                with self.assertRaisesRegex(ValueError,"payload_digest"):
+                    stage_update()
+                self.assertFalse(pending.exists())
+                self.assertEqual((active/V.FILES[0]).read_bytes(),b"tampered")
+            finally:
+                os.close(fd)
+
+    def test_update_cli_requires_explicit_confirmation_and_trusted_previous_digest(self):
+        base=["verify","--expected-manifest-sha","a"*64,"--nonce","b"*64,
+              "--stage-update-candidate"]
+        with patch.object(V,"staging_parent",side_effect=AssertionError), \
+             contextlib.redirect_stderr(io.StringIO()):
+            for extra in ([],["--confirm",V.UPDATE_CONFIRM],
+                          ["--confirm",V.STAGE_CONFIRM,"--previous-manifest-sha","c"*64],
+                          ["--confirm",V.UPDATE_CONFIRM,"--previous-manifest-sha","a"*64],
+                          ["--confirm",V.UPDATE_CONFIRM,"--previous-manifest-sha","bad"]):
+                with patch.object(sys,"argv",base+extra):
+                    self.assertEqual(V.main(),1)
+
+
 if __name__=="__main__":
     unittest.main()
