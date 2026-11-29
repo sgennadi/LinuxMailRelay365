@@ -62,7 +62,7 @@ class Cursor:
 
 
 def execute(original, install_approval, proposal_approval, confirmation, boot,
-            fresh_proposal, backend):
+            fresh_proposal, backend, expected_initial=None):
     """Run an explicitly approved reverse plan using a guarded backend.
 
     Required backend methods:
@@ -83,10 +83,17 @@ def execute(original, install_approval, proposal_approval, confirmation, boot,
     need(confirmation == EXECUTE and callable(boot) and callable(fresh_proposal) and
          all(callable(getattr(backend, name, None)) for name in ("guard", "probe", "mutate")),
          "broker_recovery_execution_not_confirmed")
+    need(expected_initial is None or T.sha(expected_initial),
+         "broker_recovery_execution_initial_approval_invalid")
     with J.open_recovery(original, install_approval, proposal_approval, boot) as recovery:
         report, state = recovery.read()
         need(report is not None and state is not None,
              "broker_recovery_execution_not_prepared")
+        if expected_initial is not None:
+            need(state["phase"] == "rollback" and state["completed"] == len(T.STAGES) and
+                 state["pending"] is None and state["revision"] == 0 and
+                 T.digest(state) == expected_initial,
+                 "broker_recovery_execution_initial_cursor_changed")
         cursor = Cursor(recovery, report)
         proposal = report["proposal"]
         plan = proposal["plan"]
@@ -135,6 +142,8 @@ def execute(original, install_approval, proposal_approval, confirmation, boot,
             guard()
             T.check_completed(cursor.read(), guard, probe)
         initial = cursor.read()
+        need(expected_initial is None or T.digest(initial) == expected_initial,
+             "broker_recovery_execution_initial_cursor_changed")
         final = T.rollback(cursor, approval, T.ROLLBACK, guard, probe, mutate)
         need(final["phase"] == "rolled_back" and final["completed"] == 0 and
              final["pending"] is None and cursor.read() == final,
