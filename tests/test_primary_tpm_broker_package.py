@@ -2918,5 +2918,86 @@ class CandidatePackageTests(unittest.TestCase):
             self.assertEqual(V.archive_read_files(x.hfd,V.HISTORY_ROOT.name,x.owner,x.group,False),r.source)
 
 
+    def test_interrupted_execute_compiles_fixed_native_bridge_and_checks_receipt(self):
+        compile(V.NEW_BOOT_INTERRUPTED_NATIVE,"<locked-native-observation>","exec")
+        compile(V.NEW_BOOT_INTERRUPTED_PROBE,"<new-boot-probe>","exec")
+        compile(V.INTERRUPTED_RECOVERY_NATIVE_EXECUTE,"<native-interrupted-execute>","exec")
+        for count in (0,3,len(V.PLAN_STAGES)):
+            with self.subTest(count=count),self.archive_fixture() as x:
+                r=self.interrupted_recovery_fixture(x,count)
+                prepared=r.prepare()
+                receipt=V.review_prepared_interrupted_recovery(r.active,x.old,x.hfd,r.nonce,
+                    prepared["proposal_sha256"],prepared["recovery_journal_sha256"],
+                    x.owner,x.group,probe=r.probe)
+                evidence=receipt["evidence"]
+                approved=receipt["review_sha256"]
+                initial=json.loads((r.target/"transaction.json").read_bytes())
+                final=dict(initial,phase="rolled_back",completed=0,revision=2*count+1)
+                result={"state":"interrupted_rollback_verified_current_boot",
+                    "review_sha256":approved,"proposal_sha256":evidence["proposal_sha256"],
+                    "initial_journal_sha256":evidence["recovery_journal_sha256"],
+                    "journal_sha256":V.sha(V.canonical(final)),"restored_order":evidence["rollback_order"],
+                    "original_journal_unchanged":True,"resume_supported":False,"automatic_retry":False,
+                    "production_ready":False,"future_device_dac_verified":False,
+                    "physical_tpm_verified":False,"cloud_delivery_verified":False}
+                value={"schema":1,"nonce":r.nonce,"result":result,"journal":final}
+                def validate(obj):
+                    return V.interrupted_execute_receipt(obj,evidence,approved,r.nonce,initial)
+                self.assertEqual(validate(value),final)
+                for key in ("resume_supported","automatic_retry","production_ready",
+                            "future_device_dac_verified","physical_tpm_verified","cloud_delivery_verified"):
+                    with self.assertRaisesRegex(ValueError,"execute_receipt"):
+                        validate(dict(value,result=dict(result,**{key:True})))
+                for key in ("review_sha256","proposal_sha256","initial_journal_sha256","journal_sha256"):
+                    with self.assertRaises(ValueError):
+                        validate(dict(value,result=dict(result,**{key:"0"*64})))
+                for changes in ({"revision":final["revision"]+1},{"phase":"rollback"},
+                                {"completed":1},{"id":"f"*32}):
+                    bad=dict(final,**changes)
+                    with self.assertRaises(ValueError):
+                        validate(dict(value,journal=bad,result=dict(result,
+                            journal_sha256=V.sha(V.canonical(bad)))))
+                with self.assertRaises(ValueError):
+                    validate(dict(value,nonce="0"*64))
+                self.assertEqual(V.archive_read_files(x.hfd,V.HISTORY_ROOT.name,x.owner,x.group,False),r.source)
+                self.assertEqual(json.loads((r.target/"transaction.json").read_bytes()),initial)
+
+    def test_interrupted_execute_cli_refuses_incomplete_or_wrong_scope(self):
+        base=["verify","--expected-manifest-sha","a"*64,"--nonce","b"*64,
+              "--execute-prepared-interrupted-recovery"]
+        exact=["--interrupted-proposal-sha","c"*64,"--interrupted-journal-sha","d"*64,
+               "--interrupted-prepared-review-sha","e"*64,"--confirm",V.INTERRUPTED_RECOVERY_EXECUTE,
+               "--maintenance-confirmation",V.MAINTENANCE_CONFIRM,"--retirement-exclusion",V.RETIRE_EXCLUSION]
+        with patch.object(V,"staging_parent",side_effect=AssertionError), \
+             contextlib.redirect_stderr(io.StringIO()):
+            for i in range(0,len(exact),2):
+                with patch.object(sys,"argv",base+exact[:i]+exact[i+2:]):
+                    self.assertEqual(V.main(),1)
+            for extra in (["--maintenance-sha","f"*64],
+                          ["--interrupted-target-review-sha","f"*64],
+                          ["--interrupted-review-sha","f"*64],
+                          ["--approval-sha","f"*64],
+                          ["--confirm",V.INTERRUPTED_RECOVERY_PREPARE],
+                          ["--maintenance-confirmation","wrong"],
+                          ["--retirement-exclusion","wrong"]):
+                with patch.object(sys,"argv",base+exact+extra):
+                    self.assertEqual(V.main(),1)
+            with patch.object(sys,"argv",["verify","--expected-manifest-sha","a"*64,
+                      "--review-prepared-interrupted-recovery","--interrupted-prepared-review-sha","e"*64]):
+                self.assertEqual(V.main(),1)
+
+    def test_interrupted_execute_refuses_wrong_confirmation_before_io(self):
+        with patch.object(V,"verified_manifest",side_effect=AssertionError), \
+             patch.object(V,"prepared_interrupted_recovery",side_effect=AssertionError):
+            for confirmation,maintenance,exclusion in (
+                    (V.INTERRUPTED_ROLLBACK_CONFIRM,V.MAINTENANCE_CONFIRM,V.RETIRE_EXCLUSION),
+                    (V.INTERRUPTED_RECOVERY_EXECUTE,"wrong",V.RETIRE_EXCLUSION),
+                    (V.INTERRUPTED_RECOVERY_EXECUTE,V.MAINTENANCE_CONFIRM,"wrong")):
+                with self.assertRaisesRegex(ValueError,"execute_confirmation"):
+                    V.execute_prepared_interrupted_recovery(-1,"a"*64,-1,-1,"b"*64,
+                        "c"*64,"d"*64,"e"*64,confirmation,maintenance,exclusion,
+                        parent_check=lambda:self.fail("unexpected parent access"))
+
+
 if __name__=="__main__":
     unittest.main()
