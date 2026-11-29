@@ -2612,5 +2612,137 @@ class CandidatePackageTests(unittest.TestCase):
                     self.assertEqual(V.main(),1)
 
 
+    def interrupted_recovery_fixture(self,x,count=5):
+        value=self.interrupted_new_boot_receipt(completed=count,
+                    device_after=count>V.PLAN_STAGES.index("device"))
+        review=json.loads((x.journal/"review.json").read_bytes())
+        state=value["journal"]
+        state["id"]=review["id"]
+        state["plan"]["preview"]=V.sha(V.canonical(review))
+        state["approval"]=V.sha(V.canonical(state["plan"]))
+        binding=json.loads((x.journal/"maintenance.json").read_bytes())
+        binding["approval"]=state["approval"]
+        value["identity"]=review["identity"]
+        value["historical_maintenance"]=binding["maintenance"]
+        x.put(x.journal,"transaction.json",state)
+        x.put(x.journal,"maintenance.json",binding)
+        evidence=V.interrupted_new_boot_evidence(value,x.old,value["nonce"])
+        positions=[r["position"]=="after" for r in evidence["observations"]]
+        target={"target_device":dict(evidence["current_device"],
+                    gid=evidence["historical_device"]["gid"],mode=evidence["historical_device"]["mode"]),
+                "target_group_sha256":"6"*64,"normalized_udev_sha256":"7"*64,
+                "account_installed":positions[V.PLAN_STAGES.index("account")],
+                "rule_installed":positions[V.PLAN_STAGES.index("udev_rule")]}
+        observation=V.sha(V.canonical(evidence))
+        fresh=V.interrupted_target_receipt(evidence,target,observation,value["nonce"])
+        approved=fresh["target_review_sha256"]
+        active=os.open(x.packages/V.ROOT.name,V.DIR_FLAGS)
+        self.addCleanup(os.close,active)
+        source=V.archive_read_files(x.hfd,V.HISTORY_ROOT.name,x.owner,x.group,False)
+        def probe(fd,expected,nonce,*,approved):
+            self.assertEqual((fd,expected,nonce,approved),(active,x.old,value["nonce"],observation))
+            return fresh
+        def prepare(observe=probe,approval=approved,confirmation=V.INTERRUPTED_RECOVERY_PREPARE,
+                    exclusion=V.RETIRE_EXCLUSION):
+            return V.prepare_interrupted_recovery(active,x.old,x.hfd,value["nonce"],observation,
+                approval,confirmation,exclusion,x.owner,x.group,probe=observe)
+        return SimpleNamespace(prepare=prepare,probe=probe,fresh=fresh,approved=approved,
+            observation=observation,state=state,source=source,
+            target=x.history/(V.INTERRUPTED_RECOVERY_PREFIX+state["id"]))
+
+    def test_new_boot_recovery_prepares_independent_cursor_for_every_prefix(self):
+        for count in range(len(V.PLAN_STAGES)+1):
+            with self.subTest(count=count),self.archive_fixture() as x:
+                r=self.interrupted_recovery_fixture(x,count)
+                inode=x.journal.stat().st_ino
+                package_before=V.stamp((x.packages/V.ROOT.name).stat())
+                with patch.object(V,"exchange",side_effect=AssertionError), \
+                     patch.object(V,"invoke_verified",side_effect=AssertionError):
+                    result=r.prepare()
+                self.assertEqual(result["state"],"candidate_interrupted_new_boot_recovery_prepared")
+                self.assertEqual(result["recovery_directory"],r.target.name)
+                self.assertEqual(result["completed"],count)
+                self.assertEqual(result["original_journal_sha256"],V.sha(r.source["transaction.json"]))
+                self.assertEqual(x.journal.stat().st_ino,inode)
+                self.assertEqual(V.archive_read_files(x.hfd,V.HISTORY_ROOT.name,x.owner,x.group,False),r.source)
+                self.assertEqual(V.stamp((x.packages/V.ROOT.name).stat()),package_before)
+                self.assertEqual(set(os.listdir(r.target)),{"proposal.json","transaction.json","transaction.lock"})
+                proposal=json.loads((r.target/"proposal.json").read_bytes())
+                state=json.loads((r.target/"transaction.json").read_bytes())
+                self.assertEqual(proposal["digest"],V.sha(V.canonical(proposal["proposal"])))
+                self.assertEqual(result["proposal_sha256"],proposal["digest"])
+                self.assertEqual(result["recovery_journal_sha256"],V.sha(V.canonical(state)))
+                self.assertEqual(state["phase"],"rollback")
+                self.assertEqual(state["completed"],count)
+                self.assertEqual(state["revision"],0)
+                self.assertIsNone(state["pending"])
+                self.assertEqual(state["plan"],proposal["proposal"]["plan"])
+                self.assertEqual(state["approval"],V.sha(V.canonical(state["plan"])))
+                self.assertNotEqual(state["approval"],r.state["approval"])
+                device=V.PLAN_STAGES.index("device")
+                for index,stage in enumerate(state["plan"]["stages"]):
+                    if index==device:
+                        self.assertEqual(stage,r.fresh["evidence"]["current_device_stage"])
+                        self.assertNotEqual(stage,r.state["plan"]["stages"][index])
+                    else:
+                        self.assertEqual(stage,r.state["plan"]["stages"][index])
+                self.assertEqual(proposal["proposal"]["rollback_order"],list(reversed(V.PLAN_STAGES[:count])))
+                self.assertTrue(result["original_journal_unchanged"])
+                self.assertTrue(result["recovery_journal_written"])
+                for flag in ("changes_applied","rollback_supported","resume_supported","kernel_exclusion_proven",
+                             "automatic_retry","production_ready"):
+                    self.assertIs(result[flag],False)
+                for p in [r.target,*r.target.iterdir()]:
+                    self.assertEqual(p.stat().st_mode&0o777,0o700 if p.is_dir() else 0o600)
+                    self.assertEqual((p.stat().st_uid,p.stat().st_gid),(x.owner,x.group))
+                with patch.object(V,"publish_no_replace",side_effect=AssertionError):
+                    with self.assertRaisesRegex(ValueError,"existing_or_incomplete"):
+                        r.prepare()
+
+    def test_new_boot_recovery_refuses_stale_target_and_changed_original(self):
+        with self.archive_fixture() as x:
+            r=self.interrupted_recovery_fixture(x)
+            with patch.object(V,"publish_no_replace",side_effect=AssertionError):
+                for kwargs in ({"approval":"0"*64},{"confirmation":"wrong"},{"exclusion":""}):
+                    with self.assertRaises(ValueError):
+                        r.prepare(**kwargs)
+                def drift(*args,**kwargs):
+                    x.put(x.journal,"transaction.json",dict(r.state,revision=r.state["revision"]+1))
+                    return r.probe(*args,**kwargs)
+                with self.assertRaises(ValueError):
+                    r.prepare(observe=drift)
+            self.assertFalse(r.target.exists())
+            self.assertFalse(any(n.startswith(V.INTERRUPTED_RECOVERY_WORK) for n in os.listdir(x.history)))
+
+    def test_new_boot_recovery_preserves_scratch_on_failed_publication(self):
+        with self.archive_fixture() as x:
+            r=self.interrupted_recovery_fixture(x)
+            with patch.object(V,"publish_no_replace",side_effect=OSError("unknown publication")) as publish:
+                with self.assertRaisesRegex(OSError,"unknown publication"):
+                    r.prepare()
+                publish.assert_called_once()
+            scratch=[n for n in os.listdir(x.history) if n.startswith(V.INTERRUPTED_RECOVERY_WORK)]
+            self.assertEqual(len(scratch),1)
+            self.assertEqual(set(os.listdir(x.history/scratch[0])),
+                             {"proposal.json","transaction.json","transaction.lock"})
+            self.assertFalse(r.target.exists())
+            self.assertEqual(V.archive_read_files(x.hfd,V.HISTORY_ROOT.name,x.owner,x.group,False),r.source)
+            with self.assertRaisesRegex(ValueError,"existing_or_incomplete"):
+                r.prepare()
+
+    def test_new_boot_recovery_prepare_cli_refuses_missing_target_or_wrong_confirmation(self):
+        base=["verify","--expected-manifest-sha","a"*64,"--nonce","b"*64,
+              "--prepare-interrupted-new-boot-recovery","--interrupted-review-sha","c"*64]
+        with patch.object(V,"staging_parent",side_effect=AssertionError), \
+             contextlib.redirect_stderr(io.StringIO()):
+            for extra in ([],["--interrupted-target-review-sha","bad"],
+                          ["--interrupted-target-review-sha","d"*64,"--confirm",V.INTERRUPTED_ROLLBACK_CONFIRM],
+                          ["--interrupted-target-review-sha","d"*64,"--confirm",V.INTERRUPTED_RECOVERY_PREPARE],
+                          ["--interrupted-target-review-sha","d"*64,"--confirm",V.INTERRUPTED_RECOVERY_PREPARE,
+                           "--retirement-exclusion","wrong"]):
+                with patch.object(sys,"argv",base+extra):
+                    self.assertEqual(V.main(),1)
+
+
 if __name__=="__main__":
     unittest.main()
