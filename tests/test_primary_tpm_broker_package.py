@@ -1292,5 +1292,117 @@ class CandidatePackageTests(unittest.TestCase):
                     self.assertEqual(V.main(),1)
 
 
+    def retirement_fixture(self, x, recovery=False):
+        plan=V.review_migration(x.fd,x.old,x.new,x.hfd,x.owner,x.group)
+        archived=V.archive_terminal_history(x.fd,x.old,x.new,x.hfd,
+            plan["plan_sha256"],V.ARCHIVE_CONFIRM,x.owner,x.group)
+        source=V.archive_read_files(x.hfd,V.HISTORY_ROOT.name,x.owner,x.group,recovery)
+        history=plan["plan"]["history"]
+        baseline={"maintenance":"8"*64,
+                  "boot":"22222222-2222-4222-8222-222222222222" if recovery else "11111111-1111-4111-8111-111111111111",
+                  "identity":"6"*64,"device":"9"*64,"udev":"a"*64}
+        def probe(active,previous,nonce,label):
+            self.assertEqual(previous,x.old)
+            self.assertEqual(label,history["state"])
+            return {"schema":1,"nonce":nonce,"state":"restored_baseline_observed",
+                    "history_state":label,"original_journal":V.sha(source["transaction.json"]),
+                    "recovery_journal":V.sha(source["reboot-rollback/transaction.json"]) if recovery else None,
+                    "baseline":dict(baseline),"stages":list(V.PLAN_STAGES),"changes_applied":False}
+        reviewed=V.review_restored_baseline(x.fd,x.old,x.new,x.hfd,"7"*64,
+                    plan["plan_sha256"],x.owner,x.group,probe=probe)
+        def retire(approval=reviewed["review_sha256"],confirmation=V.RETIRE_CONFIRM,
+                   exclusion=V.RETIRE_EXCLUSION,observe=probe):
+            return V.retire_terminal_history(x.fd,x.old,x.new,x.hfd,"b"*64,
+                    plan["plan_sha256"],approval,confirmation,exclusion,
+                    x.owner,x.group,probe=observe)
+        target=x.history/V.retired_name(x.old,history["digest"])
+        return SimpleNamespace(retire=retire,target=target,source=source,probe=probe,
+                               archived=archived,reviewed=reviewed,baseline=baseline)
+
+    def test_terminal_history_retirement_preserves_original_inode_and_archive(self):
+        for recovery in (False,True):
+            with self.subTest(recovery=recovery), self.archive_fixture(recovery) as x:
+                r=self.retirement_fixture(x,recovery)
+                active=x.packages/V.ROOT.name
+                before=V.stamp(active.stat())
+                inode=x.journal.stat().st_ino
+                result=r.retire()
+                self.assertEqual(result["state"],"candidate_history_retired")
+                self.assertEqual(result["retired_history"],r.target.name)
+                self.assertEqual(r.target.stat().st_ino,inode)
+                self.assertFalse(x.journal.exists())
+                self.assertEqual(V.archive_read_files(x.hfd,r.target.name,x.owner,x.group,recovery),r.source)
+                self.assertEqual(V.archive_read_files(x.hfd,r.archived["archive"],x.owner,x.group,recovery),r.source)
+                self.assertEqual(V.stamp(active.stat()),before)
+                self.assertEqual(self.verify(active,x.old)["manifest_sha256"],x.old)
+                for key in ("source_history_retired","source_history_retained",
+                            "archive_verified","working_history_absent","native_baseline_verified"):
+                    self.assertIs(result[key],True)
+                for key in ("source_history_rewritten","active_package_changed","services_changed",
+                            "activation_supported","kernel_exclusion_proven","automatic_retry","production_ready"):
+                    self.assertIs(result[key],False)
+                with patch.object(V,"publish_no_replace",side_effect=AssertionError):
+                    with self.assertRaises(ValueError):
+                        r.retire()
+                self.assertFalse(x.journal.exists())
+                self.assertEqual(r.target.stat().st_ino,inode)
+
+    def test_history_retirement_refuses_stale_baseline_confirmation_and_destination(self):
+        with self.archive_fixture() as x:
+            r=self.retirement_fixture(x)
+            inode=x.journal.stat().st_ino
+            with patch.object(V,"publish_no_replace",side_effect=AssertionError):
+                for kwargs in ({"approval":"0"*64},{"confirmation":"wrong"},{"exclusion":""}):
+                    with self.assertRaises(ValueError):
+                        r.retire(**kwargs)
+                def drift(*args):
+                    value=r.probe(*args)
+                    value["baseline"]["device"]="0"*64
+                    return value
+                with self.assertRaisesRegex(ValueError,"retirement_baseline_changed"):
+                    r.retire(observe=drift)
+                r.target.mkdir(mode=0o700)
+                with self.assertRaisesRegex(ValueError,"retirement_destination_exists"):
+                    r.retire()
+            self.assertEqual(x.journal.stat().st_ino,inode)
+            self.assertEqual(V.archive_read_files(x.hfd,V.HISTORY_ROOT.name,x.owner,x.group,False),r.source)
+            self.assertEqual(list(r.target.iterdir()),[])
+
+    def test_history_retirement_refuses_concurrent_writer_and_never_retries_after_rename(self):
+        with self.archive_fixture(True) as x:
+            r=self.retirement_fixture(x,True)
+            import fcntl
+            with (x.journal/"reboot-rollback"/"transaction.lock").open("rb") as lock:
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                with self.assertRaises(BlockingIOError):
+                    r.retire()
+            inode=x.journal.stat().st_ino
+            real=V.publish_no_replace
+            def lost_response(*args):
+                real(*args)
+                raise OSError("outcome unknown")
+            with patch.object(V,"publish_no_replace",side_effect=lost_response) as publish:
+                with self.assertRaisesRegex(OSError,"outcome unknown"):
+                    r.retire()
+                publish.assert_called_once()
+            self.assertFalse(x.journal.exists())
+            self.assertEqual(r.target.stat().st_ino,inode)
+            self.assertEqual(V.archive_read_files(x.hfd,r.target.name,x.owner,x.group,True),r.source)
+            self.assertEqual(V.archive_read_files(x.hfd,r.archived["archive"],x.owner,x.group,True),r.source)
+
+    def test_history_retirement_cli_requires_both_reviews_and_explicit_exclusion(self):
+        base=["verify","--expected-manifest-sha","a"*64,"--nonce","b"*64,
+              "--previous-manifest-sha","c"*64,"--retire-runtime-history"]
+        with patch.object(V,"staging_parent",side_effect=AssertionError), \
+             contextlib.redirect_stderr(io.StringIO()):
+            for extra in ([],["--migration-plan-sha","d"*64,"--confirm",V.RETIRE_CONFIRM],
+                          ["--migration-plan-sha","d"*64,"--baseline-review-sha","e"*64,
+                           "--confirm",V.RETIRE_CONFIRM,"--retirement-exclusion","wrong"],
+                          ["--migration-plan-sha","bad","--baseline-review-sha","e"*64,
+                           "--confirm",V.RETIRE_CONFIRM,"--retirement-exclusion",V.RETIRE_EXCLUSION]):
+                with patch.object(sys,"argv",base+extra):
+                    self.assertEqual(V.main(),1)
+
+
 if __name__=="__main__":
     unittest.main()

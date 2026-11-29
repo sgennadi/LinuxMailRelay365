@@ -472,7 +472,7 @@ def history_json(fd, name, owner, group, limit=32768):
 
 
 @contextmanager
-def history_locked(parent, name, owner, group):
+def history_locked(parent, name, owner, group, *, relocation=None):
     """Existing journal and lock only, shared nonblocking flock."""
     fd = os.open(name, DIR_FLAGS, dir_fd=parent)
     try:
@@ -489,7 +489,17 @@ def history_locked(parent, name, owner, group):
             fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
 
             def check():
-                need(stamp(os.fstat(fd)) == stamp(os.stat(name, dir_fd=parent,
+                nonlocal anchor
+                current_name = name if relocation is None else relocation["name"]
+                if current_name != name:
+                    # A successful, explicitly authorized same-parent rename
+                    # changes ctime, not the contents or identity of the directory.
+                    need(not entry_exists(parent, name), "candidate_retirement_live_history_reappeared")
+                    actual = stamp(os.fstat(fd))
+                    need(actual[:8] == anchor[:8] and actual == relocation["stamp"],
+                         "candidate_retirement_relocated_history_changed")
+                    anchor = actual
+                need(stamp(os.fstat(fd)) == stamp(os.stat(current_name, dir_fd=parent,
                      follow_symlinks=False)) == anchor and
                      stamp(os.fstat(lock)) == stamp(os.stat("transaction.lock",
                      dir_fd=fd, follow_symlinks=False)) == stamp(info),
@@ -634,7 +644,7 @@ def history_parent():
 
 
 @contextmanager
-def hold_update_history(parent, owner, group):
+def hold_update_history(parent, owner, group, *, relocation=None):
     """Hold existing journal locks across a package-only exchange.
 
     An absent journal cannot be locked without creating it. The operator
@@ -654,7 +664,8 @@ def hold_update_history(parent, owner, group):
         yield check
         check()
         return
-    with history_locked(parent, HISTORY_ROOT.name, owner, group) as (fd, original_check):
+    with history_locked(parent, HISTORY_ROOT.name, owner, group,
+                        relocation=relocation) as (fd, original_check):
         if "reboot-rollback" in os.listdir(fd):
             with history_locked(fd, "reboot-rollback", owner, group) as (_, child_check):
                 def check():
@@ -677,7 +688,7 @@ def update_slot(previous, expected, reverse):
 
 @contextmanager
 def update_pair(fd, previous, expected, history_fd, owner, group,
-                parent_check, history_check, reverse, exclusive):
+                parent_check, history_check, reverse, exclusive, *, relocation=None):
     target = update_slot(previous, expected, reverse)
     anchor = directory(fd, owner, group)
     fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
@@ -691,7 +702,7 @@ def update_pair(fd, previous, expected, history_fd, owner, group,
                 active_stamp, pending_stamp = stamp(os.fstat(active)), stamp(os.fstat(pending))
                 need(active_stamp[:2] != pending_stamp[:2],
                      "candidate_update_package_alias")
-                with hold_update_history(history_fd, owner, group) as held:
+                with hold_update_history(history_fd, owner, group, relocation=relocation) as held:
                     def check(swapped=False):
                         parent_check()
                         history_check()
@@ -721,7 +732,8 @@ def update_pair(fd, previous, expected, history_fd, owner, group,
                         check(swapped)
                         need(verified_manifest(active, previous, owner, group) == old and
                              verified_manifest(pending, expected, owner, group) == new and
-                             history_snapshot(history_fd, old, owner, group) == history,
+                             history_snapshot(history_fd, old, owner, group,
+                                 journal_name=None if relocation is None else relocation["name"]) == history,
                              "candidate_update_review_changed")
                         check(swapped)
 
@@ -1188,62 +1200,165 @@ def review_restored_baseline(fd, previous, expected, history_fd, nonce, approved
     need(sha_value(nonce) and sha_value(approved), "candidate_retirement_plan_required")
     with update_pair(fd, previous, expected, history_fd, owner, group,
                      parent_check, history_check, False, False) as (evidence, recheck):
-        plan = migration_plan(evidence)
-        history = plan["history"]
-        label = history["state"]
-        need(sha(canonical(plan)) == approved and plan["archive_copy_supported"] is True,
-             "candidate_retirement_plan_changed")
-        target = archive_name(previous, history["digest"])
-        completed = label == "recovery_complete"
+        return restored_baseline_locked(fd, previous, expected, history_fd, nonce, approved,
+                                        owner, group, evidence, recheck, probe)
+
+
+def restored_baseline_locked(fd, previous, expected, history_fd, nonce, approved,
+                             owner, group, evidence, recheck, probe):
+    """Use the caller's existing package and journal locks for native evidence."""
+    plan = migration_plan(evidence)
+    history = plan["history"]
+    label = history["state"]
+    need(sha(canonical(plan)) == approved and plan["archive_copy_supported"] is True,
+         "candidate_retirement_plan_changed")
+    target = archive_name(previous, history["digest"])
+    completed = label == "recovery_complete"
+    active = os.open(ROOT.name, DIR_FLAGS, dir_fd=fd)
+    try:
+        manifest = verified_manifest(active, previous, owner, group)
+        source = archive_read_files(history_fd, HISTORY_ROOT.name, owner, group, completed)
+        def check():
+            recheck()
+            need(verified_manifest(active, previous, owner, group) == manifest and
+                 archive_read_files(history_fd, HISTORY_ROOT.name, owner, group, completed) == source and
+                 history_snapshot(history_fd, manifest, owner, group, journal_name=target) == history and
+                 archive_read_files(history_fd, target, owner, group, completed) == source and
+                 not any(n.startswith(ARCHIVE_SCRATCH) for n in os.listdir(history_fd)),
+                 "candidate_retirement_archive_or_history_changed")
+        check()
+        original_review = json.loads(source["review.json"].decode("ascii"), object_pairs_hook=unique)
+        expected_boot = original_review["boot"]
+        expected_recovery = None
+        if completed:
+            report = json.loads(source["reboot-rollback/proposal.json"].decode("ascii"),
+                                object_pairs_hook=unique)
+            expected_boot = report["proposal"]["binding"]["current_boot"]
+            expected_recovery = sha(source["reboot-rollback/transaction.json"])
+        value = probe(active, previous, nonce, label)
+        need(type(value) is dict and set(value) == {"schema","nonce","state","history_state",
+             "original_journal","recovery_journal","baseline","stages","changes_applied"} and
+             type(value["schema"]) is int and value["schema"] == 1 and value["nonce"] == nonce and
+             value["state"] == "restored_baseline_observed" and value["history_state"] == label and
+             value["original_journal"] == sha(source["transaction.json"]) and
+             value["recovery_journal"] == expected_recovery and
+             value["stages"] == list(PLAN_STAGES) and value["changes_applied"] is False,
+             "candidate_retirement_probe_receipt")
+        baseline = value["baseline"]
+        need(type(baseline) is dict and set(baseline) == {"maintenance","boot","identity","device","udev"} and
+             all(sha_value(baseline[k]) for k in ("maintenance","identity","device","udev")) and
+             type(expected_boot) is str and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", expected_boot) and
+             baseline["boot"] == expected_boot and baseline["identity"] == original_review["identity"],
+             "candidate_retirement_baseline_receipt")
+        check()
+        # The digest excludes the request nonce and binds the exact
+        # observed current boot, terminal history and verified archive.
+        reviewed = {"schema":1,"previous_manifest_sha256":previous,"manifest_sha256":expected,
+                    "migration_plan_sha256":approved,"history":history,"archive":target,
+                    "original_journal":value["original_journal"],"recovery_journal":expected_recovery,
+                    "baseline":baseline,"stages":value["stages"]}
+        return {"schema":1,"state":"candidate_restored_baseline_reviewed",
+                "evidence":reviewed,"review_sha256":sha(canonical(reviewed)),
+                "native_baseline_verified":True,"archive_verified":True,
+                "source_history_retired":False,"retirement_supported":False,
+                "kernel_exclusion_proven":False,"changes_applied":False,
+                "future_boot_verified":False,"production_ready":False}
+    finally:
+        os.close(active)
+
+
+RETIRED_PREFIX = HISTORY_ROOT.name + "-retired-"
+RETIRE_CONFIRM = "RETIRE_VERIFIED_PRIMARY_TPM_BROKER_HISTORY"
+RETIRE_EXCLUSION = "EXCLUDE_ALL_PRIMARY_TPM_BROKER_MANAGERS_AND_CONSUMERS"
+
+
+def entry_exists(fd, name):
+    try:
+        os.stat(name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
+        return False
+    return True
+
+
+def retired_name(previous, history):
+    need(sha_value(previous) and sha_value(history), "candidate_retirement_digest")
+    return RETIRED_PREFIX + previous + "-" + history
+
+
+def retire_terminal_history(fd, previous, expected, history_fd, nonce, approved,
+                            baseline_approval, confirmation, exclusion,
+                            owner=0, group=0, parent_check=lambda: None,
+                            history_check=lambda: None, probe=invoke_restored_probe):
+    """Move the exact terminal journal to a distinct private retained sibling.
+
+    The archive copy remains independent; the original inode is retained,
+    not deleted or rewritten. All cooperating writers are excluded by
+    existing shared journal locks, held across the native read-only probe
+    and rename. The operator must additionally exclude every manager and
+    consumer, including older clients and native host changes.
+    """
+    need(all(sha_value(x) for x in (nonce, approved, baseline_approval)) and
+         confirmation == RETIRE_CONFIRM and exclusion == RETIRE_EXCLUSION,
+         "candidate_retirement_confirmation")
+    relocation = {"name": HISTORY_ROOT.name, "stamp": None}
+    with update_pair(fd, previous, expected, history_fd, owner, group,
+                     parent_check, history_check, False, True,
+                     relocation=relocation) as (evidence, recheck):
+        fresh = restored_baseline_locked(fd, previous, expected, history_fd, nonce,
+                                         approved, owner, group, evidence, recheck, probe)
+        need(fresh["review_sha256"] == baseline_approval and
+             fresh["native_baseline_verified"] is True and fresh["archive_verified"] is True,
+             "candidate_retirement_baseline_changed")
+        reviewed = fresh["evidence"]
+        history = reviewed["history"]
+        archive = reviewed["archive"]
+        target = retired_name(previous, history["digest"])
+        completed = history["state"] == "recovery_complete"
         active = os.open(ROOT.name, DIR_FLAGS, dir_fd=fd)
         try:
             manifest = verified_manifest(active, previous, owner, group)
-            source = archive_read_files(history_fd, HISTORY_ROOT.name, owner, group, completed)
-            def check():
-                recheck()
-                need(verified_manifest(active, previous, owner, group) == manifest and
-                     archive_read_files(history_fd, HISTORY_ROOT.name, owner, group, completed) == source and
-                     history_snapshot(history_fd, manifest, owner, group, journal_name=target) == history and
-                     archive_read_files(history_fd, target, owner, group, completed) == source and
-                     not any(n.startswith(ARCHIVE_SCRATCH) for n in os.listdir(history_fd)),
-                     "candidate_retirement_archive_or_history_changed")
-            check()
-            original_review = json.loads(source["review.json"].decode("ascii"), object_pairs_hook=unique)
-            expected_boot = original_review["boot"]
-            expected_recovery = None
-            if completed:
-                report = json.loads(source["reboot-rollback/proposal.json"].decode("ascii"),
-                                    object_pairs_hook=unique)
-                expected_boot = report["proposal"]["binding"]["current_boot"]
-                expected_recovery = sha(source["reboot-rollback/transaction.json"])
-            value = probe(active, previous, nonce, label)
-            need(type(value) is dict and set(value) == {"schema","nonce","state","history_state",
-                 "original_journal","recovery_journal","baseline","stages","changes_applied"} and
-                 type(value["schema"]) is int and value["schema"] == 1 and value["nonce"] == nonce and
-                 value["state"] == "restored_baseline_observed" and value["history_state"] == label and
-                 value["original_journal"] == sha(source["transaction.json"]) and
-                 value["recovery_journal"] == expected_recovery and
-                 value["stages"] == list(PLAN_STAGES) and value["changes_applied"] is False,
-                 "candidate_retirement_probe_receipt")
-            baseline = value["baseline"]
-            need(type(baseline) is dict and set(baseline) == {"maintenance","boot","identity","device","udev"} and
-                 all(sha_value(baseline[k]) for k in ("maintenance","identity","device","udev")) and
-                 type(expected_boot) is str and re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", expected_boot) and
-                 baseline["boot"] == expected_boot and baseline["identity"] == original_review["identity"],
-                 "candidate_retirement_baseline_receipt")
-            check()
-            # The digest excludes the request nonce and binds the exact
-            # observed current boot, terminal history and verified archive.
-            reviewed = {"schema":1,"previous_manifest_sha256":previous,"manifest_sha256":expected,
-                        "migration_plan_sha256":approved,"history":history,"archive":target,
-                        "original_journal":value["original_journal"],"recovery_journal":expected_recovery,
-                        "baseline":baseline,"stages":value["stages"]}
-            return {"schema":1,"state":"candidate_restored_baseline_reviewed",
-                    "evidence":reviewed,"review_sha256":sha(canonical(reviewed)),
-                    "native_baseline_verified":True,"archive_verified":True,
-                    "source_history_retired":False,"retirement_supported":False,
-                    "kernel_exclusion_proven":False,"changes_applied":False,
-                    "future_boot_verified":False,"production_ready":False}
+            with history_locked(history_fd, archive, owner, group) as (_, archive_check):
+                source = archive_read_files(history_fd, HISTORY_ROOT.name, owner, group, completed)
+                original = os.open(HISTORY_ROOT.name, DIR_FLAGS, dir_fd=history_fd)
+                try:
+                    anchor = stamp(os.fstat(original))
+                    need(anchor[:2] != stamp(os.stat(archive, dir_fd=history_fd,
+                         follow_symlinks=False))[:2] and not entry_exists(history_fd, target),
+                         "candidate_retirement_destination_exists")
+
+                    def check(name):
+                        recheck()
+                        archive_check()
+                        need(verified_manifest(active, previous, owner, group) == manifest and
+                             stamp(os.stat(name, dir_fd=history_fd, follow_symlinks=False)) ==
+                             stamp(os.fstat(original)) and stamp(os.fstat(original))[:8] == anchor[:8] and
+                             history_snapshot(history_fd, manifest, owner, group, journal_name=archive) == history and
+                             archive_read_files(history_fd, name, owner, group, completed) == source and
+                             archive_read_files(history_fd, archive, owner, group, completed) == source and
+                             not any(n.startswith(ARCHIVE_SCRATCH) for n in os.listdir(history_fd)),
+                             "candidate_retirement_history_changed")
+
+                    check(HISTORY_ROOT.name)
+                    # NOREPLACE prevents overwrite even if a destination
+                    # appears after the check. No copy/delete fallback.
+                    publish_no_replace(history_fd, HISTORY_ROOT.name, target)
+                    relocation.update(name=target, stamp=stamp(os.fstat(original)))
+                    os.fsync(history_fd)
+                    check(target)
+                    need(not entry_exists(history_fd, HISTORY_ROOT.name),
+                         "candidate_retirement_live_history_reappeared")
+                finally:
+                    os.close(original)
+            return {"schema":1,"state":"candidate_history_retired",
+                    "previous_manifest_sha256":previous,"manifest_sha256":expected,
+                    "migration_plan_sha256":approved,"baseline_review_sha256":baseline_approval,
+                    "history":history,"archive":archive,"retired_history":target,
+                    "source_history_retired":True,"source_history_retained":True,
+                    "source_history_rewritten":False,"archive_verified":True,
+                    "working_history_absent":True,"native_baseline_verified":True,
+                    "active_package_changed":False,"services_changed":False,
+                    "activation_supported":False,"kernel_exclusion_proven":False,
+                    "automatic_retry":False,"production_ready":False}
         finally:
             os.close(active)
 
@@ -1652,6 +1767,9 @@ def main():
     modes.add_argument("--review-runtime-migration", action="store_true")
     modes.add_argument("--archive-runtime-history", action="store_true")
     modes.add_argument("--review-restored-baseline", action="store_true")
+    modes.add_argument("--retire-runtime-history", action="store_true")
+    parser.add_argument("--baseline-review-sha")
+    parser.add_argument("--retirement-exclusion")
     parser.add_argument("--migration-plan-sha")
     modes.add_argument("--switch-update-candidate", action="store_true")
     modes.add_argument("--review-restore-candidate", action="store_true")
@@ -1688,9 +1806,11 @@ def main():
         reverse = args.review_restore_candidate or args.restore_update_candidate
         need(switching or (args.update_review_sha is None and args.package_exclusion is None),
              "candidate_package_unexpected_switch_fields")
-        need(args.archive_runtime_history or args.review_restored_baseline or args.migration_plan_sha is None,
+        need(args.retire_runtime_history or (args.baseline_review_sha is None and args.retirement_exclusion is None),
+             "candidate_retirement_unexpected_fields")
+        need(args.archive_runtime_history or args.review_restored_baseline or args.retire_runtime_history or args.migration_plan_sha is None,
              "candidate_archive_unexpected_plan")
-        need(args.stage_update_candidate or reviewing or switching or args.review_runtime_migration or args.archive_runtime_history or args.review_restored_baseline or args.previous_manifest_sha is None,
+        need(args.stage_update_candidate or reviewing or switching or args.review_runtime_migration or args.archive_runtime_history or args.review_restored_baseline or args.retire_runtime_history or args.previous_manifest_sha is None,
              "candidate_package_unexpected_previous_digest")
         if not (args.prepare_managed_candidate or args.apply_managed_candidate or args.rollback_managed_candidate or args.prepare_reboot_candidate or args.execute_reboot_candidate):
             need(args.maintenance_sha is None and args.maintenance_confirmation is None,
@@ -1754,6 +1874,16 @@ def main():
                 result = switch_update(fd, args.previous_manifest_sha, args.expected_manifest_sha,
                     hfd, args.update_review_sha, args.confirm, args.package_exclusion,
                     parent_check=check, history_check=hcheck, reverse=reverse)
+        elif args.retire_runtime_history:
+            need(all(sha_value(x) for x in (args.nonce, args.previous_manifest_sha,
+                     args.expected_manifest_sha, args.migration_plan_sha, args.baseline_review_sha)) and
+                 args.previous_manifest_sha != args.expected_manifest_sha and
+                 args.confirm == RETIRE_CONFIRM and args.retirement_exclusion == RETIRE_EXCLUSION,
+                 "candidate_retirement_confirmation")
+            with staging_parent(create=False) as (fd, check), history_parent() as (hfd, hcheck):
+                result = retire_terminal_history(fd, args.previous_manifest_sha, args.expected_manifest_sha,
+                    hfd, args.nonce, args.migration_plan_sha, args.baseline_review_sha,
+                    args.confirm, args.retirement_exclusion, parent_check=check, history_check=hcheck)
         elif args.review_restored_baseline:
             need(args.confirm is None and args.nonce is not None and
                  sha_value(args.previous_manifest_sha) and sha_value(args.expected_manifest_sha) and
