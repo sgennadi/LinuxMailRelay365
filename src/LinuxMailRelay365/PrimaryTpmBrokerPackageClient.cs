@@ -1020,23 +1020,23 @@ internal static class PrimaryTpmBrokerPackageClient
         {
             var reviewCheck=BuildUpdateReview(nonce,updateOld,reverse);
             string reviewRaw=UpdateReviewReceipt(reverse);
-            var plan=ParseUpdateReview(reviewRaw,nonce,reviewCheck,updateOld,reverse);
-            if(!plan.CanSwitch || plan.Reverse!=reverse || plan.Target!=reviewCheck.ManifestSha)return false;
-            var switchCheck=BuildUpdateSwitch(nonce,updateOld,plan);
+            var updatePlan=ParseUpdateReview(reviewRaw,nonce,reviewCheck,updateOld,reverse);
+            if(!updatePlan.CanSwitch || updatePlan.Reverse!=reverse || updatePlan.Target!=reviewCheck.ManifestSha)return false;
+            var switchCheck=BuildUpdateSwitch(nonce,updateOld,updatePlan);
             if(!switchCheck.Script.Contains(reverse?"--restore-update-candidate":"--switch-update-candidate",StringComparison.Ordinal) ||
-                !switchCheck.Script.Contains("--update-review-sha="+plan.ReviewSha,StringComparison.Ordinal))return false;
+                !switchCheck.Script.Contains("--update-review-sha="+updatePlan.ReviewSha,StringComparison.Ordinal))return false;
             string switchRaw=JsonSerializer.Serialize(new {schema=1,nonce,
                 state=reverse?"candidate_package_restored":"candidate_package_switched",
-                previous_manifest_sha256=plan.Previous,manifest_sha256=plan.Target,review_sha256=plan.ReviewSha,
-                exchange_slot=plan.Slot,history=updateHistory,active_package_changed=true,previous_package_retained=true,
+                previous_manifest_sha256=updatePlan.Previous,manifest_sha256=updatePlan.Target,review_sha256=updatePlan.ReviewSha,
+                exchange_slot=updatePlan.Slot,history=updateHistory,active_package_changed=true,previous_package_retained=true,
                 journals_changed=false,services_changed=false,installer_executed=false,native_host_verified=false,
                 kernel_exclusion_proven=false,automatic_retry=false,production_ready=false});
-            if(ParseUpdateSwitch(switchRaw,nonce,switchCheck,plan)!=(reverse?"candidate_package_restored":"candidate_package_switched"))return false;
+            if(ParseUpdateSwitch(switchRaw,nonce,switchCheck,updatePlan)!=(reverse?"candidate_package_restored":"candidate_package_switched"))return false;
             foreach(string bad in new[]{switchRaw.Replace("\"automatic_retry\":false","\"automatic_retry\":true"),
                 switchRaw.Replace("\"previous_package_retained\":true","\"previous_package_retained\":false"),
-                switchRaw.Replace(plan.ReviewSha,new string('0',64))})
+                switchRaw.Replace(updatePlan.ReviewSha,new string('0',64))})
             {
-                try{ParseUpdateSwitch(bad,nonce,switchCheck,plan);return false;}catch(InvalidDataException){}
+                try{ParseUpdateSwitch(bad,nonce,switchCheck,updatePlan);return false;}catch(InvalidDataException){}
             }
             var incompatible=ParseUpdateReview(UpdateReviewReceipt(reverse,"m365_tpm_broker_transaction.py",false),
                 nonce,reviewCheck,updateOld,reverse);
@@ -1044,7 +1044,7 @@ internal static class PrimaryTpmBrokerPackageClient
             try{BuildUpdateSwitch(nonce,updateOld,incompatible);return false;}catch(InvalidDataException){}
             try{ParseUpdateReview(UpdateReviewReceipt(reverse,"m365_tpm_broker_transaction.py",true),
                 nonce,reviewCheck,updateOld,reverse);return false;}catch(InvalidDataException){}
-            try{ParseUpdateReview(reviewRaw.Replace(plan.ReviewSha,new string('0',64)),nonce,reviewCheck,updateOld,reverse);return false;}catch(InvalidDataException){}
+            try{ParseUpdateReview(reviewRaw.Replace(updatePlan.ReviewSha,new string('0',64)),nonce,reviewCheck,updateOld,reverse);return false;}catch(InvalidDataException){}
         }
         return true;
     }
