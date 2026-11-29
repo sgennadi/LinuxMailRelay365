@@ -2851,5 +2851,72 @@ class CandidatePackageTests(unittest.TestCase):
                     self.assertEqual(V.main(),1)
 
 
+    def test_interrupted_recovery_refuses_foreign_sibling_before_prepare_and_review(self):
+        for kind in ("directory","symlink"):
+            with self.subTest(kind=kind),self.archive_fixture() as x:
+                r=self.interrupted_recovery_fixture(x)
+                foreign=x.history/(V.INTERRUPTED_RECOVERY_PREFIX+"foreign")
+                if kind=="directory":
+                    foreign.mkdir(mode=0o700)
+                else:
+                    foreign.symlink_to(x.history/"missing")
+                with self.assertRaisesRegex(ValueError,"existing_or_incomplete"):
+                    r.prepare(observe=lambda *a,**kw:self.fail("foreign sibling must block observation"))
+                self.assertFalse(r.target.exists())
+                if kind=="directory":
+                    foreign.rmdir()
+                else:
+                    foreign.unlink()
+                prepared=r.prepare()
+                if kind=="directory":
+                    foreign.mkdir(mode=0o700)
+                else:
+                    foreign.symlink_to(x.history/"missing")
+                before={p.name:p.read_bytes() for p in r.target.iterdir()}
+                with self.assertRaisesRegex(ValueError,"prepared_evidence_changed"):
+                    V.review_prepared_interrupted_recovery(r.active,x.old,x.hfd,r.nonce,
+                        prepared["proposal_sha256"],prepared["recovery_journal_sha256"],
+                        x.owner,x.group,probe=lambda *a,**kw:self.fail("foreign sibling must block review"))
+                self.assertEqual({p.name:p.read_bytes() for p in r.target.iterdir()},before)
+                self.assertEqual(V.archive_read_files(x.hfd,V.HISTORY_ROOT.name,x.owner,x.group,False),r.source)
+
+    def test_interrupted_recovery_refuses_foreign_sibling_appearing_during_prepare(self):
+        for appearance in (1,3):
+            with self.subTest(appearance=appearance),self.archive_fixture() as x:
+                r=self.interrupted_recovery_fixture(x)
+                foreign=x.history/(V.INTERRUPTED_RECOVERY_PREFIX+"foreign")
+                calls=[]
+                def observe(*args,**kwargs):
+                    calls.append(True)
+                    if len(calls)==appearance:
+                        foreign.mkdir(mode=0o700)
+                    return r.probe(*args,**kwargs)
+                with patch.object(V,"publish_no_replace",side_effect=AssertionError):
+                    with self.assertRaisesRegex(ValueError,"existing_or_incomplete"):
+                        r.prepare(observe=observe)
+                self.assertEqual(len(calls),appearance)
+                self.assertTrue(foreign.is_dir())
+                self.assertFalse(r.target.exists())
+                scratch=[n for n in os.listdir(x.history) if n.startswith(V.INTERRUPTED_RECOVERY_WORK)]
+                self.assertEqual(len(scratch),int(appearance==3))
+                self.assertEqual(V.archive_read_files(x.hfd,V.HISTORY_ROOT.name,x.owner,x.group,False),r.source)
+
+    def test_interrupted_recovery_refuses_foreign_sibling_appearing_during_review(self):
+        with self.archive_fixture() as x:
+            r=self.interrupted_recovery_fixture(x)
+            prepared=r.prepare()
+            before={p.name:p.read_bytes() for p in r.target.iterdir()}
+            foreign=x.history/(V.INTERRUPTED_RECOVERY_PREFIX+"foreign")
+            def observe(*args,**kwargs):
+                foreign.mkdir(mode=0o700)
+                return r.probe(*args,**kwargs)
+            with self.assertRaisesRegex(ValueError,"prepared_evidence_changed"):
+                V.review_prepared_interrupted_recovery(r.active,x.old,x.hfd,r.nonce,
+                    prepared["proposal_sha256"],prepared["recovery_journal_sha256"],
+                    x.owner,x.group,probe=observe)
+            self.assertEqual({p.name:p.read_bytes() for p in r.target.iterdir()},before)
+            self.assertEqual(V.archive_read_files(x.hfd,V.HISTORY_ROOT.name,x.owner,x.group,False),r.source)
+
+
 if __name__=="__main__":
     unittest.main()
