@@ -455,5 +455,37 @@ class CandidatePackageTests(unittest.TestCase):
             self.assertEqual(invoke.call_count,before+1)
 
 
+    def test_prepared_recovery_review_requires_initial_cursor_and_no_writes(self):
+        nonce,expected="a"*64,"b"*64
+        receipt={"version":1,"nonce":nonce,"state":"recovery_prepared_verified",
+                 "maintenance":"a"*64,"install_approval":"b"*64,"install_journal":"c"*64,
+                 "target_review":"d"*64,"proposal":"e"*64,"reverse_plan":"f"*64,
+                 "previous_boot":"11111111-1111-4111-8111-111111111111",
+                 "current_boot":"22222222-2222-4222-8222-222222222222",
+                 "current_device":"1"*64,"target_device":"2"*64,"current_gid":850,
+                 "current_mode":432,"target_gid":0,"target_mode":384,
+                 "rollback_order":list(reversed(V.PLAN_STAGES)),
+                 "operator_exclusion_required":True,"journal_written":False,
+                 "changes_applied":False,"rollback_supported":False,
+                 "future_device_dac_verified":False,"udev_rule_semantics_verified":False,
+                 "kernel_exclusion_proven":False,"production_ready":False,
+                 "recovery_journal":"3"*64,"completed":7,"original_journal_unchanged":True}
+        with patch.object(V,"invoke_readonly",return_value=receipt) as invoke:
+            self.assertEqual(V.recovery_prepared_review(1,expected,nonce)["recovery_prepared_review"],receipt)
+            self.assertEqual(invoke.call_args[0][:4],(1,expected,nonce,"recovery"))
+            for key,bad in (("completed",6),("completed",True),
+                            ("original_journal_unchanged",False),
+                            ("recovery_journal",receipt["install_journal"]),
+                            ("journal_written",True),("changes_applied",True),
+                            ("rollback_supported",True)):
+                old=receipt[key]
+                receipt[key]=bad
+                with self.assertRaises(ValueError):
+                    V.recovery_prepared_review(1,expected,nonce)
+                receipt[key]=old
+            with self.assertRaises(ValueError):
+                V.reboot_review(1,expected,nonce)
+
+
 if __name__=="__main__":
     unittest.main()
