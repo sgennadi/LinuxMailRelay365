@@ -1636,5 +1636,142 @@ class CandidatePackageTests(unittest.TestCase):
                     self.assertEqual(V.main(),1)
 
 
+    def cold_restore_fixture(self,x,recovery=False):
+        r=self.retirement_fixture(x,recovery)
+        retired=r.retire()
+        migration=r.reviewed["evidence"]["migration_plan_sha256"]
+        baseline=r.reviewed["review_sha256"]
+        history=retired["history"]["digest"]
+        slot=V.UPDATE_PREFIX+x.new
+        def activation_probe(active,previous,nonce,label,*,journal_name):
+            self.assertEqual(journal_name,r.target.name)
+            return r.probe(active,previous,nonce,label)
+        forward=V.review_cold_activation(x.fd,x.old,x.new,x.hfd,"c"*64,
+                  history,migration,baseline,x.owner,x.group,probe=activation_probe)
+        V.activate_cold_package(x.fd,x.old,x.new,x.hfd,"d"*64,
+                  history,migration,baseline,forward["review_sha256"],
+                  V.COLD_ACTIVATE_CONFIRM,V.RETIRE_EXCLUSION,x.owner,x.group,probe=activation_probe)
+        def probe(active,previous,nonce,label,*,journal_name,package_slot):
+            self.assertEqual(package_slot,slot)
+            self.assertEqual(journal_name,r.target.name)
+            self.assertEqual(os.fstat(active).st_ino,(x.packages/slot).stat().st_ino)
+            self.assertEqual(V.verify(active,previous,x.owner,x.group)["manifest_sha256"],x.old)
+            self.assertFalse(x.journal.exists())
+            return r.probe(active,previous,nonce,label)
+        def review(observe=probe,old_plan=migration,old_baseline=baseline):
+            return V.review_cold_restore(x.fd,x.old,x.new,x.hfd,"e"*64,history,
+                       old_plan,old_baseline,x.owner,x.group,probe=observe)
+        def restore(approved,observe=probe,confirmation=V.COLD_RESTORE_CONFIRM,
+                    exclusion=V.RETIRE_EXCLUSION):
+            return V.restore_cold_package(x.fd,x.old,x.new,x.hfd,"f"*64,history,
+                       migration,baseline,approved,confirmation,exclusion,
+                       x.owner,x.group,probe=observe)
+        return SimpleNamespace(retired=retired,source=r.source,target=r.target,slot=slot,
+                               review=review,restore=restore,probe=probe,forward=forward)
+
+    def test_cold_restore_preserves_both_packages_and_original_history(self):
+        compile(V.RESTORED_PROBE,"<restored-probe>","exec")
+        for recovery in (False,True):
+            with self.subTest(recovery=recovery), self.archive_fixture(recovery) as x:
+                r=self.cold_restore_fixture(x,recovery)
+                active=x.packages/V.ROOT.name
+                slot=x.packages/r.slot
+                inodes=(active.stat().st_ino,slot.stat().st_ino)
+                with patch.object(V,"exchange",side_effect=AssertionError):
+                    review=r.review()
+                    self.assertEqual(review,r.review())
+                self.assertEqual(review["state"],"candidate_cold_restore_reviewed")
+                self.assertEqual(review["evidence"]["direction"],"restore_original")
+                self.assertEqual(review["review_sha256"],V.sha(V.canonical(review["evidence"])))
+                self.assertNotEqual(review["review_sha256"],r.forward["review_sha256"])
+                self.assertFalse(review["changes_applied"])
+                result=r.restore(review["review_sha256"])
+                self.assertEqual(result["state"],"candidate_cold_package_restored")
+                self.assertEqual(result["identity_sha256"],"6"*64)
+                self.assertEqual((active.stat().st_ino,slot.stat().st_ino),inodes[::-1])
+                self.assertEqual(self.verify(active,x.old)["manifest_sha256"],x.old)
+                self.assertEqual(self.verify(slot,x.new)["manifest_sha256"],x.new)
+                self.assertFalse(x.journal.exists())
+                for name in (r.target.name,r.retired["archive"]):
+                    self.assertEqual(V.archive_read_files(x.hfd,name,x.owner,x.group,recovery),r.source)
+                for flag in ("fresh_install_review_required","newer_package_retained",
+                             "history_retained","working_history_absent"):
+                    self.assertIs(result[flag],True)
+                for flag in ("installer_executed","services_changed","identity_changed",
+                             "kernel_exclusion_proven","automatic_retry","production_ready"):
+                    self.assertIs(result[flag],False)
+                with patch.object(V,"exchange",side_effect=AssertionError):
+                    with self.assertRaises(ValueError):
+                        r.restore(review["review_sha256"])
+
+    def test_cold_restore_refuses_live_journal_stale_review_and_changed_baseline(self):
+        with self.archive_fixture() as x:
+            r=self.cold_restore_fixture(x)
+            approved=r.review()["review_sha256"]
+            active=x.packages/V.ROOT.name
+            before=V.stamp(active.stat())
+            def changed(*args,**kwargs):
+                value=r.probe(*args,**kwargs)
+                value["baseline"]["identity"]="0"*64
+                return value
+            with patch.object(V,"exchange",side_effect=AssertionError):
+                for kwargs in ({"confirmation":V.COLD_ACTIVATE_CONFIRM},{"exclusion":""},
+                               {"observe":changed}):
+                    with self.assertRaises(ValueError):
+                        r.restore(approved,**kwargs)
+                with self.assertRaisesRegex(ValueError,"cold_restore_review_changed"):
+                    r.restore(r.forward["review_sha256"])
+                with self.assertRaises(ValueError):
+                    r.review(old_plan="0"*64)
+                with self.assertRaises(ValueError):
+                    r.review(old_baseline="0"*64)
+                x.journal.mkdir(mode=0o700)
+                with self.assertRaises((ValueError,FileNotFoundError)):
+                    r.restore(approved)
+                x.journal.rmdir()
+                (x.history/r.retired["archive"]/"reviewed-policy.pp").write_bytes(b"tampered")
+                with self.assertRaises(ValueError):
+                    r.restore(approved)
+            self.assertEqual(V.stamp(active.stat()),before)
+            self.assertEqual(self.verify(active,x.new)["manifest_sha256"],x.new)
+
+    def test_cold_restore_refuses_archive_writer_and_never_retries_unknown_outcome(self):
+        with self.archive_fixture(True) as x:
+            r=self.cold_restore_fixture(x,True)
+            approved=r.review()["review_sha256"]
+            import fcntl
+            with (x.history/r.retired["archive"]/"reboot-rollback"/"transaction.lock").open("rb") as lock:
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                with self.assertRaises(BlockingIOError):
+                    r.restore(approved)
+            real=V.exchange
+            def lost(*args):
+                real(*args)
+                raise OSError("unknown outcome")
+            with patch.object(V,"exchange",side_effect=lost) as exchange:
+                with self.assertRaisesRegex(OSError,"unknown outcome"):
+                    r.restore(approved)
+                exchange.assert_called_once()
+            self.assertEqual(self.verify(x.packages/V.ROOT.name,x.old)["manifest_sha256"],x.old)
+            self.assertEqual(self.verify(x.packages/r.slot,x.new)["manifest_sha256"],x.new)
+            self.assertFalse(x.journal.exists())
+
+    def test_cold_restore_cli_requires_exact_review_and_confirmation(self):
+        base=["verify","--expected-manifest-sha","a"*64,"--nonce","b"*64,
+              "--previous-manifest-sha","c"*64,"--retired-history-sha","d"*64,
+              "--migration-plan-sha","e"*64,"--baseline-review-sha","f"*64]
+        with patch.object(V,"staging_parent",side_effect=AssertionError), \
+             contextlib.redirect_stderr(io.StringIO()):
+            for extra in (["--restore-cold-package"],
+                          ["--restore-cold-package","--cold-review-sha","0"*64,
+                           "--confirm",V.COLD_ACTIVATE_CONFIRM,"--retirement-exclusion",V.RETIRE_EXCLUSION],
+                          ["--restore-cold-package","--cold-review-sha","0"*64,
+                           "--confirm",V.COLD_RESTORE_CONFIRM,"--retirement-exclusion","wrong"],
+                          ["--review-cold-restore","--cold-review-sha","0"*64],
+                          ["--review-cold-restore","--confirm",V.COLD_RESTORE_CONFIRM]):
+                with patch.object(sys,"argv",base+extra):
+                    self.assertEqual(V.main(),1)
+
+
 if __name__=="__main__":
     unittest.main()
