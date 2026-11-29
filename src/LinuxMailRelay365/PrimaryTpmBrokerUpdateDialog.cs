@@ -5,6 +5,7 @@ namespace LinuxMailRelay365;
 
 internal sealed class PrimaryTpmBrokerUpdateDialog : Form
 {
+    internal bool OutcomeUnknown { get; private set; }
     internal PrimaryTpmBrokerUpdateDialog(string host,Size initial,Size minimum,Action guard,
         Func<string,Task<string>> stage,Func<string,bool,Task<PrimaryTpmBrokerUpdatePlan>> review,
         Func<string,PrimaryTpmBrokerUpdatePlan,Task<string>> exchange,
@@ -39,7 +40,7 @@ internal sealed class PrimaryTpmBrokerUpdateDialog : Form
         layout.Controls.Add(heading,0,0);layout.Controls.Add(instructions,0,1);
         layout.Controls.Add(old,0,2);layout.Controls.Add(report,0,3);layout.Controls.Add(bar,0,4);
         Controls.Add(layout);CancelButton=close;
-        bool busy=false,unknown=false;
+        bool busy=false;
         PrimaryTpmBrokerUpdatePlan? plan=null;
         string NL=Environment.NewLine;
         string Describe(PrimaryTpmBrokerUpdatePlan p)=>string.Join(NL,new[]{
@@ -55,9 +56,9 @@ internal sealed class PrimaryTpmBrokerUpdateDialog : Form
         {
             bool valid=PrimaryMailboxOfflineClient.IsSha(Input()) && Input()!=local;
             old.Enabled=!busy;
-            upload.Enabled=!busy && valid && !unknown;
+            upload.Enabled=!busy && valid && !OutcomeUnknown;
             forward.Enabled=reverse.Enabled=!busy && valid;
-            apply.Enabled=!busy && valid && !unknown && plan is {CanSwitch:true};
+            apply.Enabled=!busy && valid && !OutcomeUnknown && plan is {CanSwitch:true};
             apply.Text=plan is {Reverse:true}?tr("Вернуть пакет","Restore package","החזרת חבילה"):
                 tr("Переключить пакет","Switch package","החלפת חבילה");
             close.Enabled=!busy;
@@ -65,7 +66,7 @@ internal sealed class PrimaryTpmBrokerUpdateDialog : Form
         void Invalidate()
         {
             plan=null;
-            report.Text="Embedded candidate SHA-256: "+local+NL+NL+(unknown?
+            report.Text="Embedded candidate SHA-256: "+local+NL+NL+(OutcomeUnknown?
                 tr("Результат предыдущей операции неизвестен. Изменения заблокированы в этом окне.",
                    "Previous write outcome unknown. Writes are blocked in this dialog.",
                    "תוצאת הפעולה הקודמת אינה ידועה. שינויים חסומים בחלון זה."):"");
@@ -79,26 +80,26 @@ internal sealed class PrimaryTpmBrokerUpdateDialog : Form
                 guard();
                 var result=await review(previous,back);
                 guard();plan=result;report.Text=Describe(result);
-                if(unknown)report.AppendText(NL+NL+"Previous outcome unknown; writes remain blocked.");
+                if(OutcomeUnknown)report.AppendText(NL+NL+"Previous outcome unknown; writes remain blocked.");
             }
             catch {plan=null;report.Text+="\r\nReview refused or not verified. No changes requested.";}
             finally {busy=false;if(!IsDisposed)Render();}
         }
         old.TextChanged+=(_,_)=>{Invalidate();Render();};
         upload.Click+=async (_,_)=>{
-            if(busy || unknown || !PrimaryMailboxOfflineClient.IsSha(Input()) || Input()==local)return;
+            if(busy || OutcomeUnknown || !PrimaryMailboxOfflineClient.IsSha(Input()) || Input()==local)return;
             string previous=Input();
             if(MessageBox.Show(this,host+NL+NL+tr(
                 "Разместить новый пакет рядом со старым? Действующий пакет и службы не меняются.",
                 "Stage the embedded candidate beside the existing package? Active files and services remain unchanged.",
                 "להכין את החבילה לצד הקיימת? הקבצים הפעילים והשירותים לא ישתנו.")+NL+previous+NL+local,
                 Text,MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
-            Invalidate();busy=true;unknown=true;Render();
+            Invalidate();busy=true;OutcomeUnknown=true;Render();
             try
             {
                 guard();string result=await stage(previous);guard();
                 plan=await review(previous,false);guard();
-                unknown=false;report.Text=result+NL+NL+Describe(plan);
+                OutcomeUnknown=false;report.Text=result+NL+NL+Describe(plan);
             }
             catch {plan=null;report.Text+="\r\nStage outcome unknown. No automatic retry; inspect both packages.";}
             finally {busy=false;if(!IsDisposed)Render();}
@@ -106,14 +107,14 @@ internal sealed class PrimaryTpmBrokerUpdateDialog : Form
         forward.Click+=async (_,_)=>await Inspect(false);
         reverse.Click+=async (_,_)=>await Inspect(true);
         apply.Click+=async (_,_)=>{
-            if(busy || unknown || plan is not {CanSwitch:true} selected)return;
+            if(busy || OutcomeUnknown || plan is not {CanSwitch:true} selected)return;
             string previous=Input();
             if(MessageBox.Show(this,host+NL+NL+Describe(selected)+NL+NL+tr(
                 "Подтвердите исключение всех других менеджеров пакетов и операций с Broker. Атомарно обменять два пакета? Старый пакет сохраняется.",
                 "Confirm all other package managers and Broker operations are excluded. Atomically exchange the two packages? The previous package is retained.",
                 "יש לאשר שאין מנהלי חבילות או פעולות Broker נוספות. להחליף את שתי החבילות אטומית? החבילה הקודמת נשמרת."),
                 Text,MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
-            Invalidate();busy=true;unknown=true;Render();
+            Invalidate();busy=true;OutcomeUnknown=true;Render();
             try
             {
                 guard();var current=await review(previous,selected.Reverse);guard();
@@ -124,7 +125,7 @@ internal sealed class PrimaryTpmBrokerUpdateDialog : Form
                     opposite.HistoryState!=selected.HistoryState || opposite.HistorySha!=selected.HistorySha ||
                     opposite.SourcesMatch!=selected.SourcesMatch || opposite.Slot!=selected.Slot)
                     throw new InvalidDataException("Switched package pair not independently verified.");
-                unknown=false;plan=opposite;report.Text=result+NL+NL+Describe(opposite);
+                OutcomeUnknown=false;plan=opposite;report.Text=result+NL+NL+Describe(opposite);
             }
             catch {plan=null;report.Text+="\r\nExchange outcome unknown. Inspect both packages. Writes blocked; no automatic retry.";}
             finally {busy=false;if(!IsDisposed)Render();}
