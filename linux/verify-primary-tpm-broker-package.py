@@ -9,7 +9,7 @@ Default mode is read-only. The explicit staging mode publishes only a new\nallow
 import argparse
 import base64
 import binascii
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import ctypes
 import fcntl
 import hashlib
@@ -1989,70 +1989,117 @@ def apply_managed(fd, expected, nonce, maintenance, approval, confirmation,
 
 COLD_PREPARE_CONFIRM = "PREPARE_COLD_PRIMARY_TPM_BROKER_INSTALL"
 COLD_APPLY_CONFIRM = "APPLY_COLD_PRIMARY_TPM_BROKER_INSTALL"
+COLD_REINSTALL_PREPARE = "PREPARE_ORIGINAL_PRIMARY_TPM_BROKER_REINSTALL"
+COLD_REINSTALL_APPLY = "APPLY_ORIGINAL_PRIMARY_TPM_BROKER_REINSTALL"
+
+
+@contextmanager
+def retained_install_history(parent, package, digest, manifest, identity, owner, group):
+    """Lock and independently verify a terminal original/archive pair."""
+    retained = retired_name(package, digest)
+    archive = archive_name(package, digest)
+    with hold_retained_history(parent, retained, owner, group) as rc, \
+         hold_retained_history(parent, archive, owner, group) as ac:
+        history = history_snapshot(parent, manifest, owner, group, journal_name=retained)
+        need(history["digest"] == digest and history["source_bindings_match"] is True and
+             history["state"] in ("rolled_back", "recovery_complete") and
+             stamp(os.stat(retained, dir_fd=parent, follow_symlinks=False))[:2] !=
+             stamp(os.stat(archive, dir_fd=parent, follow_symlinks=False))[:2],
+             "candidate_cold_install_retained_history")
+        completed = history["state"] == "recovery_complete"
+        source = archive_read_files(parent, retained, owner, group, completed)
+        review = json.loads(source["review.json"].decode("ascii"), object_pairs_hook=unique)
+        binding = json.loads(source["maintenance.json"].decode("ascii"), object_pairs_hook=unique)
+        need(review["identity"] == identity, "candidate_cold_install_identity_changed")
+
+        def check():
+            rc()
+            ac()
+            need(history_snapshot(parent, manifest, owner, group, journal_name=retained) == history and
+                 history_snapshot(parent, manifest, owner, group, journal_name=archive) == history and
+                 archive_read_files(parent, retained, owner, group, completed) == source and
+                 archive_read_files(parent, archive, owner, group, completed) == source,
+                 "candidate_cold_install_retained_evidence_changed")
+
+        check()
+        yield review["id"], binding["approval"], check
+        check()
 
 
 @contextmanager
 def cold_install_context(fd, previous, expected, history_fd, history_sha, identity_sha,
-                         owner, group, parent_check, history_check):
-    """Verify the exchanged package pair and lock the two retained journal trees.
+                         owner, group, parent_check, history_check, *,
+                         restoring=False, newer_history_sha=None):
+    """Verify the oriented package pair and lock retained journal trees.
 
-    The live journal belongs to the new installer and must not be locked
-    by the wrapper across its subprocess. Existing maintenance and journal
-    guards in the installer serialize each actual installation transaction.
-    External manager exclusion is required throughout migration.
+    The live journal belongs to the installer; never lock it across the
+    native subprocess. Historical and newer approvals cannot be reused.
+    The operator must exclude all managers and consumers during migration.
     """
     need(all(sha_value(x) for x in (previous, expected, history_sha, identity_sha)) and
-         previous != expected, "candidate_cold_install_scope")
+         previous != expected and type(restoring) is bool and
+         (newer_history_sha is None or (restoring and sha_value(newer_history_sha))),
+         "candidate_cold_install_scope")
+    active_sha, inactive_sha = (previous, expected) if restoring else (expected, previous)
     anchor = directory(fd, owner, group)
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
-        need(not any(n.startswith(STAGE_PREFIX) for n in os.listdir(fd)) and
-             not any(n.startswith(ARCHIVE_SCRATCH) for n in os.listdir(history_fd)),
-             "candidate_cold_install_interrupted_review_required")
         slot = UPDATE_PREFIX + expected
-        retained = retired_name(previous, history_sha)
-        archive = archive_name(previous, history_sha)
+
+        def scope_check():
+            need(not any(n.startswith(STAGE_PREFIX) for n in os.listdir(fd)) and
+                 not any(n.startswith(ARCHIVE_SCRATCH) for n in os.listdir(history_fd)),
+                 "candidate_cold_install_interrupted_review_required")
+            if restoring and newer_history_sha is None:
+                # The early restore path may omit newer history only if no
+                # retained/archive trees exist for that package at all.
+                need(not any(n.startswith((RETIRED_PREFIX + expected + "-",
+                                           ARCHIVE_PREFIX + expected + "-"))
+                             for n in os.listdir(history_fd)),
+                     "candidate_cold_reinstall_newer_history_required")
+
+        scope_check()
         active = os.open(ROOT.name, DIR_FLAGS, dir_fd=fd)
         try:
-            old = os.open(slot, DIR_FLAGS, dir_fd=fd)
+            inactive = os.open(slot, DIR_FLAGS, dir_fd=fd)
             try:
-                active_stamp, old_stamp = stamp(os.fstat(active)), stamp(os.fstat(old))
-                need(active_stamp[:2] != old_stamp[:2], "candidate_cold_install_package_alias")
-                with hold_retained_history(history_fd, retained, owner, group) as rc, \
-                     hold_retained_history(history_fd, archive, owner, group) as ac:
-                    old_manifest = verified_manifest(old, previous, owner, group)
-                    new_manifest = verified_manifest(active, expected, owner, group)
-                    changed = sorted(n for n in FILES if old_manifest["files"][n] != new_manifest["files"][n])
-                    need(bool(set(migration_domains(changed)) - {"verifier"}),
-                         "candidate_cold_install_scope")
-                    history = history_snapshot(history_fd, old_manifest, owner, group, journal_name=retained)
-                    need(history["digest"] == history_sha and history["source_bindings_match"] is True and
-                         history["state"] in ("rolled_back", "recovery_complete") and
-                         stamp(os.stat(retained, dir_fd=history_fd, follow_symlinks=False))[:2] !=
-                         stamp(os.stat(archive, dir_fd=history_fd, follow_symlinks=False))[:2],
-                         "candidate_cold_install_retained_history")
-                    completed = history["state"] == "recovery_complete"
-                    source = archive_read_files(history_fd, retained, owner, group, completed)
-                    old_review = json.loads(source["review.json"].decode("ascii"), object_pairs_hook=unique)
-                    old_binding = json.loads(source["maintenance.json"].decode("ascii"), object_pairs_hook=unique)
-                    need(old_review["identity"] == identity_sha, "candidate_cold_install_identity_changed")
+                active_stamp, inactive_stamp = stamp(os.fstat(active)), stamp(os.fstat(inactive))
+                need(active_stamp[:2] != inactive_stamp[:2], "candidate_cold_install_package_alias")
+                active_manifest = verified_manifest(active, active_sha, owner, group)
+                inactive_manifest = verified_manifest(inactive, inactive_sha, owner, group)
+                original_manifest = active_manifest if restoring else inactive_manifest
+                newer_manifest = inactive_manifest if restoring else active_manifest
+                changed = sorted(n for n in FILES if original_manifest["files"][n] != newer_manifest["files"][n])
+                need(bool(set(migration_domains(changed)) - {"verifier"}),
+                     "candidate_cold_install_scope")
+                with ExitStack() as locks:
+                    original_id, original_approval, original_check = locks.enter_context(
+                        retained_install_history(history_fd, previous, history_sha,
+                                                 original_manifest, identity_sha, owner, group))
+                    ids, approvals, history_checks = {original_id}, {original_approval}, [original_check]
+                    if newer_history_sha is not None:
+                        new_id, new_approval, newer_check = locks.enter_context(
+                            retained_install_history(history_fd, expected, newer_history_sha,
+                                                     newer_manifest, identity_sha, owner, group))
+                        need(new_id not in ids and new_approval not in approvals,
+                             "candidate_cold_reinstall_history_alias")
+                        ids.add(new_id)
+                        approvals.add(new_approval)
+                        history_checks.append(newer_check)
 
                     def check():
                         parent_check()
                         history_check()
-                        rc()
-                        ac()
+                        scope_check()
+                        for history_guard in history_checks:
+                            history_guard()
                         need(directory(fd, owner, group) == anchor and
                              stamp(os.fstat(active)) == stamp(os.stat(ROOT.name, dir_fd=fd,
                                  follow_symlinks=False)) == active_stamp and
-                             stamp(os.fstat(old)) == stamp(os.stat(slot, dir_fd=fd,
-                                 follow_symlinks=False)) == old_stamp and
-                             verified_manifest(active, expected, owner, group) == new_manifest and
-                             verified_manifest(old, previous, owner, group) == old_manifest and
-                             history_snapshot(history_fd, old_manifest, owner, group, journal_name=retained) == history and
-                             history_snapshot(history_fd, old_manifest, owner, group, journal_name=archive) == history and
-                             archive_read_files(history_fd, retained, owner, group, completed) == source and
-                             archive_read_files(history_fd, archive, owner, group, completed) == source,
+                             stamp(os.fstat(inactive)) == stamp(os.stat(slot, dir_fd=fd,
+                                 follow_symlinks=False)) == inactive_stamp and
+                             verified_manifest(active, active_sha, owner, group) == active_manifest and
+                             verified_manifest(inactive, inactive_sha, owner, group) == inactive_manifest,
                              "candidate_cold_install_retained_evidence_changed")
 
                     def live(state, approval=None, journal_sha=None):
@@ -2062,14 +2109,14 @@ def cold_install_context(fd, previous, expected, history_fd, history_sha, identi
                                  "candidate_cold_install_live_history_exists")
                             return
                         with hold_retained_history(history_fd, HISTORY_ROOT.name, owner, group):
-                            observed = history_snapshot(history_fd, new_manifest, owner, group)
+                            observed = history_snapshot(history_fd, active_manifest, owner, group)
                             need(observed["state"] == state and observed["source_bindings_match"] is True,
                                  "candidate_cold_install_new_history_state")
                             with history_locked(history_fd, HISTORY_ROOT.name, owner, group) as (jfd, jc):
                                 review, _ = history_json(jfd, "review.json", owner, group, 2*1024*1024)
                                 binding, _ = history_json(jfd, "maintenance.json", owner, group, 4096)
-                                need(review["identity"] == identity_sha and review["id"] != old_review["id"] and
-                                     binding["approval"] == approval and approval != old_binding["approval"],
+                                need(review["identity"] == identity_sha and review["id"] not in ids and
+                                     binding["approval"] == approval and approval not in approvals,
                                      "candidate_cold_install_new_review_binding")
                                 if journal_sha is not None:
                                     _, actual = history_json(jfd, "transaction.json", owner, group)
@@ -2081,49 +2128,128 @@ def cold_install_context(fd, previous, expected, history_fd, history_sha, identi
                     yield active, live, check
                     check()
             finally:
-                os.close(old)
+                os.close(inactive)
         finally:
             os.close(active)
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
 
 
+# Historical packages may predate expected_identity in the managed request.
+# Use a fixed independently verified read-only identity observation, not a
+# trial write followed by fallback. The old native coordinator binds its
+# fresh reviewed identity to every guarded Apply stage.
+IDENTITY_PROBE = r"""
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+if not (os.geteuid() == os.getegid() == 0 and sys.flags.isolated and sys.dont_write_bytecode):
+    raise ValueError("broker_reinstall_identity_root_required")
+raw = sys.stdin.buffer.read(4097)
+request = json.loads(raw.decode("ascii"))
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+if (len(raw) > 4096 or type(request) is not dict or set(request) != {"nonce"} or
+    type(request["nonce"]) is not str or not re.fullmatch(r"[a-f0-9]{64}", request["nonce"]) or
+    raw != canonical(request)):
+    raise ValueError("broker_reinstall_identity_request")
+root = Path("/opt/linuxmailrelay365/primary-tpm-broker-candidate")
+sys.path.insert(0, str(root))
+import m365_tpm_broker_identity as identity
+digest = identity.read_primary_snapshot().approval_digest()
+if type(digest) is not str or not re.fullmatch(r"[a-f0-9]{64}", digest):
+    raise ValueError("broker_reinstall_identity_unverified")
+sys.stdout.buffer.write(canonical({"schema":1,"nonce":request["nonce"],
+                                  "identity":digest,"changes_applied":False}))
+"""
+
+
+def invoke_identity_probe(active, expected, nonce, identity, runner=subprocess.run):
+    need(sha_value(nonce) and sha_value(identity), "candidate_cold_reinstall_identity_scope")
+    verified = verify(active, expected)
+    anchor = stamp(os.fstat(active))
+    def check():
+        need(stamp(os.stat(str(ROOT), follow_symlinks=False)) ==
+             stamp(os.fstat(active)) == anchor,
+             "candidate_cold_reinstall_identity_package_changed")
+    check()
+    result = runner(["/usr/bin/python3", "-I", "-B", "-c", IDENTITY_PROBE],
+                    input=canonical({"nonce":nonce}), stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, timeout=60, check=True, cwd="/",
+                    env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C"})
+    check()
+    need(verify(active, expected) == verified, "candidate_cold_reinstall_identity_package_changed")
+    check()
+    raw = result.stdout
+    need(type(raw) is bytes and 0 < len(raw) <= 4096, "candidate_cold_reinstall_identity_receipt")
+    value = json.loads(raw.decode("ascii"), object_pairs_hook=unique)
+    need(raw == canonical(value) and type(value) is dict and
+         set(value) == {"schema","nonce","identity","changes_applied"} and
+         type(value["schema"]) is int and value["schema"] == 1 and value["nonce"] == nonce and
+         value["identity"] == identity and value["changes_applied"] is False,
+         "candidate_cold_reinstall_identity_changed")
+
+
 def cold_install(fd, previous, expected, history_fd, nonce, history_sha, identity_sha,
                  maintenance, confirmation, maintenance_confirmation, exclusion, *,
                  selected=None, approval=None, owner=0, group=0,
-                 parent_check=lambda: None, history_check=lambda: None, runner=subprocess.run):
-    """Prepare or apply a new seven-stage plan, never reuse an old approval."""
-    preparing = confirmation == COLD_PREPARE_CONFIRM
+                 parent_check=lambda: None, history_check=lambda: None, runner=subprocess.run,
+                 restoring=False, newer_history_sha=None, identity_probe=invoke_identity_probe):
+    """Prepare or apply a fresh plan; never reuse any retained approval."""
+    need(type(restoring) is bool, "candidate_cold_install_scope")
+    prepare_confirm = COLD_REINSTALL_PREPARE if restoring else COLD_PREPARE_CONFIRM
+    apply_confirm = COLD_REINSTALL_APPLY if restoring else COLD_APPLY_CONFIRM
+    preparing = confirmation == prepare_confirm
     need(all(sha_value(x) for x in (nonce, maintenance, identity_sha)) and
          maintenance_confirmation == MAINTENANCE_CONFIRM and exclusion == RETIRE_EXCLUSION and
          ((preparing and type(selected) is int and 201 <= selected <= 999 and approval is None) or
-          (confirmation == COLD_APPLY_CONFIRM and selected is None and sha_value(approval))),
+          (confirmation == apply_confirm and selected is None and sha_value(approval))),
          "candidate_cold_install_confirmation")
+    active_sha = previous if restoring else expected
     with cold_install_context(fd, previous, expected, history_fd, history_sha, identity_sha,
-                              owner, group, parent_check, history_check) as (active, live, check):
+                              owner, group, parent_check, history_check, restoring=restoring,
+                              newer_history_sha=newer_history_sha) as (active, live, check):
+        # The historical managed protocol is kept intact. Its native
+        # coordinator verifies the fresh review identity during Apply.
+        options = {} if restoring else {"expected_identity":identity_sha}
         if preparing:
             live("absent")
-            result = prepare_managed(active, expected, nonce, maintenance, selected,
-                        PREPARE_CONFIRM, maintenance_confirmation, runner, expected_identity=identity_sha)
+            if restoring:
+                identity_probe(active, active_sha, nonce, identity_sha, runner)
+                live("absent")
+            result = prepare_managed(active, active_sha, nonce, maintenance, selected,
+                        PREPARE_CONFIRM, maintenance_confirmation, runner, **options)
             receipt = result["managed_prepare"]
             live("prepared", receipt["approval"])
-            state = "candidate_cold_install_prepared"
+            state = "candidate_cold_reinstall_prepared" if restoring else "candidate_cold_install_prepared"
         else:
             live("prepared", approval)
-            result = apply_managed(active, expected, nonce, maintenance, approval,
-                        APPLY_CONFIRM, maintenance_confirmation, runner, expected_identity=identity_sha)
+            if restoring:
+                identity_probe(active, active_sha, nonce, identity_sha, runner)
+                live("prepared", approval)
+            result = apply_managed(active, active_sha, nonce, maintenance, approval,
+                        APPLY_CONFIRM, maintenance_confirmation, runner, **options)
             receipt = result["managed_apply"]
             live("installed", approval, receipt["journal"])
-            state = "candidate_cold_install_applied"
+            state = "candidate_cold_reinstall_applied" if restoring else "candidate_cold_install_applied"
+        if restoring:
+            identity_probe(active, active_sha, nonce, identity_sha, runner)
+            live("prepared", receipt["approval"]) if preparing else live("installed", approval, receipt["journal"])
         check()
-        return {"schema":1,"nonce":nonce,"state":state,
-                "previous_manifest_sha256":previous,"manifest_sha256":expected,
+        result = {"schema":1,"nonce":nonce,"state":state,
+                "previous_manifest_sha256":expected if restoring else previous,"manifest_sha256":active_sha,
                 "retired_history_sha256":history_sha,"identity_sha256":identity_sha,
                 "managed_receipt":receipt,"previous_package_retained":True,
                 "history_retained":True,"identity_verified":True,
                 "runtime_installed":not preparing,"postfix_cutover_performed":False,
                 "cloud_delivery_verified":False,"physical_tpm_verified":False,
                 "kernel_exclusion_proven":False,"automatic_retry":False,"production_ready":False}
+        if restoring:
+            result.update(direction="reinstall_original", newer_history_sha256=newer_history_sha)
+        return result
 
 
 def installed_review(fd, expected, nonce, runner=subprocess.run):
@@ -2301,6 +2427,9 @@ def main():
     modes.add_argument("--restore-cold-package", action="store_true")
     modes.add_argument("--prepare-cold-install", action="store_true")
     modes.add_argument("--apply-cold-install", action="store_true")
+    modes.add_argument("--prepare-cold-reinstall", action="store_true")
+    modes.add_argument("--apply-cold-reinstall", action="store_true")
+    parser.add_argument("--newer-history-sha")
     parser.add_argument("--reverse-migration", action="store_true")
     parser.add_argument("--historical-identity-sha")
     parser.add_argument("--retired-history-sha")
@@ -2345,7 +2474,10 @@ def main():
              "candidate_package_unexpected_switch_fields")
         cold_restoring = args.review_cold_restore or args.restore_cold_package
         cold = args.review_cold_activation or args.activate_cold_package or cold_restoring
-        cold_installing = args.prepare_cold_install or args.apply_cold_install
+        reinstalling = args.prepare_cold_reinstall or args.apply_cold_reinstall
+        cold_installing = args.prepare_cold_install or args.apply_cold_install or reinstalling
+        need(reinstalling or args.newer_history_sha is None, "candidate_cold_reinstall_unexpected_history")
+        need(args.newer_history_sha is None or sha_value(args.newer_history_sha), "candidate_cold_reinstall_history_digest")
         need(cold_installing or args.historical_identity_sha is None, "candidate_cold_unexpected_identity")
         reverse_migration = args.reverse_migration
         need(not reverse_migration or ((args.review_runtime_migration or args.archive_runtime_history or
@@ -2364,9 +2496,9 @@ def main():
         if not (cold_installing or args.prepare_managed_candidate or args.apply_managed_candidate or args.rollback_managed_candidate or args.prepare_reboot_candidate or args.execute_reboot_candidate):
             need(args.maintenance_sha is None and args.maintenance_confirmation is None,
                  "candidate_package_unexpected_maintenance_fields")
-        need(args.prepare_managed_candidate or args.prepare_cold_install or args.selected_id is None,
+        need(args.prepare_managed_candidate or args.prepare_cold_install or args.prepare_cold_reinstall or args.selected_id is None,
              "candidate_package_unexpected_selected_id")
-        need(args.apply_cold_install or args.apply_managed_candidate or args.rollback_managed_candidate or args.prepare_reboot_candidate or args.execute_reboot_candidate or args.approval_sha is None,
+        need(args.apply_cold_install or args.apply_cold_reinstall or args.apply_managed_candidate or args.rollback_managed_candidate or args.prepare_reboot_candidate or args.execute_reboot_candidate or args.approval_sha is None,
              "candidate_package_unexpected_approval")
         need(args.rollback_managed_candidate or args.prepare_reboot_candidate or args.execute_reboot_candidate or args.journal_sha is None,
              "candidate_package_unexpected_journal")
@@ -2380,15 +2512,18 @@ def main():
                  args.retired_history_sha, args.historical_identity_sha, args.maintenance_sha)) and
                  args.previous_manifest_sha != args.expected_manifest_sha and
                  args.maintenance_confirmation == MAINTENANCE_CONFIRM and args.retirement_exclusion == RETIRE_EXCLUSION and
-                 ((args.prepare_cold_install and args.confirm == COLD_PREPARE_CONFIRM and
-                   type(args.selected_id) is int and 201 <= args.selected_id <= 999) or
-                  (args.apply_cold_install and args.confirm == COLD_APPLY_CONFIRM and sha_value(args.approval_sha))),
+                 (((args.prepare_cold_install and args.confirm == COLD_PREPARE_CONFIRM) or
+                   (args.prepare_cold_reinstall and args.confirm == COLD_REINSTALL_PREPARE)) and
+                   type(args.selected_id) is int and 201 <= args.selected_id <= 999 or
+                  ((args.apply_cold_install and args.confirm == COLD_APPLY_CONFIRM) or
+                   (args.apply_cold_reinstall and args.confirm == COLD_REINSTALL_APPLY)) and sha_value(args.approval_sha)),
                  "candidate_cold_install_confirmation")
             with staging_parent(create=False) as (fd, check), history_parent() as (hfd, hcheck):
                 result = cold_install(fd,args.previous_manifest_sha,args.expected_manifest_sha,hfd,args.nonce,
                     args.retired_history_sha,args.historical_identity_sha,args.maintenance_sha,args.confirm,
                     args.maintenance_confirmation,args.retirement_exclusion,selected=args.selected_id,
-                    approval=args.approval_sha,parent_check=check,history_check=hcheck)
+                    approval=args.approval_sha,parent_check=check,history_check=hcheck,
+                    restoring=reinstalling,newer_history_sha=args.newer_history_sha)
         elif args.execute_reboot_candidate:
             need(os.geteuid() == os.getegid() == 0 and sys.flags.isolated and
                  sys.dont_write_bytecode and args.nonce is not None,
