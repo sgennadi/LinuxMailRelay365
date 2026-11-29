@@ -989,6 +989,63 @@ internal static class PrimaryTpmBrokerPackageClient
         try{BuildRecovery(nonce,rebootPlan,true);return false;}catch(InvalidDataException){}
         try{BuildRecovery(nonce,childPlan,false);return false;}catch(InvalidDataException){}
         try{BuildRecovery(nonce,childPlan with {Proposal="invalid;echo injected"},true);return false;}catch(InvalidDataException){}
+        string updateLocal=EmbeddedManifestSha(),updateOld=new('7',64);
+        var updateStage=BuildUpdateStage(nonce,updateOld);
+        if(updateStage.ManifestSha!=updateLocal ||
+            !updateStage.Script.Contains("--stage-update-candidate --previous-manifest-sha="+updateOld,StringComparison.Ordinal))return false;
+        string StageReceipt(bool written)=>JsonSerializer.Serialize(new {
+            schema=1,nonce,state=written?"candidate_update_staged":"candidate_update_already_present",
+            manifest_sha256=updateLocal,previous_manifest_sha256=updateOld,files=updateStage.Files,
+            package_files_written=written,active_package_changed=false,journals_changed=false,
+            services_changed=false,installer_executed=false,activation_supported=false,publisher_verified=false,production_ready=false});
+        if(ParseUpdateStage(StageReceipt(true),nonce,updateStage,updateOld)!="candidate_update_staged" ||
+            ParseUpdateStage(StageReceipt(false),nonce,updateStage,updateOld)!="candidate_update_already_present")return false;
+        try{ParseUpdateStage(StageReceipt(true).Replace("\"journals_changed\":false","\"journals_changed\":true"),nonce,updateStage,updateOld);return false;}catch(InvalidDataException){}
+        try{BuildUpdateStage(nonce,"unsafe;echo 1");return false;}catch(InvalidDataException){}
+        var updateHistory=new SortedDictionary<string,object?>(StringComparer.Ordinal){
+            ["state"]="absent",["digest"]=null,["source_bindings_match"]=null};
+        string UpdateReviewReceipt(bool reverse,string file=Verifier,bool compatible=true)
+        {
+            var ev=new SortedDictionary<string,object?>(StringComparer.Ordinal){
+                ["schema"]=1,["previous_manifest_sha256"]=reverse?updateLocal:updateOld,
+                ["manifest_sha256"]=reverse?updateOld:updateLocal,["changed_files"]=new[]{file},
+                ["history"]=updateHistory,["verifier_only_compatible"]=compatible,
+                ["direction"]=reverse?"reverse":"forward",["exchange_slot"]=UpdateSlotPrefix+updateLocal};
+            byte[] bytes=JsonSerializer.SerializeToUtf8Bytes(ev);
+            return JsonSerializer.Serialize(new {schema=1,nonce,state="candidate_update_compatibility_reviewed",
+                evidence=ev,review_sha256=Sha(bytes),activation_supported=false,native_host_verified=false,
+                publisher_verified=false,changes_applied=false,production_ready=false});
+        }
+        foreach(bool reverse in new[]{false,true})
+        {
+            var reviewCheck=BuildUpdateReview(nonce,updateOld,reverse);
+            string reviewRaw=UpdateReviewReceipt(reverse);
+            var plan=ParseUpdateReview(reviewRaw,nonce,reviewCheck,updateOld,reverse);
+            if(!plan.CanSwitch || plan.Reverse!=reverse || plan.Target!=reviewCheck.ManifestSha)return false;
+            var switchCheck=BuildUpdateSwitch(nonce,updateOld,plan);
+            if(!switchCheck.Script.Contains(reverse?"--restore-update-candidate":"--switch-update-candidate",StringComparison.Ordinal) ||
+                !switchCheck.Script.Contains("--update-review-sha="+plan.ReviewSha,StringComparison.Ordinal))return false;
+            string switchRaw=JsonSerializer.Serialize(new {schema=1,nonce,
+                state=reverse?"candidate_package_restored":"candidate_package_switched",
+                previous_manifest_sha256=plan.Previous,manifest_sha256=plan.Target,review_sha256=plan.ReviewSha,
+                exchange_slot=plan.Slot,history=updateHistory,active_package_changed=true,previous_package_retained=true,
+                journals_changed=false,services_changed=false,installer_executed=false,native_host_verified=false,
+                kernel_exclusion_proven=false,automatic_retry=false,production_ready=false});
+            if(ParseUpdateSwitch(switchRaw,nonce,switchCheck,plan)!=(reverse?"candidate_package_restored":"candidate_package_switched"))return false;
+            foreach(string bad in new[]{switchRaw.Replace("\"automatic_retry\":false","\"automatic_retry\":true"),
+                switchRaw.Replace("\"previous_package_retained\":true","\"previous_package_retained\":false"),
+                switchRaw.Replace(plan.ReviewSha,new string('0',64))})
+            {
+                try{ParseUpdateSwitch(bad,nonce,switchCheck,plan);return false;}catch(InvalidDataException){}
+            }
+            var incompatible=ParseUpdateReview(UpdateReviewReceipt(reverse,"m365_tpm_broker_transaction.py",false),
+                nonce,reviewCheck,updateOld,reverse);
+            if(incompatible.CanSwitch)return false;
+            try{BuildUpdateSwitch(nonce,updateOld,incompatible);return false;}catch(InvalidDataException){}
+            try{ParseUpdateReview(UpdateReviewReceipt(reverse,"m365_tpm_broker_transaction.py",true),
+                nonce,reviewCheck,updateOld,reverse);return false;}catch(InvalidDataException){}
+            try{ParseUpdateReview(reviewRaw.Replace(plan.ReviewSha,new string('0',64)),nonce,reviewCheck,updateOld,reverse);return false;}catch(InvalidDataException){}
+        }
         return true;
     }
 }
