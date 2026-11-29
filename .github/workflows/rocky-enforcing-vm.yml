@@ -135,7 +135,7 @@ jobs:
     name: Rocky 10.3 TPM Broker real reboot acceptance (swtpm)
     if: github.ref_name == 'feature/primary-tpm-broker-reboot-review' || github.ref_name == 'feature/primary-tpm-broker-integrated-acceptance' || github.ref_name == 'feature/primary-tpm-broker-reboot-native-rollback'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v5
         with:
