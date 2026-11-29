@@ -2182,5 +2182,199 @@ class CandidatePackageTests(unittest.TestCase):
                     self.assertEqual(V.main(),1)
 
 
+    def test_interrupted_rollback_executes_real_journal_engine_in_fixture(self):
+        # Run the fixed embedded adapter with a real durable Journal and
+        # simulated native stages. Never access /opt, /var/lib or host TPM.
+        spec=importlib.util.spec_from_file_location("fixture_transaction",
+                    ROOT/"linux/m365_tpm_broker_transaction.py")
+        T=importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(T)
+        program=compile(V.INTERRUPTED_ROLLBACK,"<interrupted-rollback>","exec")
+        for phase,after,drift in (("install",False,False),("install",True,False),
+                                  ("rollback",False,False),("rollback",True,False),
+                                  ("install",True,True)):
+            with self.subTest(phase=phase,after=after,drift=drift), tempfile.TemporaryDirectory() as d:
+                folder=Path(d)
+                folder.chmod(0o700)
+                value=self.interrupted_receipt(phase,3,True,after)
+                original=value["journal"]
+                review={"id":original["id"],"identity":value["identity"],"boot":value["boot"]}
+                original["plan"]["preview"]=T.digest(review)
+                original["approval"]=T.digest(original["plan"])
+                pp=b"fixture policy"
+                bound=T.canonical({"schema":1,"maintenance":value["maintenance"],
+                    "approval":original["approval"],"review":T.digest(review),
+                    "policy":V.sha(pp)})
+                for name,raw in ((T.LOCK,b""),(T.STATE,T.canonical(original)),
+                                 ("review.json",T.canonical(review)),("reviewed-policy.pp",pp),
+                                 ("maintenance.json",bound)):
+                    p=folder/name
+                    p.write_bytes(raw)
+                    p.chmod(0o600)
+                fd=os.open(folder,V.DIR_FLAGS)
+                try:
+                    journal=T.Journal(fd,owner=os.getuid())
+                    expected="2"*64
+                    evidence=V.interrupted_evidence(value,expected,value["nonce"])
+                    approved=V.sha(V.canonical(evidence))
+                    observed={item["name"]:item["fingerprint"] for item in value["observations"]}
+                    if drift:
+                        observed[original["pending"]["name"]]="b"*64 if after else "c"*64
+                    actions=[]
+                    def sample(name):
+                        return observed[name]
+                    inspector=SimpleNamespace(platform=lambda:review["boot"],postfix_evidence=lambda:None)
+                    def maintenance_guard(stage=None,direction=None):
+                        self.assertTrue((stage,direction)==(None,None) or
+                                        (stage in T.STAGES and direction=="rollback"))
+                    @contextlib.contextmanager
+                    def maintenance(expected,confirmation,selected,action):
+                        self.assertEqual((expected,confirmation,selected,action),
+                                         (value["maintenance"],V.MAINTENANCE_CONFIRM,inspector,"rollback"))
+                        yield SimpleNamespace(guard=maintenance_guard)
+                    @contextlib.contextmanager
+                    def existing_journal(existing_lock=False):
+                        self.assertTrue(existing_lock)
+                        with journal.exclusive(create=False):
+                            yield journal,journal.check
+                    def read_file(directory,name,*args):
+                        self.assertEqual(directory,fd)
+                        return (folder/name).read_bytes()
+                    def verify_binding(record,expected):
+                        record.check()
+                        self.assertEqual((folder/"maintenance.json").read_bytes(),expected)
+                    @contextlib.contextmanager
+                    def coordinator(saved,policy,guard,selected):
+                        self.assertEqual((saved,policy,selected),(review,pp,inspector))
+                        def mutate(name,direction):
+                            guard(name,direction)
+                            self.assertEqual(direction,"rollback")
+                            self.assertEqual(journal.read()["pending"],{"name":name,"direction":direction})
+                            self.assertEqual(observed[name],"c"*64)
+                            actions.append(name)
+                            observed[name]="b"*64
+                        yield SimpleNamespace(plan=lambda:original["plan"],
+                            global_guard=lambda:guard(),probe=sample,mutate=mutate)
+                    C=SimpleNamespace(HERE=Path("/opt/linuxmailrelay365/primary-tpm-broker-candidate"),
+                        REVIEW="review.json",POLICY_PACKAGE="reviewed-policy.pp",
+                        load_preview=lambda:inspector,read_review=lambda record:(review,pp),
+                        identity=SimpleNamespace(read_primary_snapshot=lambda:
+                            SimpleNamespace(approval_digest=lambda:review["identity"])),
+                        files=SimpleNamespace(read_regular=read_file),native_coordinator=coordinator)
+                    I=SimpleNamespace(C=C,T=T,M=SimpleNamespace(CONFIRM=V.MAINTENANCE_CONFIRM,
+                        native_session=maintenance),BINDING="maintenance.json",MAX_BINDING=4096,
+                        journal=existing_journal,binding_bytes=lambda *args:bound,verify_binding=verify_binding)
+                    request={"nonce":value["nonce"],"evidence":evidence,"approval":approved,
+                        "confirmation":V.INTERRUPTED_ROLLBACK_CONFIRM,"exclusion":V.RETIRE_EXCLUSION,
+                        "maintenance_confirmation":V.MAINTENANCE_CONFIRM}
+                    output=io.BytesIO()
+                    with patch.dict(sys.modules,{"m365_tpm_broker_installer":I}), \
+                         patch.object(sys,"path",list(sys.path)), \
+                         patch.object(sys,"flags",SimpleNamespace(isolated=1)), \
+                         patch.object(sys,"dont_write_bytecode",True), \
+                         patch.object(sys,"stdin",SimpleNamespace(buffer=io.BytesIO(V.canonical(request)))), \
+                         patch.object(sys,"stdout",SimpleNamespace(buffer=output)), \
+                         patch.object(os,"geteuid",return_value=0),patch.object(os,"getegid",return_value=0):
+                        if drift:
+                            with self.assertRaisesRegex(T.Refused,"rollback_review_changed"):
+                                exec(program,{})
+                        else:
+                            exec(program,{})
+                    if drift:
+                        self.assertEqual(actions,[])
+                        self.assertEqual((folder/T.STATE).read_bytes(),T.canonical(original))
+                        self.assertEqual(output.getvalue(),b"")
+                    else:
+                        receipt=json.loads(output.getvalue())
+                        final=receipt["journal"]
+                        self.assertEqual(actions,evidence["rollback_order"])
+                        self.assertEqual(final["phase"],"rolled_back")
+                        self.assertEqual(final["completed"],0)
+                        self.assertEqual(V.interrupted_rollback_receipt(receipt,evidence,approved,value["nonce"]),
+                                         V.sha((folder/T.STATE).read_bytes()))
+                        self.assertEqual(set(observed.values()),{"b"*64})
+                        self.assertEqual((folder/"maintenance.json").read_bytes(),bound)
+                finally:
+                    os.close(fd)
+
+    def test_interrupted_rollback_rechecks_review_and_refuses_automatic_retry(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)/"candidate"
+            root.mkdir()
+            fd=os.open(root,V.DIR_FLAGS)
+            value=self.interrupted_receipt("install",3,True,True)
+            expected,nonce="2"*64,value["nonce"]
+            evidence=V.interrupted_evidence(value,expected,nonce)
+            approved=V.sha(V.canonical(evidence))
+            final=dict(value["journal"],phase="rolled_back",completed=0,pending=None,revision=30)
+            receipt={"schema":1,"nonce":nonce,"state":"interrupted_install_rolled_back",
+                "review_sha256":approved,"previous_journal":evidence["journal_sha256"],
+                "journal":final,"identity":value["identity"],"boot":value["boot"],
+                "restored_order":evidence["rollback_order"],"native_baseline_verified":True,
+                "automatic_retry":False,"production_ready":False}
+            calls=[]
+            def runner(command,**kwargs):
+                calls.append(command[-1])
+                if command[-1]==V.INTERRUPTED_PROBE:
+                    return SimpleNamespace(stdout=V.canonical(value))
+                self.assertEqual(command[-1],V.INTERRUPTED_ROLLBACK)
+                request=json.loads(kwargs["input"])
+                self.assertEqual(request["approval"],approved)
+                self.assertEqual(request["evidence"],evidence)
+                return SimpleNamespace(stdout=V.canonical(receipt))
+            def run(digest=approved,confirm=V.INTERRUPTED_ROLLBACK_CONFIRM,
+                    exclusion=V.RETIRE_EXCLUSION,observe=runner):
+                return V.rollback_interrupted(fd,expected,nonce,digest,confirm,exclusion,
+                                               V.MAINTENANCE_CONFIRM,observe)
+            try:
+                with patch.object(V,"ROOT",root), \
+                     patch.object(V,"verify",return_value={"manifest_sha256":expected}):
+                    for kwargs in ({"confirm":"wrong"},{"exclusion":""}):
+                        with self.assertRaisesRegex(ValueError,"rollback_confirmation"):
+                            run(**kwargs)
+                    self.assertEqual(calls,[])
+                    with self.assertRaisesRegex(ValueError,"rollback_review_changed"):
+                        run(digest="0"*64)
+                    self.assertEqual(calls,[V.INTERRUPTED_PROBE])
+                    calls.clear()
+                    result=run()
+                    self.assertEqual(calls,[V.INTERRUPTED_PROBE,V.INTERRUPTED_ROLLBACK])
+                    self.assertTrue(result["runtime_restored"])
+                    self.assertFalse(result["automatic_retry"])
+                    self.assertFalse(result["production_ready"])
+                    calls.clear()
+                    def lost(command,**kwargs):
+                        if command[-1]==V.INTERRUPTED_ROLLBACK:
+                            calls.append(command[-1])
+                            raise OSError("outcome unknown")
+                        return runner(command,**kwargs)
+                    with self.assertRaisesRegex(OSError,"outcome unknown"):
+                        run(observe=lost)
+                    self.assertEqual(calls,[V.INTERRUPTED_PROBE,V.INTERRUPTED_ROLLBACK])
+                    for key,bad in (("automatic_retry",True),("identity","0"*64),
+                                    ("restored_order",[]),("previous_journal","0"*64)):
+                        with self.assertRaises(ValueError):
+                            V.interrupted_rollback_receipt(dict(receipt,**{key:bad}),evidence,approved,nonce)
+                    with self.assertRaises(ValueError):
+                        V.interrupted_rollback_receipt(dict(receipt,journal=dict(final,revision=0)),
+                                                        evidence,approved,nonce)
+            finally:
+                os.close(fd)
+
+    def test_interrupted_rollback_cli_requires_distinct_confirmation_and_review(self):
+        base=["verify","--expected-manifest-sha","a"*64,"--nonce","b"*64,
+              "--rollback-interrupted-candidate","--maintenance-confirmation",V.MAINTENANCE_CONFIRM]
+        with patch.object(V,"staging_parent",side_effect=AssertionError), \
+             contextlib.redirect_stderr(io.StringIO()):
+            for extra in ([],["--confirm",V.ROLLBACK_CONFIRM],
+                          ["--confirm",V.INTERRUPTED_ROLLBACK_CONFIRM,"--interrupted-review-sha","c"*64],
+                          ["--confirm",V.INTERRUPTED_ROLLBACK_CONFIRM,"--interrupted-review-sha","bad",
+                           "--retirement-exclusion",V.RETIRE_EXCLUSION],
+                          ["--confirm",V.INTERRUPTED_ROLLBACK_CONFIRM,"--interrupted-review-sha","c"*64,
+                           "--retirement-exclusion",V.RETIRE_EXCLUSION,"--maintenance-sha","d"*64]):
+                with patch.object(sys,"argv",base+extra):
+                    self.assertEqual(V.main(),1)
+
+
 if __name__=="__main__":
     unittest.main()
