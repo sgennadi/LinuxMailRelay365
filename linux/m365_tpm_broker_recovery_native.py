@@ -211,7 +211,7 @@ class NativeBackend:
 
 
 def execute_native(original, install_approval, proposal_approval, confirmation,
-                   exclusive, inspector=None, primary=None):
+                   exclusive, inspector=None, primary=None, expected_initial=None):
     """Privileged candidate assembly, intentionally no production entrypoint."""
     original.check()
     need(os.geteuid() == 0 and original.owner == 0 and confirmation == E.EXECUTE and
@@ -245,4 +245,4 @@ def execute_native(original, install_approval, proposal_approval, confirmation,
         return E.execute(original, install_approval, proposal_approval, confirmation,
                          inspector.platform, lambda: V.native_preview(
                              original, install_approval, target_approval, exclusive, inspector),
-                         backend)
+                         backend, expected_initial=expected_initial)
