@@ -2425,7 +2425,7 @@ def interrupted_review(fd, expected, nonce, runner=subprocess.run):
 
 # A new boot must never authorize the old device mutation or reuse its
 # maintenance digest. Observe the historical package in read-only mode.
-NEW_BOOT_INTERRUPTED_PROBE = r"""
+NEW_BOOT_INTERRUPTED_NATIVE = r"""
 import json
 import os
 from pathlib import Path
@@ -2440,6 +2440,131 @@ import m365_tpm_broker_recovery_native as N
 C, T, M = I.C, I.T, I.M
 D, A = C.device, C.activation
 need = T.need
+def forbidden(*args, **kwargs):
+    raise T.Refused("broker_interrupted_reboot_read_only")
+
+def observe_interrupted_new_boot(record, inspector, nonce, review_target=False):
+    # Native observation under caller-owned existing journal lock; no writes.
+    need(T.sha(nonce) and type(review_target) is bool, "broker_interrupted_reboot_request")
+    fd = record.fd
+    state = record.read()
+    need(state["phase"] in ("install", "rollback"),
+         "broker_interrupted_reboot_not_in_progress")
+    review, pp = C.read_review(record)
+    a, p, d, activation = C.decode_review(review)
+    bound = C.files.read_regular(fd, I.BINDING, 0, 0, 0o600, I.MAX_BINDING)
+    binding = json.loads(bound.decode("ascii"), object_pairs_hook=T.unique)
+    approval, historical_maintenance = state["approval"], binding["maintenance"]
+    boot = inspector.platform()
+    need(boot != review["boot"] and d.baseline.boot == review["boot"] and
+         bound == I.binding_bytes(record, historical_maintenance, approval) and
+         review["id"] == state["id"] and state["plan"]["preview"] == T.digest(review),
+         "broker_interrupted_reboot_binding_or_boot")
+
+    def guard():
+        record.check()
+        I.verify_binding(record, bound)
+        need(record.read() == state and C.read_review(record) == (review, pp) and
+             inspector.platform() == boot and
+             C.identity.read_primary_snapshot().approval_digest() == review["identity"],
+             "broker_interrupted_reboot_history_or_identity_changed")
+        inspector.postfix_evidence()
+        record.check()
+
+    guard()
+    with C.files.open_candidate_files(C.HERE, review["sources"], review["id"], forbidden) as files:
+        coordinator = C.Coordinator(review, files, C.account.AccountStage(a, forbidden),
+            C.policy.PolicyStage(p, pp, forbidden), D.DeviceStage(d, forbidden),
+            A.ActivationStage(activation, forbidden), forbidden, forbidden, forbidden)
+        need(coordinator.plan() == state["plan"], "broker_interrupted_reboot_plan_changed")
+
+        def sample():
+            guard()
+            maintenance = M.native_review(inspector)
+            need(maintenance["digest"] == T.digest(maintenance["evidence"]) and
+                 maintenance["evidence"]["boot"] == boot and
+                 maintenance["evidence"]["identity"] == review["identity"] and
+                 maintenance["kernel_exclusion_proven"] is False and
+                 maintenance["operator_exclusion_required"] is True,
+                 "broker_interrupted_reboot_maintenance_unverified")
+            actual = D.validate_evidence(D.observe_native())
+            need(actual.boot == boot and actual.sysfs == d.baseline.sysfs and
+                 actual.label == d.baseline.label and actual.uid == d.baseline.uid,
+                 "broker_interrupted_reboot_device_identity_changed")
+            # A reboot can reset the DAC or reapply the rule. Only
+            # recognize the two reviewed logical ownership/mode pairs.
+            # Never project the old inode onto the new device.
+            before = actual._replace(gid=d.baseline.gid, mode=d.baseline.mode)
+            after = actual._replace(gid=d.signer_gid, mode=0o660)
+            need(before != after and actual in (before, after),
+                 "broker_interrupted_reboot_foreign_device_dac")
+            position = "before" if actual == before else "after"
+            invocation = None
+            observations = []
+            for index, item in enumerate(state["plan"]["stages"]):
+                guard()
+                name = item["name"]
+                if name == "device":
+                    fingerprint = item[position]
+                else:
+                    fingerprint = T.observe(item, coordinator.probe)
+                    if state["pending"] is None or name != state["pending"]["name"]:
+                        need(fingerprint == item["after" if index < state["completed"] else "before"],
+                             "broker_interrupted_reboot_persistent_stage_changed")
+                    if name == "activation" and fingerprint == item["after"]:
+                        status = A.show(A.command, A.KEYS)
+                        need(A.active(status), "broker_interrupted_reboot_activation_unverified")
+                        invocation = status["InvocationID"]
+                observations.append({"name":name,"fingerprint":fingerprint})
+            # Capture the complete rule inventory but do not assert
+            # that the historical target DAC remains appropriate.
+            inventory = N.V.udev_inventory()
+            target_review = None
+            if review_target:
+                positions = [item["fingerprint"] == stage["after"] for item, stage in
+                             zip(observations, state["plan"]["stages"])]
+                count = sum(positions)
+                need(positions == [index < count for index in range(len(T.STAGES))],
+                     "broker_interrupted_reboot_target_nonprefix")
+                account_installed = positions[T.STAGES.index("account")]
+                rule_installed = positions[T.STAGES.index("udev_rule")]
+                if not positions[T.STAGES.index("activation")]:
+                    C.account.ensure_idle(a)
+                rebased = D.validate(D.Spec(before,d.signer_uid,d.signer_gid))
+                need(D.DeviceStage(rebased,forbidden).after == after,
+                     "broker_interrupted_reboot_target_device_changed")
+                rule_bytes = C.files.reviewed_payloads(C.HERE,review["sources"])["udev_rule"][C.files.RULE]
+                normalized_rule = N.normalized_udev(inventory,rule_bytes,{rule_installed})
+                group = N.normalized_group(a,before,{account_installed})
+                target_review = {"target_device":before._asdict(),
+                    "target_group_sha256":T.digest(group),"normalized_udev_sha256":normalized_rule,
+                    "account_installed":account_installed,"rule_installed":rule_installed}
+            need(D.observe_native() == actual and M.native_review(inspector) == maintenance,
+                 "broker_interrupted_reboot_observation_changed")
+            guard()
+            result = {"maintenance":maintenance["digest"],"device":actual._asdict(),
+                      "udev":T.digest(inventory),"invocation":invocation,
+                      "observations":observations}
+            if target_review is not None:
+                result["target"] = target_review
+            return result
+        first = sample()
+        need(sample() == first and coordinator.plan() == state["plan"],
+             "broker_interrupted_reboot_observation_changed")
+    guard()
+    target = first.pop("target",None)
+    result = {"schema":1,"nonce":nonce,"state":"interrupted_new_boot_observed",
+        "journal":state,"previous_boot":review["boot"],"current_boot":boot,
+        "historical_maintenance":historical_maintenance,"identity":review["identity"],
+        "device_spec":{"baseline":d.baseline._asdict(),"signer_uid":d.signer_uid,
+                       "signer_gid":d.signer_gid},"sample":first,"changes_applied":False}
+    if target is not None:
+        result["target"] = target
+    return result
+"""
+
+
+NEW_BOOT_INTERRUPTED_PROBE = NEW_BOOT_INTERRUPTED_NATIVE + r"""
 raw = sys.stdin.buffer.read(4097)
 request = json.loads(raw.decode("ascii"), object_pairs_hook=T.unique)
 need(C.HERE == root and len(raw) <= 4096 and type(request) is dict and
@@ -2448,9 +2573,6 @@ need(C.HERE == root and len(raw) <= 4096 and type(request) is dict and
      T.sha(request["nonce"]) and raw == T.canonical(request),
      "broker_interrupted_reboot_request")
 inspector = C.load_preview()
-
-def forbidden(*args, **kwargs):
-    raise T.Refused("broker_interrupted_reboot_read_only")
 
 with C.files.open_trusted_directory(I.ROOT.parent) as parent:
     fd = os.open(I.ROOT.name, C.files.DIR_FLAGS, dir_fd=parent)
@@ -2463,119 +2585,8 @@ with C.files.open_trusted_directory(I.ROOT.parent) as parent:
                  "broker_interrupted_reboot_journal_changed")
 
         with I.read_prepared(fd, check_path, installed=True) as record:
-            state = record.read()
-            need(state["phase"] in ("install", "rollback"),
-                 "broker_interrupted_reboot_not_in_progress")
-            review, pp = C.read_review(record)
-            a, p, d, activation = C.decode_review(review)
-            bound = C.files.read_regular(fd, I.BINDING, 0, 0, 0o600, I.MAX_BINDING)
-            binding = json.loads(bound.decode("ascii"), object_pairs_hook=T.unique)
-            approval, historical_maintenance = state["approval"], binding["maintenance"]
-            boot = inspector.platform()
-            need(boot != review["boot"] and d.baseline.boot == review["boot"] and
-                 bound == I.binding_bytes(record, historical_maintenance, approval) and
-                 review["id"] == state["id"] and state["plan"]["preview"] == T.digest(review),
-                 "broker_interrupted_reboot_binding_or_boot")
-
-            def guard():
-                record.check()
-                I.verify_binding(record, bound)
-                need(record.read() == state and C.read_review(record) == (review, pp) and
-                     inspector.platform() == boot and
-                     C.identity.read_primary_snapshot().approval_digest() == review["identity"],
-                     "broker_interrupted_reboot_history_or_identity_changed")
-                inspector.postfix_evidence()
-                record.check()
-
-            guard()
-            with C.files.open_candidate_files(C.HERE, review["sources"], review["id"], forbidden) as files:
-                coordinator = C.Coordinator(review, files, C.account.AccountStage(a, forbidden),
-                    C.policy.PolicyStage(p, pp, forbidden), D.DeviceStage(d, forbidden),
-                    A.ActivationStage(activation, forbidden), forbidden, forbidden, forbidden)
-                need(coordinator.plan() == state["plan"], "broker_interrupted_reboot_plan_changed")
-
-                def sample():
-                    guard()
-                    maintenance = M.native_review(inspector)
-                    need(maintenance["digest"] == T.digest(maintenance["evidence"]) and
-                         maintenance["evidence"]["boot"] == boot and
-                         maintenance["evidence"]["identity"] == review["identity"] and
-                         maintenance["kernel_exclusion_proven"] is False and
-                         maintenance["operator_exclusion_required"] is True,
-                         "broker_interrupted_reboot_maintenance_unverified")
-                    actual = D.validate_evidence(D.observe_native())
-                    need(actual.boot == boot and actual.sysfs == d.baseline.sysfs and
-                         actual.label == d.baseline.label and actual.uid == d.baseline.uid,
-                         "broker_interrupted_reboot_device_identity_changed")
-                    # A reboot can reset the DAC or reapply the rule. Only
-                    # recognize the two reviewed logical ownership/mode pairs.
-                    # Never project the old inode onto the new device.
-                    before = actual._replace(gid=d.baseline.gid, mode=d.baseline.mode)
-                    after = actual._replace(gid=d.signer_gid, mode=0o660)
-                    need(before != after and actual in (before, after),
-                         "broker_interrupted_reboot_foreign_device_dac")
-                    position = "before" if actual == before else "after"
-                    invocation = None
-                    observations = []
-                    for index, item in enumerate(state["plan"]["stages"]):
-                        guard()
-                        name = item["name"]
-                        if name == "device":
-                            fingerprint = item[position]
-                        else:
-                            fingerprint = T.observe(item, coordinator.probe)
-                            if state["pending"] is None or name != state["pending"]["name"]:
-                                need(fingerprint == item["after" if index < state["completed"] else "before"],
-                                     "broker_interrupted_reboot_persistent_stage_changed")
-                            if name == "activation" and fingerprint == item["after"]:
-                                status = A.show(A.command, A.KEYS)
-                                need(A.active(status), "broker_interrupted_reboot_activation_unverified")
-                                invocation = status["InvocationID"]
-                        observations.append({"name":name,"fingerprint":fingerprint})
-                    # Capture the complete rule inventory but do not assert
-                    # that the historical target DAC remains appropriate.
-                    inventory = N.V.udev_inventory()
-                    target_review = None
-                    if request.get("review_target") is True:
-                        positions = [item["fingerprint"] == stage["after"] for item, stage in
-                                     zip(observations, state["plan"]["stages"])]
-                        count = sum(positions)
-                        need(positions == [index < count for index in range(len(T.STAGES))],
-                             "broker_interrupted_reboot_target_nonprefix")
-                        account_installed = positions[T.STAGES.index("account")]
-                        rule_installed = positions[T.STAGES.index("udev_rule")]
-                        if not positions[T.STAGES.index("activation")]:
-                            C.account.ensure_idle(a)
-                        rebased = D.validate(D.Spec(before,d.signer_uid,d.signer_gid))
-                        need(D.DeviceStage(rebased,forbidden).after == after,
-                             "broker_interrupted_reboot_target_device_changed")
-                        rule_bytes = C.files.reviewed_payloads(C.HERE,review["sources"])["udev_rule"][C.files.RULE]
-                        normalized_rule = N.normalized_udev(inventory,rule_bytes,{rule_installed})
-                        group = N.normalized_group(a,before,{account_installed})
-                        target_review = {"target_device":before._asdict(),
-                            "target_group_sha256":T.digest(group),"normalized_udev_sha256":normalized_rule,
-                            "account_installed":account_installed,"rule_installed":rule_installed}
-                    need(D.observe_native() == actual and M.native_review(inspector) == maintenance,
-                         "broker_interrupted_reboot_observation_changed")
-                    guard()
-                    result = {"maintenance":maintenance["digest"],"device":actual._asdict(),
-                              "udev":T.digest(inventory),"invocation":invocation,
-                              "observations":observations}
-                    if target_review is not None:
-                        result["target"] = target_review
-                    return result
-                first = sample()
-                need(sample() == first and coordinator.plan() == state["plan"],
-                     "broker_interrupted_reboot_observation_changed")
-            guard()
-            target = first.pop("target",None)
-            result = {"schema":1,"nonce":request["nonce"],"state":"interrupted_new_boot_observed",
-                "journal":state,"previous_boot":review["boot"],"current_boot":boot,
-                "historical_maintenance":historical_maintenance,"identity":review["identity"],
-                "device_spec":{"baseline":d.baseline._asdict(),"signer_uid":d.signer_uid,
-                               "signer_gid":d.signer_gid},"sample":first,"changes_applied":False}
-            if target is not None:
-                result["target"] = target
+            result = observe_interrupted_new_boot(record, inspector, request["nonce"],
+                                                   request.get("review_target", False))
             sys.stdout.buffer.write(T.canonical(result))
     finally:
         os.close(fd)
