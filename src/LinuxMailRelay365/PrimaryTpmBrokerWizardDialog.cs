@@ -17,7 +17,9 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         Func<PrimaryTpmBrokerRebootPlan,Task<PrimaryTpmBrokerRebootPlan>> prepareRecovery,
         Func<PrimaryTpmBrokerRebootPlan,Task<string>> executeRecovery, Action guard,
         Func<string,string,string,string> tr, Func<IWin32Window,bool>? updatePackage=null,
-        Func<Task<string>>? reviewInterruptedNewBoot=null)
+        Func<Task<(string Report,PrimaryTpmBrokerInterruptedTarget? Target)>>? reviewInterruptedNewBoot=null,
+        Func<PrimaryTpmBrokerInterruptedTarget,Task<PrimaryTpmBrokerInterruptedPrepared>>? prepareInterruptedRecovery=null,
+        Func<PrimaryTpmBrokerInterruptedPrepared,Task<string>>? executeInterruptedRecovery=null)
     {
         Text=tr("TPM Broker | Мастер установки и восстановления",
             "TPM Broker | Install / Recovery wizard","TPM Broker | אשף התקנה ושחזור");
@@ -55,13 +57,15 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         var rollback=UiTheme.Action(tr("Откат (Preview)","Rollback (Preview)","שחזור (ניסיוני)"));
         var reboot=UiTheme.Action(tr("План после перезагрузки","Review after reboot","סקירה לאחר אתחול"));
         var interrupted=UiTheme.Action(tr("Проверить прерванную установку","Review interrupted install","בדיקת התקנה שנקטעה"));
+        var interruptedPrepare=UiTheme.Action(tr("Подготовить журнал отката","Prepare interrupted recovery","הכנת יומן שחזור"));
+        var interruptedExecute=UiTheme.Action(tr("Выполнить откат","Execute interrupted recovery","ביצוע שחזור התקנה"));
         var recoveryPrepare=UiTheme.Action(tr("Подготовить восстановление","Prepare recovery","הכנת שחזור"));
         var recoveryExecute=UiTheme.Action(tr("Выполнить восстановление","Execute recovery","ביצוע שחזור"));
         var back=UiTheme.Action(tr("Назад","Back","חזרה"));
         var next=UiTheme.Action(tr("Далее","Next","הבא"),true);
         var copy=UiTheme.Action(tr("Копировать отчёт","Copy report","העתקת דוח"));
         var close=UiTheme.Action(tr("Закрыть","Close","סגירה"));
-        bar.Controls.AddRange([refresh,package,update,stage,maintenance,idsLabel,ids,prepare,prepared,apply,installed,rollback,reboot,interrupted,recoveryPrepare,recoveryExecute,back,next,copy,close]);
+        bar.Controls.AddRange([refresh,package,update,stage,maintenance,idsLabel,ids,prepare,prepared,apply,installed,rollback,reboot,interrupted,interruptedPrepare,interruptedExecute,recoveryPrepare,recoveryExecute,back,next,copy,close]);
         layout.Controls.Add(heading,0,0);layout.Controls.Add(endpoint,0,1);
         layout.Controls.Add(status,0,2);layout.Controls.Add(body,0,3);layout.Controls.Add(bar,0,4);
         Controls.Add(layout);
@@ -72,7 +76,9 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         DateTimeOffset observed=default;
         string? packageReport=null, maintenanceReport=null;
         bool packageVerified=false, stageUnknown=false, prepareUnknown=false, applyUnknown=false, rollbackUnknown=false;
-        bool recoveryUnknown=false,updateUnknown=false;
+        bool recoveryUnknown=false,updateUnknown=false,interruptedCompleted=false;
+        PrimaryTpmBrokerInterruptedTarget? interruptedTarget=null;
+        PrimaryTpmBrokerInterruptedPrepared? interruptedSaved=null;
         PrimaryTpmBrokerRebootPlan? recoveryPlan=null;
         PrimaryTpmBrokerInstalledPlan? installedPlan=null;
         PrimaryTpmBrokerPreparedPlan? preparedPlan=null;
@@ -148,7 +154,8 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         void InvalidateReports()
         {
             packageReport=null;maintenanceReport=null;packageVerified=false;
-            accountIds=null;preparedPlan=null;installedPlan=null;recoveryPlan=null;ids.Items.Clear();
+            accountIds=null;preparedPlan=null;installedPlan=null;recoveryPlan=null;
+            interruptedTarget=null;interruptedSaved=null;ids.Items.Clear();
         }
         string Summary(PrimaryTpmBrokerInventory i)
         {
@@ -173,6 +180,9 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
                 recoveryUnknown ? tr("Результат Recovery неизвестен. Изменения заблокированы в этом окне.",
                     "Recovery outcome unknown. Recovery writes are blocked in this dialog.",
                     "תוצאת השחזור אינה ידועה. פעולות כתיבה לשחזור חסומות בחלון זה.") :
+                interruptedCompleted ? tr("Откат подтверждён. Новые изменения в этом окне заблокированы.",
+                    "Interrupted rollback verified. Further writes are blocked in this dialog.",
+                    "השחזור אומת. שינויים נוספים חסומים בחלון זה.") :
                 failed ? tr("Проверка не подтверждена. Повторите обнаружение.","Inspection not verified. Inspect again.","הבדיקה לא אומתה. יש לבדוק שוב.") :
                 tr("Preview — управляемая установка Broker","Preview — managed Broker installation","ניסוי — התקנת Broker מנוהלת");
             if(evidence is { } i)
@@ -228,7 +238,15 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
             bool interruptedReview=reviewInterruptedNewBoot is not null && evidence is { } interruptedEvidence &&
                 PrimaryTpmBrokerWizardPlan.CanReviewInterruptedNewBoot(interruptedEvidence);
             interrupted.Visible=page>=1 && interruptedReview;
-            interrupted.Enabled=interrupted.Visible && !busy && packageVerified;
+            interrupted.Enabled=interrupted.Visible && !busy && packageVerified && interruptedSaved is null && !interruptedCompleted;
+            interruptedPrepare.Visible=page==2 && interruptedReview && prepareInterruptedRecovery is not null &&
+                interruptedTarget is not null && interruptedSaved is null;
+            interruptedPrepare.Enabled=interruptedPrepare.Visible && !busy && packageVerified &&
+                !recoveryUnknown && !interruptedCompleted;
+            interruptedExecute.Visible=page==2 && interruptedReview && executeInterruptedRecovery is not null &&
+                interruptedSaved is {ReviewSha:not null};
+            interruptedExecute.Enabled=interruptedExecute.Visible && !busy && packageVerified &&
+                !recoveryUnknown && !interruptedCompleted;
             if(newRecovery || savedRecovery || interruptedReview)stage.Visible=maintenance.Visible=false;
             back.Enabled=!busy && page>0;
             next.Enabled=!busy && evidence is not null && page<2;
@@ -236,8 +254,9 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
             update.Visible=updatePackage is not null && page==0;
             update.Enabled=update.Visible && !busy && !updateUnknown && evidence is not null &&
                 !stageUnknown && !prepareUnknown && !applyUnknown && !rollbackUnknown && !recoveryUnknown;
-            if(updateUnknown)stage.Enabled=prepare.Enabled=apply.Enabled=rollback.Enabled=
-                recoveryPrepare.Enabled=recoveryExecute.Enabled=false;
+            if(updateUnknown || recoveryUnknown || interruptedCompleted)
+                update.Enabled=stage.Enabled=prepare.Enabled=apply.Enabled=rollback.Enabled=
+                    recoveryPrepare.Enabled=recoveryExecute.Enabled=interruptedPrepare.Enabled=interruptedExecute.Enabled=false;
         }
         bool CheckContext()
         {
@@ -561,13 +580,15 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
             if(busy || !packageVerified || reviewInterruptedNewBoot is null ||
                 evidence is not { } i || !PrimaryTpmBrokerWizardPlan.CanReviewInterruptedNewBoot(i) ||
                 !CheckContext())return;
-            maintenanceReport=null;installedPlan=null;preparedPlan=null;recoveryPlan=null;busy=true;Render();
+            maintenanceReport=null;installedPlan=null;preparedPlan=null;recoveryPlan=null;
+            interruptedTarget=null;interruptedSaved=null;busy=true;Render();
             try
             {
                 guard();
-                var report=await reviewInterruptedNewBoot();
+                var reviewed=await reviewInterruptedNewBoot();
                 guard();
-                maintenanceReport=DateTimeOffset.UtcNow.ToString("u")+NL+report;
+                interruptedTarget=reviewed.Target;
+                maintenanceReport=DateTimeOffset.UtcNow.ToString("u")+NL+reviewed.Report;
                 page=2;
             }
             catch
@@ -577,6 +598,87 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
                     "Interrupted installation review not verified. Changes are unavailable.",
                     "בדיקת ההתקנה שנקטעה לא אומתה. שינויים אינם זמינים.");
                 CheckContext();
+            }
+            finally {busy=false;if(!IsDisposed)Render();}
+        };
+        interruptedPrepare.Click+=async (_,_)=>{
+            if(!interruptedPrepare.Enabled || busy || updateUnknown || recoveryUnknown || interruptedCompleted ||
+                !packageVerified || prepareInterruptedRecovery is null || interruptedTarget is not { } reviewed ||
+                interruptedSaved is not null || evidence is not { } i ||
+                !PrimaryTpmBrokerWizardPlan.CanReviewInterruptedNewBoot(i) || !CheckContext())return;
+            string message=host+NL+NL+reviewed.Report+NL+NL+tr(
+                "Создать отдельный журнал для подтверждённого частичного отката? Исключите другие менеджеры и потребителей TPM. Postfix должен быть остановлен, очереди пусты. Это не выполнение отката.",
+                "Create the independent journal for the reviewed partial rollback? Exclude other managers and TPM consumers. Postfix must be stopped and queues empty. This does not execute rollback.",
+                "ליצור יומן נפרד לשחזור החלקי שנבדק? יש למנוע שימוש של מנהלים וצרכני TPM אחרים. יש לעצור את Postfix ולרוקן תורים. פעולה זו אינה מבצעת שחזור.");
+            if(MessageBox.Show(this,message,Text,MessageBoxButtons.YesNo,MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2)!=DialogResult.Yes || !CheckContext())return;
+            InvalidateReports();busy=true;recoveryUnknown=true;Render();
+            try
+            {
+                guard();
+                var saved=await prepareInterruptedRecovery(reviewed);
+                guard();
+                if(!saved.Target.SameReview(reviewed) || saved.ReviewSha is null)
+                    throw new InvalidDataException("Prepared interrupted recovery not independently verified.");
+                var verified=await checkPackage();
+                guard();
+                packageVerified=true;packageReport=verified;interruptedSaved=saved;
+                maintenanceReport=DateTimeOffset.UtcNow.ToString("u")+NL+saved.Report;
+                recoveryUnknown=false;page=2;failed=false;
+            }
+            catch
+            {
+                evidence=null;failed=true;page=0;InvalidateReports();
+                maintenanceReport=tr("Результат подготовки неизвестен. Не создавайте второй журнал. Проверьте Linux вручную.",
+                    "Prepare outcome unknown. Do not create a second journal. Inspect Linux manually.",
+                    "תוצאת ההכנה אינה ידועה. אין ליצור יומן נוסף. יש לבדוק את Linux ידנית.");
+            }
+            finally {busy=false;if(!IsDisposed)Render();}
+        };
+        interruptedExecute.Click+=async (_,_)=>{
+            if(!interruptedExecute.Enabled || busy || updateUnknown || recoveryUnknown || interruptedCompleted ||
+                !packageVerified || executeInterruptedRecovery is null ||
+                interruptedSaved is not {ReviewSha:not null} reviewed || evidence is not { } i ||
+                !PrimaryTpmBrokerWizardPlan.CanReviewInterruptedNewBoot(i) || !CheckContext())return;
+            string message=host+NL+NL+reviewed.Report+NL+NL+tr(
+                "Выполнить только подтверждённые обратные этапы этого журнала? Подтвердите остановленный Postfix, пустые очереди, исключительное обслуживание и отсутствие потребителей TPM. Исходный журнал сохраняется. Повтор запрещён.",
+                "Execute only the reviewed reverse stages for this journal? Confirm stopped Postfix, empty queues, exclusive maintenance and no TPM consumers. Original history is retained. Retry is forbidden.",
+                "לבצע רק את שלבי השחזור שנבדקו עבור יומן זה? יש לאשר Postfix כבוי, תורים ריקים, תחזוקה בלעדית והיעדר צרכני TPM. היומן המקורי יישמר. ניסיון חוזר אסור.");
+            if(MessageBox.Show(this,message,Text,MessageBoxButtons.YesNo,MessageBoxIcon.Warning,
+                MessageBoxDefaultButton.Button2)!=DialogResult.Yes || !CheckContext())return;
+            InvalidateReports();busy=true;recoveryUnknown=true;Render();
+            try
+            {
+                guard();
+                string journal=await executeInterruptedRecovery(reviewed);
+                guard();
+                if(!PrimaryMailboxOfflineClient.IsSha(journal) || journal==reviewed.JournalSha)
+                    throw new InvalidDataException("Final interrupted recovery journal not verified.");
+                var current=await discover();
+                guard();
+                if(current.Mode!="enforcing" || current.Route!="legacy" || current.ClientFiles!="absent" ||
+                    current.BrokerFiles!="absent" || current.UnitFile!="absent" || current.UdevRule!="absent" ||
+                    current.Service!="not_found" || current.TpmDevice!="present")
+                    throw new InvalidDataException("Independent restored runtime inventory not verified.");
+                var verified=await checkPackage();
+                guard();
+                evidence=current;observed=DateTimeOffset.UtcNow;packageVerified=true;packageReport=verified;
+                maintenanceReport=observed.ToString("u")+NL+tr(
+                    "Подтверждён откат проверенных этапов. Исходный журнал сохранён, поэтому он по-прежнему может показывать прерванную установку.",
+                    "Reviewed reverse stages verified. Original history is retained and may still report the interrupted install.",
+                    "שלבי השחזור שנבדקו אומתו. היומן המקורי נשמר ולכן עשוי עדיין להציג התקנה שנקטעה.")+
+                    NL+"Final recovery journal SHA-256: "+journal+NL+tr(
+                    "Postfix не запускался. Физический TPM, будущая загрузка и доставка почты не проверены.",
+                    "Postfix was not started. Physical TPM, future boot and mail delivery are unverified.",
+                    "Postfix לא הופעל. TPM פיזי, אתחול עתידי ומסירת דואר לא אומתו.");
+                interruptedCompleted=true;recoveryUnknown=false;page=2;failed=false;
+            }
+            catch
+            {
+                evidence=null;failed=true;page=0;InvalidateReports();
+                maintenanceReport=tr("Результат отката неизвестен. Проверьте журнал и Linux. Не повторяйте выполнение.",
+                    "Interrupted recovery outcome unknown. Inspect journal and Linux. Do not retry execution.",
+                    "תוצאת השחזור אינה ידועה. יש לבדוק את היומן ואת Linux. אין לבצע שוב.");
             }
             finally {busy=false;if(!IsDisposed)Render();}
         };
