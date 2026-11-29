@@ -538,5 +538,152 @@ class RebootReviewTests(unittest.TestCase):
             backend.mutate.assert_not_called()
 
 
+    def interrupted_executor_fixture(self, count):
+        """Two real locked journals; native operations are simulated."""
+        from types import SimpleNamespace
+        import m365_tpm_broker_recovery_executor as E
+        C.save_review(self.journal, self.review, self.pp)
+        old = T.begin(self.journal, self.plan, self.approved, T.APPLY, lambda: None,
+                      self.values.__getitem__, transaction_id=self.review["id"])
+        target_device = self.current._replace(gid=self.device.baseline.gid,
+                                              mode=self.device.baseline.mode)
+        rebased = D.DeviceStage(D.Spec(target_device, self.device.signer_uid,
+                                       self.device.signer_gid), Mock()).stage_plan()
+        stages = [rebased if s["name"] == "device" else dict(s) for s in self.plan["stages"]]
+        order = list(reversed(T.STAGES[:count]))
+        values = {s["name"]: s["after" if i < count else "before"]
+                  for i, s in enumerate(stages)}
+        before = {s["name"]: s["before"] for s in stages}
+        target = {"observation_sha256": "2"*64, "manifest_sha256": "3"*64,
+                  "historical_journal_sha256": T.digest(old),
+                  "historical_approval": old["approval"], "identity_sha256": self.review["identity"],
+                  "current_boot": self.new_boot, "current_maintenance_sha256": "4"*64,
+                  "observed_installed": count, "reviewed_reverse_order": order,
+                  "current_device_stage": rebased, "observations": [
+                      {"name": s["name"], "position": "after" if i < count else "before",
+                       "fingerprint": values[s["name"]]} for i, s in enumerate(stages)]}
+        binding = {"schema": 1, "manifest_sha256": target["manifest_sha256"],
+                   "transaction_id": old["id"], "original_journal_sha256": T.digest(old),
+                   "original_review_sha256": old["plan"]["preview"],
+                   "original_maintenance_sha256": "5"*64, "original_approval": old["approval"],
+                   "policy_sha256": "6"*64, "observation_sha256": target["observation_sha256"],
+                   "target_review_sha256": T.digest(target), "current_boot": self.new_boot,
+                   "identity_sha256": self.review["identity"]}
+        plan = {"preview": T.digest(binding), "stages": stages}
+        proposal = {"schema": 1, "state": "interrupted_new_boot_rollback_prepared_only",
+                    "binding": binding, "target": target, "plan": plan,
+                    "initial_completed": count, "rollback_order": order,
+                    "rollback_supported": False, "resume_supported": False, "production_ready": False}
+        report = {"proposal": proposal, "digest": T.digest(proposal)}
+        initial = dict(old, plan=plan, approval=T.digest(plan), phase="rollback",
+                       completed=count, revision=0, pending=None)
+        nonce = "7"*64
+        evidence = {"schema": 1, "manifest_sha256": binding["manifest_sha256"],
+                    "recovery_directory": "linuxmailrelay365-primary-tpm-broker-recovery-interrupted-recovery-" + old["id"],
+                    "original_journal_sha256": T.digest(old), "proposal_sha256": report["digest"],
+                    "proposal_file_sha256": T.digest(report), "recovery_journal_sha256": T.digest(initial),
+                    "plan_sha256": initial["approval"], "observation_sha256": binding["observation_sha256"],
+                    "target_review_sha256": binding["target_review_sha256"], "current_boot": self.new_boot,
+                    "identity_sha256": self.review["identity"], "maintenance_sha256": target["current_maintenance_sha256"],
+                    "completed": count, "rollback_order": order}
+        receipt = {"schema": 1, "nonce": nonce, "state": "candidate_interrupted_new_boot_recovery_reviewed",
+                   "evidence": evidence, "review_sha256": T.digest(evidence), "initial_cursor_verified": True,
+                   "original_journal_unchanged": True, "journal_written": False, "changes_applied": False,
+                   "rollback_supported": False, "resume_supported": False, "kernel_exclusion_proven": False,
+                   "automatic_retry": False, "production_ready": False}
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        fd = os.open(temp.name, os.O_RDONLY | os.O_DIRECTORY)
+        self.addCleanup(os.close, fd)
+        child = T.Journal(fd, owner=os.getuid())
+        backend = Mock()
+        backend.probe.side_effect = values.__getitem__
+        backend.mutate.side_effect = lambda name, direction: values.update({name: before[name]})
+        recovery = SimpleNamespace(child=child, read=lambda: (report, child.read()))
+        fresh = Mock(return_value=receipt)
+        def execute(approved=receipt["review_sha256"], confirmation=E.EXECUTE_INTERRUPTED):
+            return E.execute_interrupted(self.journal, recovery, nonce, approved, confirmation,
+                                         fresh, self.boot, backend)
+        return SimpleNamespace(old=old, initial=initial, child=child, backend=backend,
+                               values=values, before=before, fresh=fresh, execute=execute)
+
+    def test_interrupted_executor_every_prefix_and_no_retry(self):
+        # Each prefix uses a fresh independent install history.
+        for count in range(len(T.STAGES)+1):
+            with self.subTest(count=count):
+                fixture = RebootReviewTests()
+                fixture.setUp()
+                try:
+                    with fixture.journal.exclusive():
+                        x = fixture.interrupted_executor_fixture(count)
+                        original_review = C.read_review(fixture.journal)
+                        with x.child.exclusive():
+                            x.child.save(None, x.initial)
+                            result = x.execute()
+                            self.assertEqual(x.values, x.before)
+                            self.assertEqual(result["restored_order"], list(reversed(T.STAGES[:count])))
+                            self.assertEqual(x.child.read(), dict(x.initial, completed=0,
+                                phase="rolled_back", revision=2*count+1))
+                            self.assertEqual(result["journal_sha256"], T.digest(x.child.read()))
+                            self.assertEqual(x.fresh.call_count, 2)
+                            self.assertEqual([call[0] for call in x.backend.mutate.call_args_list],
+                                [(name, "rollback") for name in reversed(T.STAGES[:count])])
+                            self.assertFalse(result["production_ready"])
+                            x.backend.mutate.reset_mock()
+                            with self.assertRaisesRegex(T.Refused, "initial_cursor"):
+                                x.execute()
+                            x.backend.mutate.assert_not_called()
+                        self.assertEqual(fixture.journal.read(), x.old)
+                        self.assertEqual(C.read_review(fixture.journal), original_review)
+                finally:
+                    fixture.doCleanups()
+
+    def test_interrupted_executor_refuses_stale_review_foreign_stage_and_boot(self):
+        with self.journal.exclusive():
+            x = self.interrupted_executor_fixture(5)
+            with x.child.exclusive():
+                x.child.save(None, x.initial)
+                with self.assertRaisesRegex(T.Refused, "not_confirmed"):
+                    x.execute(confirmation=T.ROLLBACK)
+                with self.assertRaisesRegex(T.Refused, "review_changed"):
+                    x.execute(approved="0"*64)
+                receipt = x.fresh.return_value
+                x.fresh.side_effect = [receipt, dict(receipt, nonce="0"*64)]
+                with self.assertRaisesRegex(T.Refused, "review_changed"):
+                    x.execute()
+                x.fresh.side_effect = None
+                value = x.values["device"]
+                x.values["device"] = "0"*64
+                with self.assertRaisesRegex(T.Refused, "stage_changed"):
+                    x.execute()
+                x.values["device"] = value
+                self.boot.return_value = "32345678-1234-4234-8234-123456789abc"
+                with self.assertRaisesRegex(T.Refused, "binding"):
+                    x.execute()
+                self.assertEqual(x.child.read(), x.initial)
+                x.backend.mutate.assert_not_called()
+                self.assertEqual(self.journal.read(), x.old)
+
+    def test_interrupted_executor_preserves_intent_on_unknown_outcome(self):
+        with self.journal.exclusive():
+            x = self.interrupted_executor_fixture(5)
+            with x.child.exclusive():
+                x.child.save(None, x.initial)
+                def crash(name, direction):
+                    self.assertEqual(x.child.read()["pending"], {"name": name, "direction": "rollback"})
+                    x.values[name] = x.before[name]
+                    raise RuntimeError("simulated native interruption")
+                x.backend.mutate.side_effect = crash
+                with self.assertRaisesRegex(RuntimeError, "native interruption"):
+                    x.execute()
+                self.assertEqual(x.child.read(), dict(x.initial, revision=1,
+                    pending={"name": T.STAGES[4], "direction": "rollback"}))
+                x.backend.mutate.reset_mock()
+                with self.assertRaisesRegex(T.Refused, "initial_cursor"):
+                    x.execute()
+                x.backend.mutate.assert_not_called()
+                self.assertEqual(self.journal.read(), x.old)
+
+
 if __name__ == "__main__":
     unittest.main()
