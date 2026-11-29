@@ -2889,6 +2889,7 @@ def prepare_interrupted_recovery(fd, expected, history_fd, nonce, observation, a
         need(type(old) is dict and type(old.get("id")) is str and re.fullmatch(r"[a-f0-9]{32}",old["id"]),
              "candidate_interrupted_recovery_original_state")
         target_name = INTERRUPTED_RECOVERY_PREFIX + old["id"]
+        expected_entries = set()
 
         def check():
             parent_check()
@@ -2899,6 +2900,8 @@ def prepare_interrupted_recovery(fd, expected, history_fd, nonce, observation, a
                  verified_manifest(fd,expected,owner,group) == manifest and
                  archive_read_files(history_fd,HISTORY_ROOT.name,owner,group,False) == source,
                  "candidate_interrupted_recovery_evidence_changed")
+            need(interrupted_recovery_entries(history_fd) == expected_entries,
+                 "candidate_interrupted_recovery_existing_or_incomplete")
 
         def fresh():
             check()
@@ -2909,9 +2912,6 @@ def prepare_interrupted_recovery(fd, expected, history_fd, nonce, observation, a
             return bundle
 
         check()
-        need(not entry_exists(history_fd,target_name) and
-             not any(n.startswith(INTERRUPTED_RECOVERY_WORK) for n in os.listdir(history_fd)),
-             "candidate_interrupted_recovery_existing_or_incomplete")
         report, initial = fresh()
         files = {"proposal.json":canonical(report),"transaction.json":canonical(initial),
                  "transaction.lock":b""}
@@ -2931,7 +2931,9 @@ def prepare_interrupted_recovery(fd, expected, history_fd, nonce, observation, a
         need(fresh() == (report,initial),"candidate_interrupted_recovery_review_changed")
         scratch = INTERRUPTED_RECOVERY_WORK + uuid.uuid4().hex
         os.mkdir(scratch,0o700,dir_fd=history_fd)
+        expected_entries.add(scratch)
         os.fsync(history_fd)
+        check()
         work = os.open(scratch,DIR_FLAGS,dir_fd=history_fd)
         try:
             os.fchown(work,owner,group)
@@ -2944,6 +2946,7 @@ def prepare_interrupted_recovery(fd, expected, history_fd, nonce, observation, a
                  stamp(os.stat(scratch,dir_fd=history_fd,follow_symlinks=False)) == stamp(os.fstat(work)),
                  "candidate_interrupted_recovery_review_changed")
             publish_no_replace(history_fd,scratch,target_name)
+            expected_entries = {target_name}
             os.fsync(history_fd)
             verify_saved(target_name)
             need(stamp(os.stat(target_name,dir_fd=history_fd,follow_symlinks=False)) == stamp(os.fstat(work)),
@@ -2985,6 +2988,8 @@ def prepared_interrupted_recovery(fd, expected, history_fd, nonce, proposal_sha,
              re.fullmatch(r"[a-f0-9]{32}",original["id"]),
              "candidate_interrupted_recovery_original_state")
         name = INTERRUPTED_RECOVERY_PREFIX + original["id"]
+        need(interrupted_recovery_entries(history_fd) == {name},
+             "candidate_interrupted_prepared_evidence_changed")
         with history_locked(history_fd,name,owner,group) as (child,child_check):
             need(set(os.listdir(child)) == {"transaction.lock","proposal.json","transaction.json"},
                  "candidate_interrupted_prepared_artifacts")
@@ -3015,7 +3020,7 @@ def prepared_interrupted_recovery(fd, expected, history_fd, nonce, proposal_sha,
                      set(os.listdir(child)) == {"transaction.lock","proposal.json","transaction.json"} and
                      history_json(child,"proposal.json",owner,group) == (saved,saved_sha) and
                      history_json(child,"transaction.json",owner,group) == (cursor,cursor_sha) and
-                     not any(n.startswith(INTERRUPTED_RECOVERY_WORK) for n in os.listdir(history_fd)),
+                     interrupted_recovery_entries(history_fd) == {name},
                      "candidate_interrupted_prepared_evidence_changed")
 
             def observe():
@@ -3055,10 +3060,15 @@ def review_prepared_interrupted_recovery(fd, expected, history_fd, nonce, propos
                 "automatic_retry":False,"production_ready":False}
 
 
+def interrupted_recovery_entries(history_fd):
+    """Include every recovery-prefixed entry, even malformed names or symlinks."""
+    return {n for n in os.listdir(history_fd)
+            if n.startswith((INTERRUPTED_RECOVERY_PREFIX,INTERRUPTED_RECOVERY_WORK))}
+
+
 def require_no_interrupted_recovery(history_fd):
     """Refuse competing mutation while independent recovery evidence exists."""
-    need(not any(n.startswith((INTERRUPTED_RECOVERY_PREFIX,INTERRUPTED_RECOVERY_WORK))
-                 for n in os.listdir(history_fd)),
+    need(not interrupted_recovery_entries(history_fd),
          "candidate_interrupted_recovery_requires_resolution")
 
 
