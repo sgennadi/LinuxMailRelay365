@@ -18,6 +18,9 @@ internal sealed record PrimaryTpmBrokerRebootPlan(string Maintenance,string Inst
         (this with {RecoveryJournal=null,Report=""})==(other with {RecoveryJournal=null,Report=""});
 }
 
+internal sealed record PrimaryTpmBrokerInterruptedObservation(string Manifest,string ObservationSha,string EvidenceJson,
+    string CurrentBoot,int ObservedInstalled,bool Contiguous,string Report);
+
 internal sealed record PrimaryTpmBrokerUpdatePlan(string Previous,string Target,bool Reverse,string ReviewSha,
     string Slot,string HistoryState,string? HistorySha,bool? SourcesMatch,bool Compatible,string ChangedFiles)
 {
@@ -582,6 +585,210 @@ internal static class PrimaryTpmBrokerPackageClient
         var receipt=PrimaryTpmBrokerManagedClient.Parse(root.GetProperty("managed_rollback").GetRawText(),request);
         Need(receipt.Journal is not null && receipt.Journal!=previousJournal);
         return receipt;
+    }
+
+
+    // Read-only new-boot inspection of an interrupted install. These receipts
+    // deliberately cannot be converted to the completed-install recovery plan.
+    internal static PrimaryTpmBrokerPackageCheck BuildInterruptedNewBootReview(string nonce,string? observation=null)
+    {
+        Need(observation is null || PrimaryMailboxOfflineClient.IsSha(observation));
+        var verified=Build(nonce);
+        string anchor=" <<'"+Boundary+"'";
+        Need(verified.Script.Contains(anchor,StringComparison.Ordinal));
+        string args=observation is null?" --review-interrupted-new-boot":
+            " --review-interrupted-new-boot-target --interrupted-review-sha="+observation;
+        return verified with {Script=verified.Script.Replace(anchor,args+anchor,StringComparison.Ordinal)};
+    }
+
+    private static bool InterruptedBoot(string value) =>
+        Guid.TryParseExact(value,"D",out var boot) && boot.ToString("D")==value;
+
+    private static void InterruptedHashes(JsonElement value,params string[] keys)
+    {
+        foreach(string key in keys)Need(PrimaryMailboxOfflineClient.IsSha(PrimaryMailboxDeliveryClient.Read(value,key)));
+    }
+
+    private static void InterruptedDevice(JsonElement value,string boot)
+    {
+        PrimaryMailboxDeliveryClient.Exact(value,"boot","fsdev","inode","rdev","sysfs","label","uid","gid","mode");
+        string sysfs=PrimaryMailboxDeliveryClient.Read(value,"sysfs"),label=PrimaryMailboxDeliveryClient.Read(value,"label");
+        Need(PrimaryMailboxDeliveryClient.Read(value,"boot")==boot &&
+             value.GetProperty("fsdev").TryGetUInt64(out _) &&
+             value.GetProperty("inode").TryGetUInt64(out ulong inode) && inode>0 &&
+             value.GetProperty("rdev").TryGetUInt64(out ulong rdev) && rdev>0 &&
+             value.GetProperty("uid").GetUInt32()==0 && value.GetProperty("gid").TryGetUInt32(out _) &&
+             value.GetProperty("mode").GetInt32() is 384 or 432 &&
+             sysfs.StartsWith("/sys/devices/",StringComparison.Ordinal) && sysfs.EndsWith("/tpmrm0",StringComparison.Ordinal) &&
+             !sysfs.Split('/').Any(x=>x is "." or "..") &&
+             System.Text.RegularExpressions.Regex.IsMatch(label,@"\A[A-Za-z0-9_]+:object_r:tpm_device_t:[A-Za-z0-9_.,:-]+\z"));
+    }
+
+    private static string[] InterruptedPositions(JsonElement rows)
+    {
+        Need(rows.ValueKind==JsonValueKind.Array && rows.GetArrayLength()==PlanStages.Length);
+        var positions=new List<string>();
+        foreach(var row in rows.EnumerateArray())
+        {
+            PrimaryMailboxDeliveryClient.Exact(row,"name","position","fingerprint");
+            string position=PrimaryMailboxDeliveryClient.Read(row,"position");
+            Need(PrimaryMailboxDeliveryClient.Read(row,"name")==PlanStages[positions.Count] &&
+                 position is "before" or "after");
+            InterruptedHashes(row,"fingerprint");positions.Add(position);
+        }
+        return positions.ToArray();
+    }
+
+    private static void InterruptedStage(JsonElement stage,JsonElement row)
+    {
+        PrimaryMailboxDeliveryClient.Exact(stage,"name","before","after");
+        InterruptedHashes(stage,"before","after");
+        string position=PrimaryMailboxDeliveryClient.Read(row,"position");
+        Need(PrimaryMailboxDeliveryClient.Read(stage,"name")=="device" &&
+             PrimaryMailboxDeliveryClient.Read(stage,"before")!=PrimaryMailboxDeliveryClient.Read(stage,"after") &&
+             PrimaryMailboxDeliveryClient.Read(stage,position)==PrimaryMailboxDeliveryClient.Read(row,"fingerprint"));
+    }
+
+    private static void InterruptedFlags(JsonElement root,string[] trueFlags,string[] falseFlags)
+    {
+        foreach(string flag in trueFlags)Need(root.GetProperty(flag).ValueKind==JsonValueKind.True);
+        foreach(string flag in falseFlags)Need(root.GetProperty(flag).ValueKind==JsonValueKind.False);
+    }
+
+    internal static PrimaryTpmBrokerInterruptedObservation ParseInterruptedNewBootReview(string raw,string nonce,
+        PrimaryTpmBrokerPackageCheck expected)
+    {
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        string[] flags=["journal_written","changes_applied","rollback_supported","resume_supported",
+            "target_dac_verified","kernel_exclusion_proven","physical_tpm_verified","automatic_retry","production_ready"];
+        PrimaryMailboxDeliveryClient.Exact(root,["schema","nonce","state","evidence","review_sha256",..flags]);
+        InterruptedFlags(root,[],flags);
+        string hash=PrimaryMailboxDeliveryClient.Read(root,"review_sha256");
+        var e=root.GetProperty("evidence");
+        string Read(string key)=>PrimaryMailboxDeliveryClient.Read(e,key);
+        PrimaryMailboxDeliveryClient.Exact(e,"schema","manifest_sha256","journal_sha256","approval","review_sha256",
+            "identity_sha256","maintenance_sha256","boot","transaction_id","phase","revision","completed",
+            "pending","pending_position","observations","observed_installed","previous_boot","historical_maintenance_sha256",
+            "historical_device","current_device","device_position","device_cursor_matches","current_device_stage",
+            "udev_inventory_sha256","activation_invocation","target_dac_independently_verified");
+        InterruptedHashes(e,"manifest_sha256","journal_sha256","approval","review_sha256","identity_sha256",
+            "maintenance_sha256","historical_maintenance_sha256","udev_inventory_sha256");
+        string current=Read("boot"),previous=Read("previous_boot"),phase=Read("phase");
+        int completed=e.GetProperty("completed").GetInt32(),revision=e.GetProperty("revision").GetInt32();
+        int count=e.GetProperty("observed_installed").GetInt32();
+        Need(root.GetProperty("schema").GetInt32()==1 && e.GetProperty("schema").GetInt32()==1 &&
+             PrimaryMailboxOfflineClient.IsSha(nonce) && PrimaryMailboxDeliveryClient.Read(root,"nonce")==nonce &&
+             PrimaryMailboxDeliveryClient.Read(root,"state")=="candidate_interrupted_new_boot_reviewed" &&
+             Read("manifest_sha256")==expected.ManifestSha && Read("maintenance_sha256")!=Read("historical_maintenance_sha256") &&
+             PrimaryMailboxOfflineClient.IsSha(hash) && Sha(Encoding.UTF8.GetBytes(e.GetRawText()))==hash &&
+             InterruptedBoot(current) && InterruptedBoot(previous) && current!=previous &&
+             phase is "install" or "rollback" && revision is >=0 and <=10000 &&
+             completed>=0 && completed<=PlanStages.Length &&
+             System.Text.RegularExpressions.Regex.IsMatch(Read("transaction_id"),@"\A[a-f0-9]{32}\z") &&
+             e.GetProperty("target_dac_independently_verified").ValueKind==JsonValueKind.False);
+        var rows=e.GetProperty("observations");
+        var positions=InterruptedPositions(rows);
+        Need(count==positions.Count(x=>x=="after"));
+        int pendingIndex=-1;
+        var pending=e.GetProperty("pending");
+        if(pending.ValueKind!=JsonValueKind.Null)
+        {
+            PrimaryMailboxDeliveryClient.Exact(pending,"name","direction");
+            pendingIndex=phase=="install"?completed:completed-1;
+            Need(pendingIndex>=0 && pendingIndex<PlanStages.Length &&
+                 PrimaryMailboxDeliveryClient.Read(pending,"name")==PlanStages[pendingIndex] &&
+                 PrimaryMailboxDeliveryClient.Read(pending,"direction")==phase &&
+                 Read("pending_position")==positions[pendingIndex]);
+        }
+        else Need(e.GetProperty("pending_position").ValueKind==JsonValueKind.Null);
+        int deviceIndex=Array.IndexOf(PlanStages,"device");
+        for(int index=0;index<positions.Length;index++)
+            if(index!=pendingIndex && index!=deviceIndex)
+                Need(positions[index]==(index<completed?"after":"before"));
+        Need(Read("device_position")==positions[deviceIndex] &&
+             e.GetProperty("device_cursor_matches").GetBoolean()==
+                (pendingIndex==deviceIndex || positions[deviceIndex]==(deviceIndex<completed?"after":"before")));
+        InterruptedStage(e.GetProperty("current_device_stage"),rows[deviceIndex]);
+        var oldDevice=e.GetProperty("historical_device");var device=e.GetProperty("current_device");
+        InterruptedDevice(oldDevice,previous);InterruptedDevice(device,current);
+        foreach(string key in new[]{"sysfs","label","uid"})
+            Need(oldDevice.GetProperty(key).GetRawText()==device.GetProperty(key).GetRawText());
+        bool baselineDac=oldDevice.GetProperty("gid").GetUInt32()==device.GetProperty("gid").GetUInt32() &&
+                         oldDevice.GetProperty("mode").GetInt32()==device.GetProperty("mode").GetInt32();
+        Need(positions[deviceIndex]=="before"?baselineDac:!baselineDac &&
+            device.GetProperty("gid").GetUInt32() is >=201 and <=999 && device.GetProperty("mode").GetInt32()==432);
+        var invocation=e.GetProperty("activation_invocation");
+        Need(positions[^1]=="after"?
+            invocation.ValueKind==JsonValueKind.String &&
+            System.Text.RegularExpressions.Regex.IsMatch(invocation.GetString()!,@"\A[a-f0-9]{32}\z") &&
+            invocation.GetString()!=new string('0',32):invocation.ValueKind==JsonValueKind.Null);
+        bool contiguous=positions.Select((p,i)=>p==(i<count?"after":"before")).All(x=>x);
+        string report=string.Join(Environment.NewLine,new[]{
+            "Interrupted installation after reboot — observation only",
+            "Previous boot: "+previous,"Current boot: "+current,"Original journal SHA-256: "+Read("journal_sha256"),
+            "Observation SHA-256: "+hash,"Recorded completed: "+completed,"Observed installed: "+count,
+            "TPM DAC matches recorded cursor: "+e.GetProperty("device_cursor_matches").GetBoolean(),
+            "Observed stages: "+string.Join(", ",PlanStages.Zip(positions,(name,position)=>name+"="+position)),
+            contiguous?"Contiguous prefix: yes. A separate target review is required.":
+                "Non-contiguous state: manual investigation required. No reverse plan approved.",
+            "No journal or system changes. No approval to execute."});
+        return new(expected.ManifestSha,hash,e.GetRawText(),current,count,contiguous,report);
+    }
+
+    internal static string ParseInterruptedTargetReview(string raw,string nonce,PrimaryTpmBrokerPackageCheck expected,
+        PrimaryTpmBrokerInterruptedObservation observed)
+    {
+        Need(observed.Contiguous && observed.Manifest==expected.ManifestSha &&
+             PrimaryMailboxOfflineClient.IsSha(observed.ObservationSha) &&
+             Sha(Encoding.UTF8.GetBytes(observed.EvidenceJson))==observed.ObservationSha);
+        using var original=PrimaryMailboxDeliveryClient.Document(observed.EvidenceJson);
+        var old=original.RootElement;
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        string[] trueFlags=["target_dac_reviewed","target_group_verified","udev_inventory_verified"];
+        string[] falseFlags=["udev_rule_semantics_verified","future_device_dac_verified","journal_written","changes_applied",
+            "rollback_supported","resume_supported","kernel_exclusion_proven","physical_tpm_verified","automatic_retry","production_ready"];
+        PrimaryMailboxDeliveryClient.Exact(root,["schema","nonce","state","evidence","target_review_sha256",..trueFlags,..falseFlags]);
+        InterruptedFlags(root,trueFlags,falseFlags);
+        var e=root.GetProperty("evidence");
+        string Read(string key)=>PrimaryMailboxDeliveryClient.Read(e,key);
+        PrimaryMailboxDeliveryClient.Exact(e,"schema","observation_sha256","manifest_sha256","historical_journal_sha256",
+            "historical_approval","identity_sha256","current_boot","current_maintenance_sha256","current_device",
+            "target_device","current_device_stage","target_group_sha256","udev_inventory_sha256","normalized_udev_sha256",
+            "activation_invocation","observations","observed_installed","reviewed_reverse_order");
+        InterruptedHashes(e,"observation_sha256","manifest_sha256","historical_journal_sha256","historical_approval",
+            "identity_sha256","current_maintenance_sha256","target_group_sha256","udev_inventory_sha256","normalized_udev_sha256");
+        string hash=PrimaryMailboxDeliveryClient.Read(root,"target_review_sha256");
+        Need(root.GetProperty("schema").GetInt32()==1 && e.GetProperty("schema").GetInt32()==1 &&
+            PrimaryMailboxOfflineClient.IsSha(nonce) && PrimaryMailboxDeliveryClient.Read(root,"nonce")==nonce &&
+            PrimaryMailboxDeliveryClient.Read(root,"state")=="candidate_interrupted_new_boot_target_reviewed" &&
+            Read("observation_sha256")==observed.ObservationSha && Read("manifest_sha256")==expected.ManifestSha &&
+            Read("current_boot")==observed.CurrentBoot && PrimaryMailboxOfflineClient.IsSha(hash) &&
+            Sha(Encoding.UTF8.GetBytes(e.GetRawText()))==hash &&
+            e.GetProperty("observed_installed").GetInt32()==observed.ObservedInstalled);
+        foreach(var pair in new (string New,string Old)[]{
+            ("historical_journal_sha256","journal_sha256"),("historical_approval","approval"),
+            ("current_maintenance_sha256","maintenance_sha256"),("identity_sha256","identity_sha256"),
+            ("current_device","current_device"),("current_device_stage","current_device_stage"),
+            ("udev_inventory_sha256","udev_inventory_sha256"),("activation_invocation","activation_invocation"),
+            ("observations","observations"),("observed_installed","observed_installed")})
+            Need(e.GetProperty(pair.New).GetRawText()==old.GetProperty(pair.Old).GetRawText());
+        var target=e.GetProperty("target_device");var current=e.GetProperty("current_device");
+        InterruptedDevice(target,observed.CurrentBoot);
+        foreach(var property in target.EnumerateObject())
+            Need(property.Value.GetRawText()==(property.Name is "gid" or "mode"?
+                old.GetProperty("historical_device"):current).GetProperty(property.Name).GetRawText());
+        var order=e.GetProperty("reviewed_reverse_order");
+        Need(order.ValueKind==JsonValueKind.Array &&
+            order.EnumerateArray().Select(x=>x.GetString()).SequenceEqual(PlanStages.Take(observed.ObservedInstalled).Reverse()));
+        return observed.Report+Environment.NewLine+Environment.NewLine+string.Join(Environment.NewLine,new[]{
+            "Independent TPM target review — read-only","Target review SHA-256: "+hash,
+            "Target GID: "+target.GetProperty("gid").GetUInt32(),
+            "Target mode: 0"+Convert.ToString(target.GetProperty("mode").GetInt32(),8),
+            "Proposed reverse order: "+string.Join(", ",PlanStages.Take(observed.ObservedInstalled).Reverse()),
+            "No recovery journal created. Execution remains unavailable in this wizard.",
+            "Future boot DAC, rule semantics, physical TPM and mail delivery are not verified."});
     }
 
     internal static PrimaryTpmBrokerPackageCheck BuildRebootReview(string nonce,bool prepared=false)
