@@ -73,6 +73,8 @@ MAX_MANIFEST = 32768
 MAX_WIRE = 32 * 1024 * 1024
 STAGE_PREFIX = '.primary-tpm-broker-stage-'
 STAGE_CONFIRM = 'STAGE_EXPERIMENTAL_PRIMARY_TPM_BROKER_PACKAGE'
+UPDATE_CONFIRM = 'STAGE_EXPERIMENTAL_PRIMARY_TPM_BROKER_UPDATE'
+UPDATE_PREFIX = ROOT.name + '-pending-'
 PREPARE_CONFIRM = 'PREPARE_PRIMARY_TPM_BROKER_INSTALL'
 APPLY_CONFIRM = 'APPLY_PRIMARY_TPM_BROKER'
 ROLLBACK_CONFIRM = 'ROLLBACK_PRIMARY_TPM_BROKER'
@@ -241,41 +243,64 @@ def publish_no_replace(fd, old, new):
         raise OSError(ctypes.get_errno(), "candidate_stage_publish_refused")
 
 
-def stage(fd, payloads, expected, owner=0, group=0, parent_check=lambda: None):
+def stage(fd, payloads, expected, owner=0, group=0, parent_check=lambda: None,
+          *, previous=None):
     """Publish into a fixed child under an already trusted parent FD.
 
     Preserve interrupted scratch evidence; never recursively delete or
     overwrite existing directories. Only cooperating publishers are locked.
     The existing candidate is accepted only if the exact manifest matches.
+    With a separately trusted previous digest, publish an inert versioned
+    sibling instead. Never switch the active package or migrate journals.
     """
     manifest = canonical(make_manifest(payloads))
     need(type(expected) is str and re.fullmatch(r"[a-f0-9]{64}", expected) and
          sha(manifest) == expected, "candidate_stage_digest")
+    need(previous is None or (type(previous) is str and
+         re.fullmatch(r"[a-f0-9]{64}", previous) and previous != expected),
+         "candidate_update_previous_digest_required")
+    target = ROOT.name if previous is None else UPDATE_PREFIX + expected
     anchor = directory(fd, owner, group)
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    old = None
     try:
+        old_stamp = None
+        if previous is not None:
+            old = os.open(ROOT.name, DIR_FLAGS, dir_fd=fd)
+            verify(old, previous, owner, group)
+            old_stamp = stamp(os.fstat(old))
         def check():
             parent_check()
             # Publishing legitimately changes parent ctime, size and mtime.
             need(directory(fd, owner, group)[:5] == anchor[:5],
                  "candidate_stage_parent_changed")
+            if old is not None:
+                need(stamp(os.stat(ROOT.name, dir_fd=fd, follow_symlinks=False)) ==
+                     stamp(os.fstat(old)) == old_stamp,
+                     "candidate_update_active_package_changed")
+                verify(old, previous, owner, group)
+
+        def receipt(verified, published):
+            if previous is None:
+                return stage_receipt(verified, published)
+            return update_receipt(verified, previous, published)
 
         check()
         need(not any(n.startswith(STAGE_PREFIX) for n in os.listdir(fd)),
              "candidate_stage_interrupted_review_required")
         try:
-            existing = os.open(ROOT.name, DIR_FLAGS, dir_fd=fd)
+            existing = os.open(target, DIR_FLAGS, dir_fd=fd)
         except FileNotFoundError:
             existing = None
         if existing is not None:
             try:
                 verified = verify(existing, expected, owner, group)
-                need(stamp(os.stat(ROOT.name, dir_fd=fd, follow_symlinks=False)) ==
+                need(stamp(os.stat(target, dir_fd=fd, follow_symlinks=False)) ==
                      stamp(os.fstat(existing)), "candidate_stage_destination_changed")
                 check()
             finally:
                 os.close(existing)
-            return stage_receipt(verified, False)
+            return receipt(verified, False)
         name = STAGE_PREFIX + uuid.uuid4().hex
         os.mkdir(name, 0o700, dir_fd=fd)
         os.fsync(fd)
@@ -305,16 +330,16 @@ def stage(fd, payloads, expected, owner=0, group=0, parent_check=lambda: None):
             check()
             need(stamp(os.stat(name, dir_fd=fd, follow_symlinks=False)) ==
                  stamp(os.fstat(work)), "candidate_stage_scratch_changed")
-            publish_no_replace(fd, name, ROOT.name)
+            publish_no_replace(fd, name, target)
             os.fsync(fd)
             check()
-            destination = os.open(ROOT.name, DIR_FLAGS, dir_fd=fd)
+            destination = os.open(target, DIR_FLAGS, dir_fd=fd)
             try:
                 need(stamp(os.fstat(destination)) == stamp(os.fstat(work)),
                      "candidate_stage_destination_changed")
                 verified = verify(destination, expected, owner, group)
                 check()
-                return stage_receipt(verified, True)
+                return receipt(verified, True)
             finally:
                 os.close(destination)
         finally:
@@ -322,6 +347,8 @@ def stage(fd, payloads, expected, owner=0, group=0, parent_check=lambda: None):
                 os.close(child)
             os.close(work)
     finally:
+        if old is not None:
+            os.close(old)
         fcntl.flock(fd, fcntl.LOCK_UN)
 
 
@@ -331,6 +358,17 @@ def stage_receipt(verified, published):
             "manifest_sha256": verified["manifest_sha256"],
             "files": verified["files"], "package_files_written": published,
             "services_changed": False, "installer_executed": False,
+            "publisher_verified": False, "production_ready": False}
+
+
+def update_receipt(verified, previous, published):
+    return {"schema": 1, "state": "candidate_update_staged" if published
+            else "candidate_update_already_present",
+            "manifest_sha256": verified["manifest_sha256"],
+            "previous_manifest_sha256": previous, "files": verified["files"],
+            "package_files_written": published, "active_package_changed": False,
+            "journals_changed": False, "services_changed": False,
+            "installer_executed": False, "activation_supported": False,
             "publisher_verified": False, "production_ready": False}
 
 
@@ -726,6 +764,8 @@ def main():
     parser.add_argument("--nonce")
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--stage-embedded-candidate", action="store_true")
+    modes.add_argument("--stage-update-candidate", action="store_true")
+    parser.add_argument("--previous-manifest-sha")
     modes.add_argument("--review-managed-candidate", action="store_true")
     modes.add_argument("--inspect-prepared-candidate", action="store_true")
     modes.add_argument("--review-account-ids", action="store_true")
@@ -750,6 +790,8 @@ def main():
     try:
         need(args.nonce is None or re.fullmatch(r"[a-f0-9]{64}",args.nonce),
              "candidate_package_nonce")
+        need(args.stage_update_candidate or args.previous_manifest_sha is None,
+             "candidate_package_unexpected_previous_digest")
         if not (args.prepare_managed_candidate or args.apply_managed_candidate or args.rollback_managed_candidate or args.prepare_reboot_candidate or args.execute_reboot_candidate):
             need(args.maintenance_sha is None and args.maintenance_confirmation is None,
                  "candidate_package_unexpected_maintenance_fields")
@@ -801,13 +843,19 @@ def main():
             with trusted_root() as fd:
                 result = prepare_managed(fd,args.expected_manifest_sha,args.nonce,
                     args.maintenance_sha,args.selected_id,args.confirm,args.maintenance_confirmation)
-        elif args.stage_embedded_candidate:
-            need(args.confirm == STAGE_CONFIRM and args.nonce is not None,
+        elif args.stage_embedded_candidate or args.stage_update_candidate:
+            need(args.confirm == (UPDATE_CONFIRM if args.stage_update_candidate else STAGE_CONFIRM)
+                 and args.nonce is not None and
+                 (not args.stage_update_candidate or
+                  (args.previous_manifest_sha is not None and
+                   re.fullmatch(r"[a-f0-9]{64}", args.previous_manifest_sha) and
+                   args.previous_manifest_sha != args.expected_manifest_sha)),
                  "candidate_stage_confirmation_required")
             data = decoded_payload(globals().get("EMBEDDED_PAYLOAD"),
                                    args.expected_manifest_sha)
             with staging_parent() as (fd, check):
-                result = stage(fd, data, args.expected_manifest_sha, parent_check=check)
+                result = stage(fd, data, args.expected_manifest_sha, parent_check=check,
+                               previous=args.previous_manifest_sha)
         else:
             need(args.confirm is None, "candidate_package_unexpected_confirmation")
             with trusted_root() as fd:
