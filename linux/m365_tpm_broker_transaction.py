@@ -120,6 +120,8 @@ class Journal:
         self.owner = owner
         self.anchor = self.check_directory()
         self.locked = False
+        self._lock_fd = None
+        self._lock_stamp = None
 
     def check_directory(self):
         info = os.fstat(self.fd)
@@ -129,8 +131,19 @@ class Journal:
         return (info.st_dev, info.st_ino, info.st_uid, info.st_mode)
 
     def check(self):
-        need(self.locked and self.check_directory() == self.anchor,
+        need(self.locked and self._lock_fd is not None and
+             self._lock_stamp is not None and self.check_directory() == self.anchor,
              "broker_transaction_lock_or_directory_changed")
+        # A cooperating writer must keep locking the same inode. Do not
+        # continue a transaction if its visible lock was unlinked/replaced,
+        # relinked or modified after flock. Root remains trusted.
+        try:
+            held = os.fstat(self._lock_fd)
+            named = os.stat(LOCK, dir_fd=self.fd, follow_symlinks=False)
+        except OSError:
+            raise Refused("broker_transaction_lock_changed") from None
+        need(metadata(held) == metadata(named) == self._lock_stamp,
+             "broker_transaction_lock_changed")
 
     @contextmanager
     def exclusive(self, create=True):
@@ -151,11 +164,16 @@ class Journal:
             need(metadata(named) == metadata(info), "broker_transaction_lock_replaced")
             os.fsync(fd)
             os.fsync(self.fd)
+            self._lock_fd = fd
+            self._lock_stamp = metadata(info)
             self.locked = True
             self.check()
             yield self
+            self.check()
         finally:
             self.locked = False
+            self._lock_fd = None
+            self._lock_stamp = None
             os.close(fd)
 
     def read(self):
@@ -163,6 +181,7 @@ class Journal:
         try:
             before = os.stat(STATE, dir_fd=self.fd, follow_symlinks=False)
         except FileNotFoundError:
+            self.check()
             return None
         checked_private(before, self.owner)
         need(0 < before.st_size <= MAX_STATE, "broker_transaction_state_size")
@@ -183,6 +202,7 @@ class Journal:
             raise Refused("broker_transaction_state_invalid") from None
         validate_state(value)
         need(raw == canonical(value), "broker_transaction_noncanonical_state")
+        self.check()
         return value
 
     def save(self, previous, value):
