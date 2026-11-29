@@ -606,5 +606,74 @@ class InstallerTests(unittest.TestCase):
             native.assert_not_called()
 
 
+    def test_recovery_child_reader_requires_existing_lock_and_refuses_writer(self):
+        with tempfile.TemporaryDirectory() as d:
+            parent = Path(d)
+            child = parent / I.J.DIRECTORY
+            child.mkdir(mode=0o700)
+            fd = os.open(str(parent), os.O_RDONLY | os.O_DIRECTORY)
+            cfd = os.open(str(child), os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                record = Mock(fd=fd, owner=os.getuid(), group=os.getgid(),
+                              anchor=I.C.files.directory_id(fd, os.getuid(), os.getgid(), 0o700))
+                with self.assertRaises(FileNotFoundError):
+                    with I.read_recovery_child(record):
+                        self.fail("missing child lock accepted")
+                self.assertEqual(list(child.iterdir()), [])
+                journal = T.Journal(cfd, owner=os.getuid())
+                with journal.exclusive():
+                    with self.assertRaisesRegex(T.Refused, "journal_busy"):
+                        with I.read_recovery_child(record):
+                            self.fail("writer not excluded")
+                for name in (T.STATE, I.J.PROPOSAL):
+                    (child / name).write_bytes(b"{}")
+                    (child / name).chmod(0o600)
+                with I.read_recovery_child(record) as reader:
+                    reader.check()
+                    with self.assertRaises(T.Refused):
+                        with journal.exclusive(create=False):
+                            self.fail("writer acquired shared lock")
+                (child / "unexpected").touch()
+                with self.assertRaisesRegex(T.Refused, "artifacts_unverified"):
+                    with I.read_recovery_child(record):
+                        self.fail("foreign artifact accepted")
+            finally:
+                os.close(cfd)
+                os.close(fd)
+
+    def test_recovery_prepared_review_rejects_progress_and_changed_evidence(self):
+        plan = {"preview":"a"*64,"stages":[{"name":n,"before":"b"*64,"after":"c"*64}
+                for n in T.STAGES]}
+        proposal = {"binding":{"id":"a"*32,"target_review":"d"*64,
+                                "current_boot":"fixture"},"plan":plan}
+        saved = {"proposal":proposal,"digest":T.digest(proposal)}
+        cursor = {"schema":1,"id":"a"*32,"plan":plan,"approval":T.digest(plan),
+                  "phase":"rollback","completed":7,"pending":None,"revision":0}
+        original = {"approval":"e"*64}
+        record = Mock()
+        record.read.return_value = original
+        child = Mock()
+        child.read.return_value = cursor
+        inspector = Mock()
+        fresh = {"proposal":saved["digest"],"reverse_plan":cursor["approval"],
+                 "target_review":"d"*64,"install_journal":T.digest(original),
+                 "current_boot":"fixture","journal_written":False,"changes_applied":False}
+        with patch.object(I.C.files,"read_regular",return_value=T.canonical(saved)), \
+             patch.object(I.J,"validate",return_value=proposal), \
+             patch.object(I,"inspect_reboot_record",return_value=fresh) as review:
+            result = I.inspect_recovery_record(record,child,inspector,Mock())
+            self.assertEqual(result["state"],"recovery_prepared_verified")
+            self.assertEqual(result["recovery_journal"],T.digest(cursor))
+            self.assertTrue(result["original_journal_unchanged"])
+            self.assertFalse(result["journal_written"])
+            review.return_value = dict(fresh,proposal="0"*64)
+            with self.assertRaisesRegex(T.Refused,"prepared_review_changed"):
+                I.inspect_recovery_record(record,child,inspector,Mock())
+            child.read.return_value = dict(cursor,revision=1,
+                pending={"name":"activation","direction":"rollback"})
+            with self.assertRaisesRegex(T.Refused,"initial_cursor_required"):
+                I.require_recovery_initial(record,child,inspector)
+
+
 if __name__ == "__main__":
     unittest.main()
