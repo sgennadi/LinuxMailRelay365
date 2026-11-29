@@ -7,6 +7,7 @@ device DAC or starting a service. The third boot must independently show
 the original fixture baseline. This proves this rule configuration only,
 not arbitrary production udev rule semantics or physical TPM continuity.
 """
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -56,8 +57,8 @@ def read_json(C, fd, name, maximum):
     return value
 
 
-def proof(C, F, journal):
-    saved = read_json(C, journal.fd, Boot.PROOF, 8192)
+def proof(C, F, journal, proof_fd=None):
+    saved = read_json(C, journal.fd if proof_fd is None else proof_fd, Boot.PROOF, 8192)
     review, pp = C.read_review(journal)
     state = journal.read()
     F.need(type(saved) is dict and set(saved) ==
@@ -105,6 +106,8 @@ def restored(F, C, V, N, review, target, config, queue, saved, current_boot):
 
 def run():
     gate()
+    if Boot.managed_mode():
+        return run_managed()
     import rocky_vm_primary_tpm_pipe as V
     import m365_tpm_broker_recovery_native as N
     C, J, E, F = N.C, N.J, N.E, V.F
@@ -186,6 +189,141 @@ def run():
                 os.close(config)
 
 
+def managed_proof(C, F, I, journal, proof_fd):
+    value = read_json(C, proof_fd, Boot.MANAGED_PROOF, 8192)
+    binding = C.files.read_regular(journal.fd, I.BINDING, 0, 0, 0o600, I.MAX_BINDING)
+    F.need(type(value) is dict and set(value) == {"schema", "manifest", "binding"} and
+           value["schema"] == 1 and C.tx.sha(value["manifest"]) and
+           value["binding"] == C.files.sha_bytes(binding),
+           "broker_managed_recovery_history_changed")
+    return value
+
+
+def run_managed():
+    """Exercise the same pinned package commands as the Windows wizard."""
+    gate()
+    import rocky_vm_primary_tpm_pipe as V
+    import m365_tpm_broker_installer as I
+    import m365_tpm_broker_recovery_native as N
+    C, J, F = N.C, N.J, V.F
+    F.disposable()
+    boot = J.B.boot_id(F.BOOT.read_text().strip())
+    with C.files.open_trusted_directory(Boot.ROOT) as proof_fd:
+        with I.journal(existing_lock=True) as (journal, check):
+            saved, review, pp, state = proof(C, F, journal, proof_fd)
+            manifest = managed_proof(C, F, I, journal, proof_fd)
+            F.need(boot != saved["boot"] and not C.files.exists(proof_fd, RECEIPT) and
+                   not C.files.exists(journal.fd, J.DIRECTORY),
+                   "broker_managed_recovery_fresh_boot_required")
+            check()
+        config = V.P.open_directory(V.P.CONFIG)
+        try:
+            queue = V.P.open_directory(V.P.QUEUE, strict=False)
+            try:
+                common(F, C, V, review, saved, config, queue)
+                spec = importlib.util.spec_from_file_location("managed_recovery_package_verifier",
+                    str(HERE / "verify-primary-tpm-broker-package.py"))
+                P = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(P)
+                expected = manifest["manifest"]
+                with P.trusted_root() as package_fd:
+                    F.need(P.verify(package_fd, expected)["manifest_sha256"] == expected,
+                           "broker_managed_recovery_package_unverified")
+                    fresh = P.reboot_review(package_fd, expected, "a"*64)["reboot_review"]
+                    F.need(fresh["install_approval"] == saved["approval"] and
+                           fresh["install_journal"] == saved["journal"] and
+                           fresh["previous_boot"] == saved["boot"] and fresh["current_boot"] == boot,
+                           "broker_managed_recovery_review_changed")
+                    keys = ("maintenance", "install_approval", "install_journal", "target_review", "proposal")
+                    args = tuple(fresh[k] for k in keys)
+                    print("LMR365_BROKER_RECOVERY_REVIEW=separate_native_target", flush=True)
+                    # A wrong proposal must not create the recovery journal.
+                    try:
+                        P.recovery_prepare(package_fd, expected, "b"*64, *args[:-1],
+                            "0"*64, P.RECOVERY_PREPARE_CONFIRM, P.MAINTENANCE_CONFIRM)
+                    except ValueError as exc:
+                        F.need(str(exc) == "candidate_recovery_prepare_review_changed",
+                               "broker_managed_recovery_wrong_prepare_refusal")
+                    else:
+                        raise RuntimeError("broker_managed_recovery_wrong_prepare_accepted")
+                    with I.journal(existing_lock=True) as (journal, check):
+                        F.need(not C.files.exists(journal.fd, J.DIRECTORY) and
+                               journal.read() == state, "broker_managed_recovery_refusal_mutated")
+                        check()
+                    prepared = P.recovery_prepare(package_fd, expected, "c"*64, *args,
+                        P.RECOVERY_PREPARE_CONFIRM, P.MAINTENANCE_CONFIRM)["recovery_prepare"]
+                    child = P.recovery_prepared_review(package_fd, expected, "d"*64)["recovery_prepared_review"]
+                    F.need(all(child[k] == fresh[k] for k in keys + ("reverse_plan", "current_boot")) and
+                           child["recovery_journal"] == prepared["recovery_journal"] and
+                           child["completed"] == len(C.tx.STAGES) and child["changes_applied"] is False,
+                           "broker_managed_recovery_prepared_review_changed")
+                    initial = child["recovery_journal"]
+                    print("LMR365_BROKER_RECOVERY_PREPARE=durable_reverse_journal", flush=True)
+                    print("LMR365_BROKER_MANAGED_RECOVERY_PREPARED_REVIEW=verified", flush=True)
+                    try:
+                        P.recovery_execute(package_fd, expected, "e"*64, *args, "0"*64,
+                            P.RECOVERY_EXECUTE_CONFIRM, P.MAINTENANCE_CONFIRM)
+                    except ValueError as exc:
+                        F.need(str(exc) == "candidate_recovery_execute_review_changed",
+                               "broker_managed_recovery_wrong_execute_refusal")
+                    else:
+                        raise RuntimeError("broker_managed_recovery_wrong_execute_accepted")
+                    with I.journal(existing_lock=True) as (journal, check):
+                        with J.open_recovery(journal, saved["approval"], fresh["proposal"],
+                                             lambda: boot) as recovery:
+                            report, cursor = recovery.read()
+                            F.need(C.tx.digest(cursor) == initial and cursor["revision"] == 0,
+                                   "broker_managed_recovery_refusal_changed_cursor")
+                            target = report["proposal"]["binding"]["target_device"]
+                        check()
+                    result = P.recovery_execute(package_fd, expected, "f"*64, *args, initial,
+                        P.RECOVERY_EXECUTE_CONFIRM, P.MAINTENANCE_CONFIRM)["recovery_execute"]
+                    F.need(result["state"] == "recovery_rolled_back" and result["completed"] == 0 and
+                           result["original_journal_unchanged"] is True and
+                           result["initial_recovery_journal"] == initial and
+                           result["automatic_retry"] is False,
+                           "broker_managed_recovery_execute_unverified")
+                    # Independent native command must reject a replay, even
+                    # if the front-end inventory gate is bypassed.
+                    try:
+                        I.execute_reboot(*args, initial, P.RECOVERY_EXECUTE_CONFIRM,
+                                         P.MAINTENANCE_CONFIRM)
+                    except C.tx.Refused:
+                        pass
+                    else:
+                        raise RuntimeError("broker_managed_recovery_repeat_accepted")
+                    F.need(P.verify(package_fd, expected)["manifest_sha256"] == expected,
+                           "broker_managed_recovery_package_changed")
+                actual = restored(F, C, V, N, review, target, config, queue, saved, boot)
+                F.need(actual._asdict() == target, "broker_managed_recovery_current_inode_changed")
+                with I.journal(existing_lock=True) as (journal, check):
+                    with J.open_recovery(journal, saved["approval"], fresh["proposal"],
+                                         lambda: boot) as recovery:
+                        report, final = recovery.read()
+                        F.need(final["phase"] == "rolled_back" and final["completed"] == 0 and
+                               final["pending"] is None and C.tx.digest(final) == result["recovery_journal"],
+                               "broker_managed_recovery_final_cursor_changed")
+                    F.need(journal.read() == state and C.read_review(journal) == (review, pp) and
+                           managed_proof(C, F, I, journal, proof_fd) == manifest,
+                           "broker_managed_recovery_original_changed")
+                    check()
+                data = {"schema": 1, "boot": boot, "proposal": fresh["proposal"],
+                        "journal": result["recovery_journal"], "original": saved["journal"],
+                        "target": target}
+                C.files.write_regular(proof_fd, RECEIPT, C.tx.canonical(data), 0, 0, 0o600)
+                os.fsync(proof_fd)
+                print("LMR365_BROKER_RECOVERY_EXECUTE=all_seven_native_stages", flush=True)
+                print("LMR365_BROKER_RECOVERY_CURRENT_DAC=exact_reviewed_node", flush=True)
+                print("LMR365_BROKER_MANAGED_RECOVERY_REPEAT=refused", flush=True)
+                print("LMR365_BROKER_MANAGED_RECOVERY_WRONG_DIGEST=refused", flush=True)
+                print("LMR365_BROKER_RECOVERY_HISTORY=unchanged", flush=True)
+                print("LMR365_BROKER_RECOVERY_PREPARED_THIRD_BOOT=durable_receipt", flush=True)
+            finally:
+                os.close(queue)
+        finally:
+            os.close(config)
+
+
 def verify_third():
     gate()
     import rocky_vm_primary_tpm_pipe as V
@@ -194,11 +332,15 @@ def verify_third():
     F.need(F.command("/usr/bin/hostname", "-s").strip() == b"rocky-selinux-ci",
            "broker_recovery_fixture_hostname")
     boot = J.B.boot_id(F.BOOT.read_text().strip())
-    with C.files.open_trusted_directory(Boot.ROOT) as fd:
+    with C.files.open_trusted_directory(Boot.ROOT) as proof_fd, \
+         C.files.open_trusted_directory(Boot.journal_root()) as fd:
         journal = C.tx.Journal(fd)
-        with journal.exclusive():
-            saved, review, pp, state = proof(C, F, journal)
-            receipt = read_json(C, fd, RECEIPT, 8192)
+        with journal.exclusive(create=False):
+            saved, review, pp, state = proof(C, F, journal, proof_fd)
+            if Boot.managed_mode():
+                import m365_tpm_broker_installer as I
+                managed_proof(C, F, I, journal, proof_fd)
+            receipt = read_json(C, proof_fd, RECEIPT, 8192)
             F.need(set(receipt) == {"schema", "boot", "proposal", "journal",
                                    "original", "target"} and receipt["schema"] == 1 and
                    boot != saved["boot"] and boot != J.B.boot_id(receipt["boot"]) and
