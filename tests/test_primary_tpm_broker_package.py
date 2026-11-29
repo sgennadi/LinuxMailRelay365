@@ -618,5 +618,152 @@ class CandidatePackageTests(unittest.TestCase):
                     self.assertEqual(V.main(),1)
 
 
+    def test_update_review_classifies_only_verifier_changes_and_never_activates(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            package=root/"packages"
+            history=root/"history"
+            package.mkdir(mode=0o755)
+            history.mkdir(mode=0o755)
+            fd=os.open(str(package),V.DIR_FLAGS)
+            hfd=os.open(str(history),V.DIR_FLAGS)
+            try:
+                data=B.payloads(ROOT/"linux")
+                previous=V.sha(V.canonical(V.make_manifest(data)))
+                V.stage(fd,data,previous,os.getuid(),os.getgid())
+                active=package/V.ROOT.name
+                before=V.stamp(active.stat())
+                for asset,compatible in (("verify-primary-tpm-broker-package.py",True),
+                                         ("m365_tpm_broker_transaction.py",False)):
+                    changed=dict(data)
+                    changed[asset]+=b"\n# compatibility fixture"
+                    expected=V.sha(V.canonical(V.make_manifest(changed)))
+                    V.stage(fd,changed,expected,os.getuid(),os.getgid(),previous=previous)
+                    result=V.review_update(fd,previous,expected,hfd,os.getuid(),os.getgid())
+                    evidence=result["evidence"]
+                    self.assertEqual(evidence["changed_files"],[asset])
+                    self.assertIs(evidence["verifier_only_compatible"],compatible)
+                    self.assertEqual(evidence["history"],{"state":"absent","digest":None,
+                                                          "source_bindings_match":None})
+                    self.assertEqual(result["review_sha256"],V.sha(V.canonical(evidence)))
+                    for flag in ("activation_supported","native_host_verified","publisher_verified",
+                                 "changes_applied","production_ready"):
+                        self.assertIs(result[flag],False)
+                    self.assertEqual(V.stamp(active.stat()),before)
+                    self.assertEqual(list(history.iterdir()),[])
+                self.assertEqual(self.verify(active,previous)["manifest_sha256"],previous)
+            finally:
+                os.close(hfd)
+                os.close(fd)
+
+    def test_update_review_binds_locked_install_and_recovery_history(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)
+            package=root/"packages"
+            history=root/"history"
+            package.mkdir(mode=0o755)
+            history.mkdir(mode=0o755)
+            journal=history/V.HISTORY_ROOT.name
+            journal.mkdir(mode=0o700)
+            def private(parent,name,data):
+                p=parent/name
+                p.write_bytes(data)
+                p.chmod(0o600)
+            def put(parent,name,obj):
+                private(parent,name,V.canonical(obj))
+            def digest(obj):
+                return V.sha(V.canonical(obj))
+            data=B.payloads(ROOT/"linux")
+            manifest=V.make_manifest(data)
+            previous=digest(manifest)
+            changed=dict(data)
+            changed["verify-primary-tpm-broker-package.py"]+=b"\n# newer verifier"
+            expected=digest(V.make_manifest(changed))
+            policy=b"fixture policy"
+            sources={target:manifest["files"][asset]["sha256"]
+                     for target,asset in V.HISTORY_SOURCES.items()}
+            sources["runtime/python3"]="1"*64
+            review={"schema":1,"id":"2"*32,"sources":sources,
+                    "policy":{"package_sha":V.sha(policy)}}
+            plan={"preview":digest(review),"stages":[{"name":n,"before":"3"*64,"after":"4"*64}
+                                                      for n in V.PLAN_STAGES]}
+            state={"schema":1,"id":review["id"],"plan":plan,"approval":digest(plan),
+                   "completed":7,"pending":None,"phase":"installed","revision":15}
+            binding={"schema":1,"maintenance":"5"*64,"approval":state["approval"],
+                     "review":digest(review),"policy":V.sha(policy)}
+            private(journal,"transaction.lock",b"")
+            private(journal,"reviewed-policy.pp",policy)
+            put(journal,"review.json",review)
+            put(journal,"maintenance.json",binding)
+            fd=os.open(str(package),V.DIR_FLAGS)
+            hfd=os.open(str(history),V.DIR_FLAGS)
+            try:
+                V.stage(fd,data,previous,os.getuid(),os.getgid())
+                V.stage(fd,changed,expected,os.getuid(),os.getgid(),previous=previous)
+                def inspect():
+                    return V.review_update(fd,previous,expected,hfd,os.getuid(),os.getgid())
+                first=inspect()["evidence"]["history"]
+                self.assertEqual(first["state"],"prepared")
+                self.assertIs(first["source_bindings_match"],True)
+                put(journal,"transaction.json",state)
+                result=inspect()
+                self.assertIs(result["evidence"]["verifier_only_compatible"],True)
+                self.assertEqual(result["evidence"]["history"]["state"],"installed")
+                self.assertNotEqual(result["evidence"]["history"]["digest"],first["digest"])
+                child=journal/"reboot-rollback"
+                child.mkdir(mode=0o700)
+                private(child,"transaction.lock",b"")
+                b={"id":review["id"],"install_approval":state["approval"],
+                   "install_review":digest(review),"install_state":digest(state),
+                   "policy_package":V.sha(policy)}
+                reverse={"preview":digest(b),"stages":plan["stages"]}
+                proposal={"binding":b,"plan":reverse}
+                report={"proposal":proposal,"digest":digest(proposal)}
+                cursor={"schema":1,"id":review["id"],"plan":reverse,"approval":digest(reverse),
+                        "completed":7,"pending":None,"phase":"rollback","revision":0}
+                put(child,"proposal.json",report)
+                put(child,"transaction.json",cursor)
+                self.assertEqual(inspect()["evidence"]["history"]["state"],"recovery_prepared")
+                put(child,"transaction.json",dict(cursor,completed=0,phase="rolled_back",revision=15))
+                complete=inspect()
+                self.assertEqual(complete["evidence"]["history"]["state"],"recovery_complete")
+                self.assertEqual(inspect(),complete)
+                files={str(p.relative_to(journal)):p.read_bytes() for p in journal.rglob("*")
+                       if p.is_file()}
+                self.assertEqual(inspect(),complete)
+                self.assertEqual(files,{str(p.relative_to(journal)):p.read_bytes()
+                                        for p in journal.rglob("*") if p.is_file()})
+                put(child,"transaction.json",dict(cursor,completed=6,revision=2))
+                with self.assertRaisesRegex(ValueError,"history_in_progress"):
+                    inspect()
+                put(child,"transaction.json",cursor)
+                with (child/"transaction.lock").open("rb") as lock:
+                    import fcntl
+                    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    with self.assertRaises(BlockingIOError):
+                        inspect()
+                put(child,"proposal.json",dict(report,digest="0"*64))
+                with self.assertRaisesRegex(ValueError,"history_proposal"):
+                    inspect()
+                put(child,"proposal.json",report)
+                private(journal,"reviewed-policy.pp",b"changed")
+                with self.assertRaisesRegex(ValueError,"history_binding"):
+                    inspect()
+            finally:
+                os.close(hfd)
+                os.close(fd)
+
+    def test_update_review_cli_requires_both_independently_trusted_digests(self):
+        base=["verify","--expected-manifest-sha","a"*64,"--nonce","b"*64,
+              "--review-update-candidate"]
+        with patch.object(V,"staging_parent",side_effect=AssertionError), \
+             contextlib.redirect_stderr(io.StringIO()):
+            for extra in ([],["--previous-manifest-sha","bad"],
+                          ["--previous-manifest-sha","a"*64],
+                          ["--previous-manifest-sha","c"*64,"--confirm",V.UPDATE_CONFIRM]):
+                with patch.object(sys,"argv",base+extra):
+                    self.assertEqual(V.main(),1)
+
+
 if __name__=="__main__":
     unittest.main()
