@@ -17,6 +17,19 @@ HERE = Path(__file__).resolve().parent
 ROOT = Path("/var/lib/lmr365-disposable-broker-reboot")
 PROOF = "fixture-reboot.json"
 GATE = "LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE"
+MANAGED = "LMR365_KVM_TPM_BROKER_MANAGED_INSTALL_ACCEPTANCE"
+MANAGED_PROOF = "fixture-managed.json"
+
+
+def managed_mode():
+    return os.environ.get(MANAGED) == "true"
+
+
+def journal_root():
+    if managed_mode():
+        import m365_tpm_broker_installer as I
+        return I.ROOT
+    return ROOT
 
 
 def gate():
@@ -54,7 +67,7 @@ def config_digest(C, rows):
                         for raw, meta in rows])
 
 
-def seal(F, C, A, journal, approved, invocation, baseline, handles):
+def seal(F, C, A, journal, approved, invocation, baseline, handles, proof_fd=None):
     gate()
     F.disposable()
     journal.check()
@@ -69,14 +82,15 @@ def seal(F, C, A, journal, approved, invocation, baseline, handles):
              "review": C.tx.digest(review), "policy": C.policy.sha_bytes(pp),
              "config": config_digest(C, baseline), "handles": sorted(handles)}
     data = C.tx.canonical(value)
-    fd = os.open(PROOF, C.files.WRITE_FLAGS, 0o600, dir_fd=journal.fd)
+    destination = journal.fd if proof_fd is None else proof_fd
+    fd = os.open(PROOF, C.files.WRITE_FLAGS, 0o600, dir_fd=destination)
     with os.fdopen(fd, "wb") as stream:
         os.fchmod(stream.fileno(), 0o600)
         stream.write(data)
         stream.flush()
         os.fsync(stream.fileno())
-    os.fsync(journal.fd)
-    F.need(C.files.read_regular(journal.fd, PROOF, 0, 0, 0o600, 8192) == data,
+    os.fsync(destination)
+    F.need(C.files.read_regular(destination, PROOF, 0, 0, 0o600, 8192) == data,
            "broker_reboot_proof_write_unverified")
     print("LMR365_BROKER_REBOOT_PREPARED=installed_durable_journal", flush=True)
 
@@ -88,10 +102,11 @@ def verify():
     C, A, F = B.C, B.A, V.F
     F.need(F.command("/usr/bin/hostname", "-s").strip() == b"rocky-selinux-ci",
            "broker_reboot_disposable_hostname")
-    with C.files.open_trusted_directory(ROOT) as fd:
+    with C.files.open_trusted_directory(ROOT) as proof_fd, \
+         C.files.open_trusted_directory(journal_root()) as fd:
         journal = C.tx.Journal(fd)
-        with journal.exclusive():
-            raw = C.files.read_regular(fd, PROOF, 0, 0, 0o600, 8192)
+        with journal.exclusive(create=False):
+            raw = C.files.read_regular(proof_fd, PROOF, 0, 0, 0o600, 8192)
             proof = json.loads(raw.decode("ascii"), object_pairs_hook=C.tx.unique)
             F.need(type(proof) is dict and set(proof) ==
                    {"schema", "boot", "approval", "invocation", "journal", "review",
