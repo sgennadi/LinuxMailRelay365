@@ -750,6 +750,117 @@ def review_update(fd, previous, expected, history_fd, owner=0, group=0,
                 "production_ready": False}
 
 
+# Every asset in the current manifest must belong to exactly one migration
+# domain. Unknown additions fail closed rather than being treated as safe.
+MIGRATION_DOMAINS = {
+    "verifier": UPDATE_SAFE_FILES,
+    "runtime": frozenset((
+        "m365_hardware_signer.py", "m365_tpm_broker_bootstrap.py",
+        "m365_tpm_broker_identity.py", "m365_tpm_broker_protocol.py",
+        "m365_tpm_broker_service.py", "m365_xoauth2_transport.py")),
+    "host_policy": frozenset((
+        "selinux/lmr365_tpm_signer.te", "selinux/lmr365_tpm_signer.fc",
+        "systemd/linuxmailrelay365-primary-tpm-broker.service",
+        "udev/99-lmr365-primary-tpm-broker.rules")),
+    "transaction": frozenset((
+        "inspect-primary-tpm-broker-install.py",
+        "inspect-primary-tpm-broker-status.py",
+        "m365_tpm_broker_account.py", "m365_tpm_broker_activation.py",
+        "m365_tpm_broker_coordinator.py", "m365_tpm_broker_device.py",
+        "m365_tpm_broker_files.py", "m365_tpm_broker_installer.py",
+        "m365_tpm_broker_maintenance.py", "m365_tpm_broker_policy.py",
+        "m365_tpm_broker_reboot.py", "m365_tpm_broker_reboot_rollback.py",
+        "m365_tpm_broker_reboot_target.py", "m365_tpm_broker_recovery_executor.py",
+        "m365_tpm_broker_recovery_journal.py", "m365_tpm_broker_recovery_native.py",
+        "m365_tpm_broker_systemd.py", "m365_tpm_broker_transaction.py",
+        "manage-primary-tpm-broker-candidate.py")),
+    "postfix_route": frozenset((
+        "conditional-postfix-transaction.py", "inspect-conditional-postfix-activation.py",
+        "m365_tpm_broker_cutover.py", "m365_tpm_broker_postfix.py",
+        "m365_tpm_broker_postfix_files.py", "m365_tpm_broker_postfix_launcher.py",
+        "m365_tpm_broker_route.py", "m365_tpm_broker_route_transaction.py",
+        "preview-primary-mailbox-route.py", "stage-conditional-postfix-maps.py")),
+    "certificate_export": frozenset(("export-hardware-oauth-cert.py",)),
+}
+
+
+def migration_domains(changed):
+    names = [name for members in MIGRATION_DOMAINS.values() for name in members]
+    need(len(names) == len(set(names)) and set(names) == set(FILES),
+         "candidate_migration_unclassified_manifest")
+    need(type(changed) is list and changed == sorted(set(changed)) and
+         set(changed) <= set(FILES), "candidate_migration_changed_files")
+    return {domain: sorted(set(changed) & members)
+            for domain, members in sorted(MIGRATION_DOMAINS.items())
+            if set(changed) & members}
+
+
+def migration_plan(evidence):
+    """Describe a cold migration, not permission to run or migrate code.
+
+    Preserve the old package until its own rollback finishes. In particular,
+    never let a new coordinator interpret an old transaction as permission to
+    mutate. Retiring a terminal journal must be a separately reviewed,
+    durable archival operation; deletion or rewriting is never an option.
+    """
+    groups = migration_domains(evidence["changed_files"])
+    history = evidence["history"]
+    state = history["state"]
+    need(state in ("absent", "prepared", "installed", "rolled_back",
+                   "recovery_prepared", "recovery_complete"),
+         "candidate_migration_unknown_history")
+    need(evidence["direction"] == "forward", "candidate_migration_forward_only")
+    steps = []
+    if history["source_bindings_match"] is False:
+        path = "resolve_historical_package_mismatch"
+        steps = ["recover_exact_historical_package", "reinspect_without_mutation"]
+    elif set(groups) <= {"verifier"}:
+        path = "use_verifier_only_update"
+        steps = ["use_existing_direction_bound_review"]
+    else:
+        path = "cold_migration_required"
+        steps = ["retain_old_package_and_identity", "verify_exclusive_maintenance",
+                 "verify_postfix_route_restored_and_empty"]
+        if state == "prepared":
+            path = "resolve_prepared_install"
+            steps += ["resolve_prepared_install_using_old_package", "reinspect_history"]
+        elif state == "recovery_prepared":
+            path = "finish_old_recovery"
+            steps += ["complete_or_resolve_recovery_using_old_package", "reinspect_history"]
+        else:
+            if state == "installed":
+                steps += ["review_old_install_and_current_boot",
+                          "rollback_using_old_package"]
+            steps += ["independently_verify_broker_absence_and_native_baseline"]
+            if state != "absent":
+                steps += ["archive_original_and_child_journals_without_rewriting"]
+            steps += ["activate_new_package_with_separate_approval",
+                      "prepare_fresh_install_review_and_identity_check",
+                      "approve_and_install_new_broker",
+                      "verify_selinux_tpm_systemd_and_postfix",
+                      "verify_reboot_and_mail_delivery_before_cutover"]
+    return {"schema": 1, "path": path, "previous_manifest_sha256": evidence["previous_manifest_sha256"],
+            "manifest_sha256": evidence["manifest_sha256"], "history": history,
+            "compatibility_review_sha256": sha(canonical(evidence)),
+            "changed_domains": groups, "required_steps": steps,
+            "old_package_retention_required": True, "identity_retention_required": True,
+            "in_place_upgrade_supported": False, "journal_migration_supported": False,
+            "archive_supported": False, "activation_supported": False,
+            "native_baseline_verified": False, "production_ready": False}
+
+
+def review_migration(fd, previous, expected, history_fd, owner=0, group=0,
+                     parent_check=lambda: None, history_check=lambda: None):
+    with update_pair(fd, previous, expected, history_fd, owner, group,
+                     parent_check, history_check, False, False) as (evidence, recheck):
+        plan = migration_plan(evidence)
+        recheck()
+        return {"schema": 1, "state": "candidate_runtime_migration_reviewed",
+                "plan": plan, "plan_sha256": sha(canonical(plan)),
+                "changes_applied": False, "automatic_retry": False,
+                "production_ready": False}
+
+
 SWITCH_CONFIRM = "SWITCH_EXPERIMENTAL_PRIMARY_TPM_BROKER_PACKAGE"
 SWITCH_BACK_CONFIRM = "RESTORE_EXPERIMENTAL_PRIMARY_TPM_BROKER_PACKAGE"
 PACKAGE_EXCLUSION = "EXCLUDE_ALL_PRIMARY_TPM_BROKER_PACKAGE_MANAGERS"
@@ -1151,6 +1262,7 @@ def main():
     modes.add_argument("--stage-embedded-candidate", action="store_true")
     modes.add_argument("--stage-update-candidate", action="store_true")
     modes.add_argument("--review-update-candidate", action="store_true")
+    modes.add_argument("--review-runtime-migration", action="store_true")
     modes.add_argument("--switch-update-candidate", action="store_true")
     modes.add_argument("--review-restore-candidate", action="store_true")
     modes.add_argument("--restore-update-candidate", action="store_true")
@@ -1186,7 +1298,7 @@ def main():
         reverse = args.review_restore_candidate or args.restore_update_candidate
         need(switching or (args.update_review_sha is None and args.package_exclusion is None),
              "candidate_package_unexpected_switch_fields")
-        need(args.stage_update_candidate or reviewing or switching or args.previous_manifest_sha is None,
+        need(args.stage_update_candidate or reviewing or switching or args.review_runtime_migration or args.previous_manifest_sha is None,
              "candidate_package_unexpected_previous_digest")
         if not (args.prepare_managed_candidate or args.apply_managed_candidate or args.rollback_managed_candidate or args.prepare_reboot_candidate or args.execute_reboot_candidate):
             need(args.maintenance_sha is None and args.maintenance_confirmation is None,
@@ -1250,6 +1362,14 @@ def main():
                 result = switch_update(fd, args.previous_manifest_sha, args.expected_manifest_sha,
                     hfd, args.update_review_sha, args.confirm, args.package_exclusion,
                     parent_check=check, history_check=hcheck, reverse=reverse)
+        elif args.review_runtime_migration:
+            need(args.confirm is None and args.nonce is not None and
+                 sha_value(args.previous_manifest_sha) and sha_value(args.expected_manifest_sha) and
+                 args.previous_manifest_sha != args.expected_manifest_sha,
+                 "candidate_migration_review_scope")
+            with staging_parent(create=False) as (fd, check), history_parent() as (hfd, hcheck):
+                result = review_migration(fd, args.previous_manifest_sha, args.expected_manifest_sha,
+                                          hfd, parent_check=check, history_check=hcheck)
         elif reviewing:
             need(args.confirm is None and args.nonce is not None and
                  sha_value(args.previous_manifest_sha) and sha_value(args.expected_manifest_sha) and
