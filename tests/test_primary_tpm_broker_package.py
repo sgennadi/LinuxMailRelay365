@@ -305,7 +305,14 @@ class CandidatePackageTests(unittest.TestCase):
             self.assertEqual(request["gid"],998)
             self.assertIsNone(request["approval"])
             self.assertEqual(invoke.call_args[0][3],"--experimental-managed-json")
+            self.assertNotIn("expected_identity",request)
+            V.prepare_managed(1,expected,nonce,maintenance,998,V.PREPARE_CONFIRM,V.MAINTENANCE_CONFIRM,
+                              expected_identity="f"*64)
+            self.assertEqual(invoke.call_args[0][4]["expected_identity"],"f"*64)
             invoke.reset_mock()
+            with self.assertRaisesRegex(ValueError,"install_identity_digest"):
+                V.prepare_managed(1,expected,nonce,maintenance,998,V.PREPARE_CONFIRM,V.MAINTENANCE_CONFIRM,
+                                  expected_identity="wrong")
             for args in ({"digest":"0"*64},{"selected":996},{"confirmation":"APPLY_PRIMARY_TPM_BROKER"},
                          {"exclusion":""},{"selected":True}):
                 with self.assertRaises(ValueError):
@@ -344,7 +351,13 @@ class CandidatePackageTests(unittest.TestCase):
                 "maintenance":maintenance,"approval":approval,
                 "maintenance_confirmation":V.MAINTENANCE_CONFIRM,
                 "confirmation":V.APPLY_CONFIRM,"uid":None,"gid":None})
+            V.apply_managed(1,expected,nonce,maintenance,approval,V.APPLY_CONFIRM,V.MAINTENANCE_CONFIRM,
+                            expected_identity="f"*64)
+            self.assertEqual(invoke.call_args[0][4]["expected_identity"],"f"*64)
             invoke.reset_mock()
+            with self.assertRaisesRegex(ValueError,"install_identity_digest"):
+                V.apply_managed(1,expected,nonce,maintenance,approval,V.APPLY_CONFIRM,V.MAINTENANCE_CONFIRM,
+                                expected_identity="wrong")
             for args in ({"digest":"0"*64},{"plan":"0"*64},{"confirmation":V.PREPARE_CONFIRM},
                          {"confirmation":"ROLLBACK_PRIMARY_TPM_BROKER"},{"exclusion":""}):
                 with self.assertRaises(ValueError):
