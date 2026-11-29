@@ -675,5 +675,46 @@ class InstallerTests(unittest.TestCase):
                 I.require_recovery_initial(record,child,inspector)
 
 
+    def test_recovery_execute_scope_excludes_install_and_compile(self):
+        for stage in T.STAGES:
+            self.assertTrue(M.allowed_scope("recovery_execute",stage,"rollback"))
+            self.assertFalse(M.allowed_scope("recovery_execute",stage,"install"))
+            self.assertFalse(M.allowed_scope("recovery_execute",stage,"compile"))
+        self.assertTrue(M.allowed_scope("recovery_execute",None,None))
+        self.assertFalse(M.allowed_scope("recovery_execute",None,"rollback"))
+
+    def test_recovery_execute_refuses_changed_prepared_receipt_before_native_dispatch(self):
+        m,a,j,t,p,c=("a"*64,"b"*64,"c"*64,"d"*64,"e"*64,"f"*64)
+        fresh={"maintenance":m,"install_approval":a,"install_journal":j,
+               "target_review":t,"proposal":p,"recovery_journal":"0"*64}
+        record=Mock(fd=10,owner=0)
+        active=Mock()
+        inspector=Mock()
+        @contextmanager
+        def session(*args,**kw):
+            self.assertEqual(kw,{"action":"recovery_execute"})
+            yield active
+        @contextmanager
+        def journal(*args,**kw):
+            self.assertEqual(kw,{"existing_lock":True})
+            yield record,lambda:None
+        @contextmanager
+        def child(*args):
+            yield Mock()
+        from m365_tpm_broker_recovery_executor import EXECUTE
+        with patch.object(I.C,"load_preview",return_value=inspector), \
+             patch.object(M,"native_session",side_effect=session), \
+             patch.object(I,"journal",side_effect=journal), \
+             patch.object(I,"read_recovery_child",side_effect=child), \
+             patch.object(I.os,"listdir",return_value=[T.LOCK,T.STATE,I.C.REVIEW,I.C.POLICY_PACKAGE,I.BINDING,I.J.DIRECTORY]), \
+             patch.object(I,"inspect_recovery_record",return_value=fresh), \
+             patch.object(M.N,"execute_native",side_effect=AssertionError) as native:
+            with self.assertRaisesRegex(T.Refused,"execute_review_changed"):
+                I.execute_reboot(m,a,j,t,p,c,EXECUTE,M.CONFIRM)
+            with self.assertRaisesRegex(T.Refused,"execute_not_confirmed"):
+                I.execute_reboot(m,a,j,t,p,c,I.J.PREPARE,M.CONFIRM)
+            native.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()
