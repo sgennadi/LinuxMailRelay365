@@ -555,6 +555,56 @@ class InstallerTests(unittest.TestCase):
                 with self.assertRaisesRegex(T.Refused,"review_changed"):
                     I.inspect_reboot_record(record,inspector,sampler)
 
+    def test_recovery_prepare_scope_and_missing_original_lock(self):
+        self.assertTrue(M.allowed_scope("recovery_prepare",None,None))
+        for stage in T.STAGES:
+            for direction in ("install","rollback","compile"):
+                self.assertFalse(M.allowed_scope("recovery_prepare",stage,direction))
+        with tempfile.TemporaryDirectory() as d:
+            fd=os.open(d,os.O_RDONLY|os.O_DIRECTORY)
+            try:
+                record=T.Journal(fd,owner=os.getuid())
+                with self.assertRaises(FileNotFoundError):
+                    with record.exclusive(create=False):
+                        self.fail("missing original lock accepted")
+                self.assertEqual(os.listdir(d),[])
+                with record.exclusive():
+                    pass
+                with record.exclusive(create=False):
+                    self.assertIsNone(record.read())
+                self.assertEqual(os.listdir(d),[T.LOCK])
+            finally:
+                os.close(fd)
+
+    def test_recovery_prepare_rechecks_exact_review_under_locks_before_dispatch(self):
+        m,a,j,t,p=("a"*64,"b"*64,"c"*64,"d"*64,"e"*64)
+        fresh={"maintenance":m,"install_approval":a,"install_journal":j,
+               "target_review":t,"proposal":p,"current_boot":"fixture","reverse_plan":"f"*64}
+        record=Mock(fd=10,owner=0)
+        active=Mock()
+        inspector=Mock()
+        inspector.platform.return_value="fixture"
+        @contextmanager
+        def session(*args,**kw):
+            self.assertEqual(kw,{"action":"recovery_prepare"})
+            yield active
+        @contextmanager
+        def journal(*args,**kw):
+            self.assertEqual(kw,{"existing_lock":True})
+            yield record,lambda:None
+        with patch.object(I.C,"load_preview",return_value=inspector), \
+             patch.object(M,"native_session",side_effect=session), \
+             patch.object(I,"journal",side_effect=journal), \
+             patch.object(I.os,"listdir",return_value=[T.LOCK,T.STATE,I.C.REVIEW,I.C.POLICY_PACKAGE,I.BINDING]), \
+             patch.object(I,"inspect_reboot_record",return_value=fresh), \
+             patch.object(I.J,"native_prepare",side_effect=AssertionError) as native:
+            with self.assertRaisesRegex(T.Refused,"review_changed"):
+                I.prepare_reboot(m,a,j,t,"0"*64,I.J.PREPARE,M.CONFIRM)
+            native.assert_not_called()
+            with self.assertRaisesRegex(T.Refused,"not_confirmed"):
+                I.prepare_reboot(m,a,j,t,p,T.ROLLBACK,M.CONFIRM)
+            native.assert_not_called()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -133,9 +133,11 @@ class Journal:
              "broker_transaction_lock_or_directory_changed")
 
     @contextmanager
-    def exclusive(self):
-        need(not self.locked, "broker_transaction_nested_lock")
-        flags = os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+    def exclusive(self, create=True):
+        need(not self.locked and type(create) is bool, "broker_transaction_nested_lock")
+        flags = os.O_RDWR | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK
+        if create:
+            flags |= os.O_CREAT
         fd = os.open(LOCK, flags, 0o600, dir_fd=self.fd)
         try:
             info = os.fstat(fd)

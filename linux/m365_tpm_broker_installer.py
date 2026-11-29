@@ -23,8 +23,9 @@ MAX_BINDING = 4096
 
 
 @contextmanager
-def journal(create=False):
-    need(os.geteuid() == os.getegid() == 0 and type(create) is bool,
+def journal(create=False, existing_lock=False):
+    need(os.geteuid() == os.getegid() == 0 and type(create) is bool and
+         type(existing_lock) is bool and not (create and existing_lock),
          "broker_installer_root_required")
     with C.files.open_trusted_directory(ROOT.parent) as parent:
         if create:
@@ -38,7 +39,7 @@ def journal(create=False):
         try:
             anchor = C.files.directory_id(fd, 0, 0, 0o700)
             value = T.Journal(fd)
-            with value.exclusive():
+            with value.exclusive(create=not existing_lock):
                 def check():
                     value.check()
                     current = os.stat(ROOT.name, dir_fd=parent, follow_symlinks=False)
@@ -329,6 +330,69 @@ def inspect_reboot_record(record, inspector, sampler):
 
 def inspect_reboot():
     return inspect_prepared(installed=True, reboot=True)
+
+
+def prepare_reboot(maintenance, install_approval, install_journal, target, proposal,
+                   confirmation, maintenance_confirmation):
+    """First preparation only. Preserve original history and do not mutate stages."""
+    need(all(T.sha(x) for x in (maintenance,install_approval,install_journal,target,proposal)) and
+         proposal != install_approval and confirmation == J.PREPARE and
+         maintenance_confirmation == M.CONFIRM, "broker_recovery_prepare_not_confirmed")
+    inspector = C.load_preview()
+    with M.native_session(maintenance, maintenance_confirmation, inspector,
+                          action="recovery_prepare") as active:
+        with journal(existing_lock=True) as (record, check):
+            artifacts = {T.LOCK, T.STATE, C.REVIEW, C.POLICY_PACKAGE, BINDING}
+            need(set(os.listdir(record.fd)) == artifacts,
+                 "broker_recovery_original_artifacts_unverified")
+            active.guard()
+            fresh = inspect_reboot_record(record, inspector, lambda: M.native_review(inspector))
+            need((fresh["maintenance"],fresh["install_approval"],fresh["install_journal"],
+                  fresh["target_review"],fresh["proposal"]) ==
+                 (maintenance,install_approval,install_journal,target,proposal),
+                 "broker_recovery_prepare_review_changed")
+            history = J.R.original(record, install_approval)
+            raw = C.files.read_regular(record.fd, BINDING, record.owner, os.getegid(),
+                                       0o600, MAX_BINDING)
+
+            def guard(stage=None, direction=None):
+                need(stage is None and direction is None, "broker_recovery_prepare_mutation_refused")
+                check()
+                active.guard()
+                need(inspector.platform() == fresh["current_boot"] and
+                     J.R.original(record, install_approval) == history and
+                     set(os.listdir(record.fd)) in (artifacts, artifacts | {J.DIRECTORY}),
+                     "broker_recovery_prepare_history_changed")
+                verify_binding(record, raw)
+                check()
+
+            guard()
+            need(not C.files.exists(record.fd, J.DIRECTORY), "broker_recovery_child_already_exists")
+            result = J.native_prepare(record, install_approval, target, proposal,
+                                      confirmation, guard, inspector)
+            guard()
+            need(result == {"state":"rollback_prepared","proposal":proposal,
+                            "plan":fresh["reverse_plan"],"completed":len(T.STAGES),
+                            "changes_applied":False,"rollback_supported":False},
+                 "broker_recovery_prepare_unverified")
+            with J.open_recovery(record, install_approval, proposal, inspector.platform) as child:
+                saved, cursor = child.read()
+                need(saved is not None and cursor is not None and saved["digest"] == proposal and
+                     cursor["phase"] == "rollback" and cursor["completed"] == len(T.STAGES) and
+                     cursor["pending"] is None and cursor["revision"] == 0 and
+                     cursor["approval"] == fresh["reverse_plan"],
+                     "broker_recovery_prepare_cursor_unverified")
+                child_digest = T.digest(cursor)
+                guard()
+            guard()
+            return {"state":"recovery_prepared","maintenance":maintenance,
+                    "install_approval":install_approval,"install_journal":install_journal,
+                    "target_review":target,"proposal":proposal,"reverse_plan":fresh["reverse_plan"],
+                    "current_boot":fresh["current_boot"],"recovery_journal":child_digest,
+                    "completed":len(T.STAGES),"original_journal_unchanged":True,
+                    "journal_written":True,"changes_applied":False,"rollback_supported":False,
+                    "future_device_dac_verified":False,"kernel_exclusion_proven":False,
+                    "production_ready":False,"automatic_retry":False}
 
 
 def run(action, maintenance_sha, maintenance_confirmation, confirmation,

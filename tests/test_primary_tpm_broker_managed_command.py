@@ -102,6 +102,17 @@ class ManagedCommandTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 P.dispatch(bad,M,I)
 
+    def test_recovery_prepare_command_has_separate_exact_envelope(self):
+        good={"version":1,"nonce":"a"*64,"maintenance":"b"*64,"install_approval":"c"*64,
+              "install_journal":"d"*64,"target_review":"e"*64,"proposal":"f"*64,
+              "confirmation":P.RECOVERY_PREPARE,"maintenance_confirmation":P.MAINTENANCE}
+        self.assertEqual(P.recovery_prepare_request(json.dumps(good).encode()),good)
+        for bad in (dict(good,confirmation=P.CONFIRMATIONS["rollback"]),
+                    dict(good,proposal=good["install_approval"]),dict(good,action="execute"),
+                    dict(good,version=True)):
+            with self.assertRaises(ValueError):
+                P.recovery_prepare_request(json.dumps(bad).encode())
+
 
 if __name__ == "__main__":
     unittest.main()

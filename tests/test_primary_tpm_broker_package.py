@@ -419,6 +419,41 @@ class CandidatePackageTests(unittest.TestCase):
                     V.reboot_review(1,expected,nonce)
                 receipt[key]=old
 
+    def test_recovery_prepare_binds_all_new_review_digests_and_never_retries(self):
+        nonce,expected="a"*64,"b"*64
+        fresh={"maintenance":"a"*64,"install_approval":"b"*64,"install_journal":"c"*64,
+               "target_review":"d"*64,"proposal":"e"*64,"reverse_plan":"f"*64,
+               "current_boot":"22222222-2222-4222-8222-222222222222"}
+        receipt=dict(fresh,version=1,nonce=nonce,state="recovery_prepared",recovery_journal="1"*64,
+            completed=7,original_journal_unchanged=True,journal_written=True,changes_applied=False,
+            rollback_supported=False,future_device_dac_verified=False,kernel_exclusion_proven=False,
+            production_ready=False,automatic_retry=False)
+        with patch.object(V,"reboot_review",return_value={"reboot_review":fresh}), \
+             patch.object(V,"invoke_verified",return_value=receipt) as invoke:
+            def prepare(proposal=fresh["proposal"],confirmation=V.RECOVERY_PREPARE_CONFIRM):
+                return V.recovery_prepare(1,expected,nonce,fresh["maintenance"],fresh["install_approval"],
+                    fresh["install_journal"],fresh["target_review"],proposal,confirmation,V.MAINTENANCE_CONFIRM)
+            self.assertEqual(prepare()["recovery_prepare"],receipt)
+            self.assertEqual(invoke.call_args[0][3],"--experimental-recovery-prepare-json")
+            invoke.reset_mock()
+            with self.assertRaisesRegex(ValueError,"review_changed"):
+                prepare(proposal="0"*64)
+            with self.assertRaisesRegex(ValueError,"confirmation"):
+                prepare(confirmation=V.ROLLBACK_CONFIRM)
+            invoke.assert_not_called()
+            for field,bad in (("completed",6),("journal_written",False),("changes_applied",True),
+                              ("original_journal_unchanged",False),("recovery_journal",fresh["install_journal"])):
+                old=receipt[field]
+                receipt[field]=bad
+                with self.assertRaisesRegex(ValueError,"prepare_receipt"):
+                    prepare()
+                receipt[field]=old
+            invoke.side_effect=OSError("lost response")
+            before=invoke.call_count
+            with self.assertRaises(OSError):
+                prepare()
+            self.assertEqual(invoke.call_count,before+1)
+
 
 if __name__=="__main__":
     unittest.main()

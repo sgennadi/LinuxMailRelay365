@@ -271,7 +271,7 @@ def review(sampler):
             "kernel_exclusion_proven": False, "operator_exclusion_required": True}
 
 
-ACTIONS = (None, "prepare", "apply", "rollback")
+ACTIONS = (None, "prepare", "apply", "rollback", "recovery_prepare")
 
 
 def allowed_scope(action, stage, direction):

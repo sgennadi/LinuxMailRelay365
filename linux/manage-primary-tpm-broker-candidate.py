@@ -23,6 +23,7 @@ CONFIRMATIONS = {
     "rollback": "ROLLBACK_PRIMARY_TPM_BROKER",
 }
 MAINTENANCE = "EXCLUSIVE_PRIMARY_TPM_BROKER_MAINTENANCE"
+RECOVERY_PREPARE = "PREPARE_PRIMARY_TPM_BROKER_REBOOT_ROLLBACK"
 FIELDS = {"version", "nonce", "action", "maintenance", "approval",
           "maintenance_confirmation", "confirmation", "uid", "gid"}
 
@@ -138,20 +139,38 @@ def prepared_request(raw):
     return value
 
 
+def recovery_prepare_request(raw):
+    need(type(raw) is bytes and 0 < len(raw) <= MAX_REQUEST)
+    value = json.loads(raw.decode("ascii"), object_pairs_hook=unique)
+    hashes = ("nonce","maintenance","install_approval","install_journal","target_review","proposal")
+    need(type(value) is dict and set(value) == set(hashes) |
+         {"version","confirmation","maintenance_confirmation"} and
+         type(value["version"]) is int and value["version"] == 1 and
+         all(sha(value[k]) for k in hashes) and value["proposal"] != value["install_approval"] and
+         value["confirmation"] == RECOVERY_PREPARE and value["maintenance_confirmation"] == MAINTENANCE)
+    return value
+
+
 def main():
     try:
         mode = sys.argv[1:]
         need(mode in (["--experimental-managed-json"],["--experimental-prepared-json"],
                       ["--experimental-account-ids-json"],["--experimental-installed-json"],
-                      ["--experimental-reboot-review-json"]))
+                      ["--experimental-reboot-review-json"],["--experimental-recovery-prepare-json"]))
         raw = sys.stdin.buffer.read(MAX_REQUEST + 1)
-        value = request(raw) if mode == ["--experimental-managed-json"] else prepared_request(raw)
+        value = (request(raw) if mode == ["--experimental-managed-json"] else
+                 recovery_prepare_request(raw) if mode == ["--experimental-recovery-prepare-json"] else
+                 prepared_request(raw))
         trusted_package()
         sys.path.insert(0, str(HERE))
         import m365_tpm_broker_maintenance as M
         import m365_tpm_broker_installer as I
         if mode == ["--experimental-prepared-json"]:
             result = dict(I.inspect_prepared(), version=1, nonce=value["nonce"])
+        elif mode == ["--experimental-recovery-prepare-json"]:
+            result = dict(I.prepare_reboot(value["maintenance"], value["install_approval"],
+                value["install_journal"], value["target_review"], value["proposal"],
+                value["confirmation"], value["maintenance_confirmation"]), version=1, nonce=value["nonce"])
         elif mode == ["--experimental-reboot-review-json"]:
             result = dict(I.inspect_reboot(), version=1, nonce=value["nonce"])
         elif mode == ["--experimental-installed-json"]:
