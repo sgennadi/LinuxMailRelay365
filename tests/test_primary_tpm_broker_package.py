@@ -2376,5 +2376,143 @@ class CandidatePackageTests(unittest.TestCase):
                     self.assertEqual(V.main(),1)
 
 
+    def interrupted_new_boot_receipt(self,phase="install",completed=3,pending=False,
+                                    device_after=False,pending_after=False):
+        value=self.interrupted_receipt(phase,completed,pending,pending_after)
+        old_boot=value["boot"]
+        boot="22222222-2222-4222-8222-222222222222"
+        baseline={"boot":old_boot,"fsdev":5,"inode":20,"rdev":100,
+                  "sysfs":"/sys/devices/platform/tpm/tpmrm0",
+                  "label":"system_u:object_r:tpm_device_t:s0","uid":0,"gid":0,"mode":0o600}
+        spec={"baseline":baseline,"signer_uid":850,"signer_gid":850}
+        before=dict(baseline,boot=boot,fsdev=6,inode=21,rdev=101)
+        after=dict(before,gid=850,mode=0o660)
+        def fingerprint(device):
+            return V.sha(V.canonical({"stage":"device","state":device,
+                                      "signer_uid":850,"signer_gid":850}))
+        index=V.PLAN_STAGES.index("device")
+        stage={"name":"device","before":fingerprint(baseline),
+               "after":fingerprint(dict(baseline,gid=850,mode=0o660))}
+        value["journal"]["plan"]["stages"][index]=stage
+        value["journal"]["approval"]=V.sha(V.canonical(value["journal"]["plan"]))
+        value["observations"][index]={"name":"device",
+                                       "fingerprint":stage["after" if device_after else "before"]}
+        active=value["observations"][V.PLAN_STAGES.index("activation")]["fingerprint"]=="c"*64
+        return {"schema":1,"nonce":value["nonce"],"state":"interrupted_new_boot_observed",
+                "journal":value["journal"],"previous_boot":old_boot,"current_boot":boot,
+                "historical_maintenance":value["maintenance"],"identity":value["identity"],
+                "device_spec":spec,"sample":{"maintenance":"2"*64,"device":after if device_after else before,
+                    "udev":"3"*64,"invocation":"4"*32 if active else None,
+                    "observations":value["observations"]},"changes_applied":False}
+
+    def test_new_boot_review_rebinds_device_without_rewriting_historical_plan(self):
+        compile(V.NEW_BOOT_INTERRUPTED_PROBE,"<new-boot-interrupted-probe>","exec")
+        index=V.PLAN_STAGES.index("device")
+        for completed in (index,index+1):
+            for after in (False,True):
+                with self.subTest(completed=completed,after=after):
+                    value=self.interrupted_new_boot_receipt(completed=completed,device_after=after)
+                    original=V.canonical(value["journal"])
+                    observed=V.interrupted_new_boot_evidence(value,"5"*64,value["nonce"])
+                    position="after" if after else "before"
+                    self.assertEqual(observed["journal_sha256"],V.sha(original))
+                    self.assertEqual(V.canonical(value["journal"]),original)
+                    self.assertEqual(observed["device_position"],position)
+                    self.assertEqual(observed["device_cursor_matches"],after==(index<completed))
+                    self.assertEqual(observed["historical_device"]["inode"],20)
+                    self.assertEqual(observed["current_device"]["inode"],21)
+                    self.assertEqual(observed["observations"][index]["fingerprint"],
+                                     observed["current_device_stage"][position])
+                    self.assertNotEqual(observed["current_device_stage"],
+                                        value["journal"]["plan"]["stages"][index])
+                    self.assertNotIn("rollback_order",observed)
+                    self.assertFalse(observed["target_dac_independently_verified"])
+                    self.assertEqual(observed["observed_installed"],min(completed,index)+int(after))
+        for phase in ("install","rollback"):
+            for after in (False,True):
+                completed=index if phase=="install" else index+1
+                value=self.interrupted_new_boot_receipt(phase,completed,True,after,after)
+                result=V.interrupted_new_boot_evidence(value,"5"*64,value["nonce"])
+                self.assertTrue(result["device_cursor_matches"])
+                self.assertEqual(result["pending_position"],"after" if after else "before")
+
+    def test_new_boot_review_rejects_foreign_device_persistent_drift_and_old_maintenance(self):
+        value=self.interrupted_new_boot_receipt(completed=len(V.PLAN_STAGES),device_after=True)
+        def run(v):
+            return V.interrupted_new_boot_evidence(v,"5"*64,value["nonce"])
+        result=run(value)
+        self.assertEqual(result["activation_invocation"],"4"*32)
+        for key,replacement in (("gid",999),("uid",1),("mode",0o666),
+                                ("sysfs","/sys/devices/foreign/tpmrm0"),
+                                ("label","system_u:object_r:other_t:s0"),
+                                ("boot",value["previous_boot"])):
+            bad=json.loads(json.dumps(value))
+            bad["sample"]["device"][key]=replacement
+            with self.assertRaises(ValueError):
+                run(bad)
+        for key,replacement in (("maintenance",value["historical_maintenance"]),
+                                ("invocation",None),("udev","wrong")):
+            bad=json.loads(json.dumps(value))
+            bad["sample"][key]=replacement
+            with self.assertRaises(ValueError):
+                run(bad)
+        bad=json.loads(json.dumps(value))
+        bad["sample"]["observations"][0]["fingerprint"]="b"*64
+        with self.assertRaisesRegex(ValueError,"unexpected_stage"):
+            run(bad)
+        bad=json.loads(json.dumps(value))
+        index=V.PLAN_STAGES.index("device")
+        bad["journal"]["plan"]["stages"][index]["after"]="6"*64
+        bad["journal"]["approval"]=V.sha(V.canonical(bad["journal"]["plan"]))
+        with self.assertRaisesRegex(ValueError,"new_boot_plan"):
+            run(bad)
+        for changes in ({"previous_boot":value["current_boot"]},{"changes_applied":True},
+                        {"nonce":"0"*64}):
+            with self.assertRaises(ValueError):
+                run(dict(value,**changes))
+
+    def test_new_boot_review_wrapper_is_read_only_and_nonce_bound(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)/"candidate"
+            root.mkdir()
+            fd=os.open(root,V.DIR_FLAGS)
+            value=self.interrupted_new_boot_receipt(device_after=True)
+            calls=[]
+            def runner(command,**kwargs):
+                self.assertEqual(command,["/usr/bin/python3","-I","-B","-c",V.NEW_BOOT_INTERRUPTED_PROBE])
+                self.assertEqual(kwargs["input"],V.canonical({"nonce":value["nonce"]}))
+                self.assertTrue(kwargs["check"])
+                calls.append(command)
+                return SimpleNamespace(stdout=V.canonical(value))
+            try:
+                with patch.object(V,"ROOT",root), \
+                     patch.object(V,"verify",return_value={"manifest_sha256":"5"*64}) as verify:
+                    result=V.interrupted_new_boot_review(fd,"5"*64,value["nonce"],runner)
+                    self.assertEqual(len(calls),1)
+                    self.assertEqual(verify.call_count,2)
+                    self.assertEqual(result["review_sha256"],V.sha(V.canonical(result["evidence"])))
+                    for flag in ("journal_written","changes_applied","rollback_supported",
+                                 "resume_supported","target_dac_verified","kernel_exclusion_proven",
+                                 "physical_tpm_verified","automatic_retry","production_ready"):
+                        self.assertIs(result[flag],False)
+                    value["nonce"]="0"*64
+                    with self.assertRaisesRegex(ValueError,"new_boot_receipt"):
+                        V.interrupted_new_boot_review(fd,"5"*64,"e"*64,lambda *a,**k:
+                            SimpleNamespace(stdout=V.canonical(value)))
+            finally:
+                os.close(fd)
+
+    def test_new_boot_review_cli_refuses_old_rollback_authority(self):
+        base=["verify","--expected-manifest-sha","a"*64,"--review-interrupted-new-boot"]
+        with patch.object(V,"staging_parent",side_effect=AssertionError), \
+             contextlib.redirect_stderr(io.StringIO()):
+            for extra in ([],["--nonce","wrong"],
+                          ["--nonce","b"*64,"--confirm",V.INTERRUPTED_ROLLBACK_CONFIRM],
+                          ["--nonce","b"*64,"--interrupted-review-sha","c"*64],
+                          ["--nonce","b"*64,"--maintenance-sha","d"*64]):
+                with patch.object(sys,"argv",base+extra):
+                    self.assertEqual(V.main(),1)
+
+
 if __name__=="__main__":
     unittest.main()
