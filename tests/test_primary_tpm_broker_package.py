@@ -1773,5 +1773,171 @@ class CandidatePackageTests(unittest.TestCase):
                     self.assertEqual(V.main(),1)
 
 
+    def reverse_retirement_fixture(self,x,recovery=False):
+        origin=self.cold_restore_fixture(x,recovery)
+        manifest=json.loads((x.packages/V.ROOT.name/V.MANIFEST).read_bytes())
+        old_review=json.loads(origin.source["review.json"])
+        review=dict(old_review,id="f"*32,sources={
+            target:manifest["files"][asset]["sha256"] for target,asset in V.HISTORY_SOURCES.items()})
+        review["sources"]["runtime/python3"]="1"*64
+        review["boot"]="22222222-2222-4222-8222-222222222222" if recovery else old_review["boot"]
+        digest=lambda value:V.sha(V.canonical(value))
+        plan=dict(x.state["plan"],preview=digest(review))
+        state=dict(x.state,id=review["id"],plan=plan,approval=digest(plan),
+                   phase="installed" if recovery else "rolled_back",
+                   completed=7 if recovery else 0,pending=None,revision=15 if recovery else 30)
+        binding={"schema":1,"maintenance":"8"*64,"approval":state["approval"],
+                 "review":digest(review),"policy":V.sha(origin.source["reviewed-policy.pp"])}
+        x.journal.mkdir(mode=0o700)
+        def private(parent,name,raw):
+            path=parent/name
+            path.write_bytes(raw)
+            path.chmod(0o600)
+        private(x.journal,"transaction.lock",b"")
+        private(x.journal,"reviewed-policy.pp",origin.source["reviewed-policy.pp"])
+        x.put(x.journal,"review.json",review)
+        x.put(x.journal,"maintenance.json",binding)
+        x.put(x.journal,"transaction.json",state)
+        boot=review["boot"]
+        if recovery:
+            boot="33333333-3333-4333-8333-333333333333"
+            child=x.journal/"reboot-rollback"
+            child.mkdir(mode=0o700)
+            private(child,"transaction.lock",b"")
+            b={"id":review["id"],"install_approval":state["approval"],
+               "install_review":digest(review),"install_state":digest(state),
+               "policy_package":binding["policy"],"current_boot":boot}
+            reverse={"preview":digest(b),"stages":plan["stages"]}
+            proposal={"binding":b,"plan":reverse}
+            x.put(child,"proposal.json",{"proposal":proposal,"digest":digest(proposal)})
+            x.put(child,"transaction.json",dict(state,plan=reverse,approval=digest(reverse),
+                                               completed=0,phase="rolled_back",revision=15))
+        source=V.archive_read_files(x.hfd,V.HISTORY_ROOT.name,x.owner,x.group,recovery)
+        origin_sha=origin.retired["history"]["digest"]
+        args=(x.fd,x.new,x.old,x.hfd)
+        kwargs={"owner":x.owner,"group":x.group,"reverse_origin_sha":origin_sha}
+        def inspect():
+            return V.review_migration(*args,**kwargs)
+        def archive(approved):
+            return V.archive_terminal_history(*args,approved,V.ARCHIVE_CONFIRM,**kwargs)
+        def probe(active,previous,nonce,label):
+            self.assertEqual(previous,x.new)
+            self.assertEqual(os.fstat(active).st_ino,(x.packages/V.ROOT.name).stat().st_ino)
+            self.assertEqual(label,"recovery_complete" if recovery else "rolled_back")
+            return {"schema":1,"nonce":nonce,"state":"restored_baseline_observed",
+                    "history_state":label,"original_journal":V.sha(source["transaction.json"]),
+                    "recovery_journal":V.sha(source["reboot-rollback/transaction.json"]) if recovery else None,
+                    "baseline":{"maintenance":"8"*64,"boot":boot,"identity":"6"*64,
+                                "device":"9"*64,"udev":"a"*64},
+                    "stages":list(V.PLAN_STAGES),"changes_applied":False}
+        def baseline(approved,observe=probe):
+            return V.review_restored_baseline(*args,"7"*64,approved,probe=observe,**kwargs)
+        def retire(approved,reviewed,observe=probe):
+            return V.retire_terminal_history(*args,"b"*64,approved,reviewed,
+                V.RETIRE_CONFIRM,V.RETIRE_EXCLUSION,probe=observe,**kwargs)
+        return SimpleNamespace(origin=origin,source=source,review=review,state=state,
+                binding=binding,origin_sha=origin_sha,inspect=inspect,archive=archive,
+                baseline=baseline,retire=retire,probe=probe)
+
+    def test_reverse_retirement_keeps_both_versions_and_all_four_history_trees(self):
+        for recovery in (False,True):
+            with self.subTest(recovery=recovery), self.archive_fixture(recovery) as x:
+                r=self.reverse_retirement_fixture(x,recovery)
+                active=x.packages/V.ROOT.name
+                slot=x.packages/(V.UPDATE_PREFIX+x.new)
+                inode=x.journal.stat().st_ino
+                package_stamps=(V.stamp(active.stat()),V.stamp(slot.stat()))
+                reviewed=r.inspect()
+                plan=reviewed["plan"]
+                self.assertEqual(plan["direction"],"reverse")
+                self.assertEqual(plan["previous_manifest_sha256"],x.new)
+                self.assertEqual(plan["manifest_sha256"],x.old)
+                self.assertEqual(plan["reverse_origin"]["history"]["digest"],r.origin_sha)
+                self.assertEqual(plan["reverse_origin"]["identity"],"6"*64)
+                self.assertTrue(plan["archive_copy_supported"])
+                self.assertIn("restore_original_package_with_separate_approval",plan["required_steps"])
+                self.assertEqual(reviewed["plan_sha256"],V.sha(V.canonical(plan)))
+                archive=r.archive(reviewed["plan_sha256"])
+                self.assertEqual(archive["history"],plan["history"])
+                baseline=r.baseline(reviewed["plan_sha256"])
+                self.assertEqual(baseline["evidence"]["baseline"]["identity"],"6"*64)
+                result=r.retire(reviewed["plan_sha256"],baseline["review_sha256"])
+                self.assertEqual(result["state"],"candidate_history_retired")
+                self.assertTrue(result["working_history_absent"])
+                self.assertFalse(result["active_package_changed"])
+                self.assertFalse(result["source_history_rewritten"])
+                self.assertFalse(x.journal.exists())
+                self.assertEqual((x.history/result["retired_history"]).stat().st_ino,inode)
+                for name in (result["retired_history"],result["archive"]):
+                    self.assertEqual(V.archive_read_files(x.hfd,name,x.owner,x.group,recovery),r.source)
+                for name in (r.origin.target.name,r.origin.retired["archive"]):
+                    self.assertEqual(V.archive_read_files(x.hfd,name,x.owner,x.group,recovery),r.origin.source)
+                self.assertEqual(len(set(os.listdir(x.history))),4)
+                self.assertEqual((V.stamp(active.stat()),V.stamp(slot.stat())),package_stamps)
+                self.assertEqual(self.verify(active,x.new)["manifest_sha256"],x.new)
+                self.assertEqual(self.verify(slot,x.old)["manifest_sha256"],x.old)
+
+    def test_reverse_retirement_refuses_unresolved_new_install_and_old_history_drift(self):
+        with self.archive_fixture() as x:
+            r=self.reverse_retirement_fixture(x)
+            plan=r.inspect()
+            old_copy=x.history/r.origin.retired["archive"]/"reviewed-policy.pp"
+            original=old_copy.read_bytes()
+            old_copy.write_bytes(b"tampered old archive")
+            with patch.object(V,"publish_no_replace",side_effect=AssertionError):
+                with self.assertRaises(ValueError):
+                    r.archive(plan["plan_sha256"])
+                old_copy.write_bytes(original)
+                x.put(x.journal,"transaction.json",dict(r.state,phase="installed",completed=7))
+                installed=r.inspect()
+                self.assertFalse(installed["plan"]["archive_copy_supported"])
+                self.assertIn("rollback_using_active_package",installed["plan"]["required_steps"])
+                with self.assertRaisesRegex(ValueError,"archive_terminal_history_required"):
+                    r.archive(installed["plan_sha256"])
+                with self.assertRaisesRegex(ValueError,"archive_plan_changed"):
+                    r.archive(plan["plan_sha256"])
+                x.put(x.journal,"transaction.json",dict(r.state,phase="rollback",completed=5))
+                with self.assertRaisesRegex(ValueError,"history_in_progress"):
+                    r.inspect()
+                x.put(x.journal,"transaction.json",r.state)
+                # Keep the review/plan digests consistent while replacing identity.
+                changed=dict(r.review,identity="0"*64)
+                new_plan=dict(r.state["plan"],preview=V.sha(V.canonical(changed)))
+                new_approval=V.sha(V.canonical(new_plan))
+                x.put(x.journal,"review.json",changed)
+                x.put(x.journal,"maintenance.json",dict(r.binding,approval=new_approval,
+                    review=new_plan["preview"]))
+                x.put(x.journal,"transaction.json",dict(r.state,plan=new_plan,approval=new_approval))
+                with self.assertRaisesRegex(ValueError,"reverse_migration_identity_or_approval"):
+                    r.inspect()
+            self.assertTrue(x.journal.is_dir())
+
+    def test_reverse_retirement_refuses_concurrent_origin_archive_writer(self):
+        with self.archive_fixture(True) as x:
+            r=self.reverse_retirement_fixture(x,True)
+            plan=r.inspect()
+            r.archive(plan["plan_sha256"])
+            baseline=r.baseline(plan["plan_sha256"])
+            import fcntl
+            with (x.history/r.origin.retired["archive"]/"reboot-rollback"/"transaction.lock").open("rb") as lock:
+                fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                with patch.object(V,"publish_no_replace",side_effect=AssertionError):
+                    with self.assertRaises(BlockingIOError):
+                        r.retire(plan["plan_sha256"],baseline["review_sha256"])
+            self.assertTrue(x.journal.is_dir())
+
+    def test_reverse_migration_cli_requires_origin_digest_and_exact_mode(self):
+        base=["verify","--expected-manifest-sha","a"*64,"--nonce","b"*64,
+              "--previous-manifest-sha","c"*64]
+        with patch.object(V,"staging_parent",side_effect=AssertionError), \
+             contextlib.redirect_stderr(io.StringIO()):
+            for extra in (["--review-runtime-migration","--reverse-migration"],
+                          ["--review-runtime-migration","--reverse-migration","--retired-history-sha","wrong"],
+                          ["--review-runtime-migration","--retired-history-sha","d"*64],
+                          ["--review-update-candidate","--reverse-migration","--retired-history-sha","d"*64]):
+                with patch.object(sys,"argv",base+extra):
+                    self.assertEqual(V.main(),1)
+
+
 if __name__=="__main__":
     unittest.main()
