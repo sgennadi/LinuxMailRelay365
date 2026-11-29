@@ -77,5 +77,33 @@ class NativeBrokerInstallContractTests(unittest.TestCase):
             self.assertIn(full, fixture)
 
 
+    def test_three_boot_rollback_preserves_preinstall_udev_baseline(self):
+        workflow = (ROOT / ".github/workflows/rocky-enforcing-vm.yml").read_text()
+        shell = (ROOT / "tests/rocky_vm_boot_enforcing.sh").read_text()
+        fixture = (ROOT / "tests/rocky_vm_primary_broker_reboot.py").read_text()
+        install = (ROOT / "tests/rocky_vm_primary_broker_install.py").read_text()
+        self.assertIn("LMR365_KVM_TPM_BROKER_REBOOT_ROLLBACK_ACCEPTANCE: " +
+                      "${{ github.ref_name == 'feature/primary-tpm-broker-reboot-native-rollback' }}",
+                      workflow)
+        self.assertIn('LMR365_KVM_TPM_BROKER_REBOOT_ROLLBACK_ACCEPTANCE="$3"', shell)
+        self.assertIn('if os.environ.get(reboot_fixture.ROLLBACK_GATE) == "true":', install)
+        self.assertIn("reboot_fixture.provision_baseline(F, C, exclusive)", install)
+        self.assertIn('BASELINE_RULE = "98-lmr365-ci-baseline-tpmrm.rules"', fixture)
+        self.assertIn('SUBSYSTEM=="tpmrm", KERNEL=="tpmrm0"', fixture)
+        self.assertIn('C.tx.digest(restored_rules) == proof["baseline_udev"]', fixture)
+        for receipt in ("LMR365_BROKER_REBOOT_PREINSTALL_DAC=fixture_udev_rule",
+                        "LMR365_BROKER_REBOOT_ROLLBACK_SEALED=third_boot_audit",
+                        "LMR365_BROKER_THIRD_BOOT_DAC=baseline_preserved",
+                        "LMR365_BROKER_THIRD_BOOT_HISTORY=unchanged"):
+            self.assertIn(receipt, shell)
+            self.assertIn(receipt, fixture)
+        audit = fixture.split("def verify_restored():", 1)[1]
+        self.assertIn("broker_third_boot_baseline_dac_mismatch", audit)
+        self.assertNotIn("os.chown(", audit)
+        self.assertNotIn("os.chmod(", audit)
+        self.assertNotIn("C.udev_command(", audit)
+        self.assertNotIn("native_execute(", audit)
+
+
 if __name__ == "__main__":
     unittest.main()
