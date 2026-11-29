@@ -417,6 +417,273 @@ def staging_parent(create=True):
         os.close(root)
 
 
+# The first compatibility contract deliberately excludes changes to every
+# executable transaction, runtime, unit, policy and journal reader asset.
+# Equality of those assets is not a native host-readiness proof.
+UPDATE_SAFE_FILES = frozenset(("verify-primary-tpm-broker-package.py",))
+HISTORY_ROOT = Path("/var/lib/linuxmailrelay365-primary-tpm-broker-recovery")
+HISTORY_SOURCES = {
+    "runtime/bootstrap.py": "m365_tpm_broker_bootstrap.py",
+    "runtime/m365_hardware_signer.py": "m365_hardware_signer.py",
+    "runtime/m365_xoauth2_transport.py": "m365_xoauth2_transport.py",
+    "runtime/m365_tpm_broker_protocol.py": "m365_tpm_broker_protocol.py",
+    "runtime/m365_tpm_broker_identity.py": "m365_tpm_broker_identity.py",
+    "runtime/m365_tpm_broker_service.py": "m365_tpm_broker_service.py",
+    "systemd/linuxmailrelay365-primary-tpm-broker.service": "systemd/linuxmailrelay365-primary-tpm-broker.service",
+    "policy/lmr365_tpm_signer.te": "selinux/lmr365_tpm_signer.te",
+    "policy/lmr365_tpm_signer.fc": "selinux/lmr365_tpm_signer.fc",
+    "udev/99-lmr365-primary-tpm-broker.rules": "udev/99-lmr365-primary-tpm-broker.rules",
+}
+
+
+def sha_value(value):
+    return type(value) is str and re.fullmatch(r"[a-f0-9]{64}", value) is not None
+
+
+def verified_manifest(fd, expected, owner, group):
+    verify(fd, expected, owner, group)
+    raw = read_file(fd, MANIFEST, owner, group, MAX_MANIFEST)
+    need(sha(raw) == expected, "candidate_update_manifest_changed")
+    return json.loads(raw.decode("ascii"), object_pairs_hook=unique)
+
+
+def history_private(fd, name, owner, group, limit):
+    """Read fixed private evidence without creating or following any files."""
+    handle = os.open(name, READ_FLAGS, dir_fd=fd)
+    with os.fdopen(handle, "rb") as stream:
+        info = os.fstat(stream.fileno())
+        need(stat.S_ISREG(info.st_mode) and info.st_uid == owner and
+             info.st_gid == group and stat.S_IMODE(info.st_mode) == 0o600 and
+             info.st_nlink == 1 and 0 < info.st_size <= limit,
+             "candidate_update_history_file")
+        raw = stream.read(limit + 1)
+        need(len(raw) == info.st_size and stamp(os.fstat(stream.fileno())) ==
+             stamp(os.stat(name, dir_fd=fd, follow_symlinks=False)) == stamp(info),
+             "candidate_update_history_changed")
+        return raw
+
+
+def history_json(fd, name, owner, group, limit=32768):
+    raw = history_private(fd, name, owner, group, limit)
+    value = json.loads(raw.decode("ascii"), object_pairs_hook=unique)
+    need(type(value) is dict and canonical(value) == raw,
+         "candidate_update_history_noncanonical")
+    return value, sha(raw)
+
+
+@contextmanager
+def history_locked(parent, name, owner, group):
+    """Existing journal and lock only, shared nonblocking flock."""
+    fd = os.open(name, DIR_FLAGS, dir_fd=parent)
+    try:
+        anchor = directory(fd, owner, group, exact=False)
+        need(anchor[3:5] == (owner, group) and stat.S_IMODE(anchor[2]) == 0o700,
+             "candidate_update_history_directory")
+        lock = os.open("transaction.lock", READ_FLAGS, dir_fd=fd)
+        try:
+            info = os.fstat(lock)
+            need(stat.S_ISREG(info.st_mode) and info.st_uid == owner and
+                 info.st_gid == group and stat.S_IMODE(info.st_mode) == 0o600 and
+                 info.st_nlink == 1 and info.st_size == 0,
+                 "candidate_update_history_lock")
+            fcntl.flock(lock, fcntl.LOCK_SH | fcntl.LOCK_NB)
+
+            def check():
+                need(stamp(os.fstat(fd)) == stamp(os.stat(name, dir_fd=parent,
+                     follow_symlinks=False)) == anchor and
+                     stamp(os.fstat(lock)) == stamp(os.stat("transaction.lock",
+                     dir_fd=fd, follow_symlinks=False)) == stamp(info),
+                     "candidate_update_history_changed")
+
+            check()
+            yield fd, check
+            check()
+        finally:
+            os.close(lock)
+    finally:
+        os.close(fd)
+
+
+def history_cursor(value, review_id):
+    """Only stable cursor classification and digest linkage, not native recovery approval."""
+    need(set(value) == {"schema", "id", "plan", "approval", "completed",
+                        "pending", "phase", "revision"} and
+         type(value["schema"]) is int and value["schema"] == 1 and
+         value["id"] == review_id and type(value["revision"]) is int and
+         0 <= value["revision"] <= 10000 and type(value["completed"]) is int and
+         0 <= value["completed"] <= len(PLAN_STAGES) and value["pending"] is None,
+         "candidate_update_history_cursor")
+    plan = value["plan"]
+    need(type(plan) is dict and set(plan) == {"preview", "stages"} and
+         sha_value(plan["preview"]) and type(plan["stages"]) is list and
+         len(plan["stages"]) == len(PLAN_STAGES) and
+         sha(canonical(plan)) == value["approval"],
+         "candidate_update_history_plan")
+    for stage, name in zip(plan["stages"], PLAN_STAGES):
+        need(type(stage) is dict and set(stage) == {"name", "before", "after"} and
+             stage["name"] == name and sha_value(stage["before"]) and
+             sha_value(stage["after"]) and stage["before"] != stage["after"],
+             "candidate_update_history_plan")
+    return value
+
+
+def history_snapshot(parent, manifest, owner, group):
+    """Fingerprint known historical artifacts under existing locks.
+
+    No candidate import, system interpreter check, native stage probe,
+    historical approval reuse or state migration is performed here.
+    """
+    try:
+        os.stat(HISTORY_ROOT.name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        return {"state": "absent", "digest": None, "source_bindings_match": None}
+    with history_locked(parent, HISTORY_ROOT.name, owner, group) as (fd, check):
+        names = set(os.listdir(fd))
+        base = {"transaction.lock", "review.json", "reviewed-policy.pp", "maintenance.json"}
+        need(names in (base, base | {"transaction.json"},
+                       base | {"transaction.json", "reboot-rollback"}),
+             "candidate_update_history_artifacts")
+        review, review_sha = history_json(fd, "review.json", owner, group, 2*1024*1024)
+        binding, binding_sha = history_json(fd, "maintenance.json", owner, group, 4096)
+        policy_sha = sha(history_private(fd, "reviewed-policy.pp", owner, group, 4*1024*1024))
+        need(type(review.get("schema")) is int and review["schema"] == 1 and
+             type(review.get("id")) is str and re.fullmatch(r"[0-9a-f]{32}", review["id"]) and
+             type(review.get("policy")) is dict and review["policy"].get("package_sha") == policy_sha and
+             set(binding) == {"schema", "maintenance", "approval", "review", "policy"} and
+             type(binding["schema"]) is int and binding["schema"] == 1 and
+             all(sha_value(binding[k]) for k in ("maintenance", "approval", "review", "policy")) and
+             binding["review"] == review_sha and binding["policy"] == policy_sha,
+             "candidate_update_history_binding")
+        sources = review.get("sources")
+        need(type(sources) is dict and set(sources) == set(HISTORY_SOURCES) | {"runtime/python3"} and
+             all(sha_value(v) for v in sources.values()),
+             "candidate_update_history_sources")
+        source_match = all(sources[target] == manifest["files"][asset]["sha256"]
+                           for target, asset in HISTORY_SOURCES.items())
+        artifacts = {"review": review_sha, "policy": policy_sha, "maintenance": binding_sha}
+        label = "prepared"
+        if "transaction.json" in names:
+            state, state_sha = history_json(fd, "transaction.json", owner, group)
+            history_cursor(state, review["id"])
+            need(state["approval"] == binding["approval"] and state["plan"]["preview"] == review_sha,
+                 "candidate_update_history_binding")
+            need((state["phase"], state["completed"]) in
+                 (("installed", len(PLAN_STAGES)), ("rolled_back", 0)),
+                 "candidate_update_history_in_progress")
+            artifacts["transaction"] = state_sha
+            label = state["phase"]
+            if "reboot-rollback" in names:
+                need(label == "installed", "candidate_update_history_recovery_parent")
+                with history_locked(fd, "reboot-rollback", owner, group) as (child, check_child):
+                    need(set(os.listdir(child)) == {"transaction.lock", "proposal.json", "transaction.json"},
+                         "candidate_update_history_artifacts")
+                    report, report_sha = history_json(child, "proposal.json", owner, group)
+                    cursor, cursor_sha = history_json(child, "transaction.json", owner, group)
+                    history_cursor(cursor, review["id"])
+                    proposal = report.get("proposal")
+                    need(set(report) == {"proposal", "digest"} and type(proposal) is dict and
+                         sha(canonical(proposal)) == report["digest"] and
+                         report["digest"] != state["approval"] and type(proposal.get("binding")) is dict,
+                         "candidate_update_history_proposal")
+                    b = proposal["binding"]
+                    need(b.get("id") == review["id"] and b.get("install_approval") == state["approval"] and
+                         b.get("install_review") == review_sha and b.get("install_state") == state_sha and
+                         b.get("policy_package") == policy_sha and cursor["plan"] == proposal.get("plan") and
+                         cursor["plan"]["preview"] == sha(canonical(b)),
+                         "candidate_update_history_recovery_binding")
+                    if cursor["phase"] == "rollback" and cursor["completed"] == len(PLAN_STAGES) and cursor["revision"] == 0:
+                        label = "recovery_prepared"
+                    elif cursor["phase"] == "rolled_back" and cursor["completed"] == 0:
+                        label = "recovery_complete"
+                    else:
+                        raise ValueError("candidate_update_history_in_progress")
+                    artifacts.update(proposal=report_sha, recovery=cursor_sha)
+                    check_child()
+        check()
+        return {"state": label, "digest": sha(canonical(artifacts)),
+                "source_bindings_match": source_match}
+
+
+@contextmanager
+def history_parent():
+    """Existing /var/lib only; no creation and no imports of target code."""
+    handles = [os.open("/", DIR_FLAGS)]
+    try:
+        for part in HISTORY_ROOT.parent.parts[1:]:
+            directory(handles[-1], 0, 0, exact=False)
+            handles.append(os.open(part, DIR_FLAGS, dir_fd=handles[-1]))
+        anchor = directory(handles[-1], 0, 0, exact=False)[:5]
+
+        def check():
+            for parent, child, part in zip(handles, handles[1:], HISTORY_ROOT.parent.parts[1:]):
+                need(directory(child, 0, 0, exact=False)[:5] ==
+                     stamp(os.stat(part, dir_fd=parent, follow_symlinks=False))[:5],
+                     "candidate_update_history_parent_changed")
+            need(directory(handles[-1], 0, 0, exact=False)[:5] == anchor,
+                 "candidate_update_history_parent_changed")
+
+        check()
+        yield handles[-1], check
+        check()
+    finally:
+        for handle in reversed(handles):
+            os.close(handle)
+
+
+def review_update(fd, previous, expected, history_fd, owner=0, group=0,
+                  parent_check=lambda: None, history_check=lambda: None):
+    """Read-only compatibility review; intentionally no activation token."""
+    need(sha_value(previous) and sha_value(expected) and previous != expected,
+         "candidate_update_previous_digest_required")
+    anchor = directory(fd, owner, group)
+    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    try:
+        need(not any(n.startswith(STAGE_PREFIX) for n in os.listdir(fd)),
+             "candidate_stage_interrupted_review_required")
+        target = UPDATE_PREFIX + expected
+        active = os.open(ROOT.name, DIR_FLAGS, dir_fd=fd)
+        try:
+            pending = os.open(target, DIR_FLAGS, dir_fd=fd)
+            try:
+                active_stamp, pending_stamp = stamp(os.fstat(active)), stamp(os.fstat(pending))
+
+                def check():
+                    parent_check()
+                    history_check()
+                    need(directory(fd, owner, group) == anchor and
+                         stamp(os.fstat(active)) == stamp(os.stat(ROOT.name, dir_fd=fd,
+                         follow_symlinks=False)) == active_stamp and
+                         stamp(os.fstat(pending)) == stamp(os.stat(target, dir_fd=fd,
+                         follow_symlinks=False)) == pending_stamp,
+                         "candidate_update_package_changed")
+
+                check()
+                old = verified_manifest(active, previous, owner, group)
+                new = verified_manifest(pending, expected, owner, group)
+                changed = sorted(name for name in FILES if old["files"][name] != new["files"][name])
+                history = history_snapshot(history_fd, old, owner, group)
+                compatible = bool(changed) and set(changed) <= UPDATE_SAFE_FILES and history["source_bindings_match"] is not False
+                need(verified_manifest(active, previous, owner, group) == old and
+                     verified_manifest(pending, expected, owner, group) == new and
+                     history_snapshot(history_fd, old, owner, group) == history,
+                     "candidate_update_review_changed")
+                check()
+                evidence = {"schema": 1, "previous_manifest_sha256": previous,
+                            "manifest_sha256": expected, "changed_files": changed,
+                            "history": history, "verifier_only_compatible": compatible}
+                return {"schema": 1, "state": "candidate_update_compatibility_reviewed",
+                        "evidence": evidence, "review_sha256": sha(canonical(evidence)),
+                        "activation_supported": False, "native_host_verified": False,
+                        "publisher_verified": False, "changes_applied": False,
+                        "production_ready": False}
+            finally:
+                os.close(pending)
+        finally:
+            os.close(active)
+    finally:
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
 def invoke_verified(fd, expected, nonce, mode, request, timeout, runner):
     """Execute one fixed, independently verified package command."""
     need(type(nonce) is str and re.fullmatch(r"[a-f0-9]{64}", nonce),
@@ -766,6 +1033,7 @@ def main():
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument("--stage-embedded-candidate", action="store_true")
     modes.add_argument("--stage-update-candidate", action="store_true")
+    modes.add_argument("--review-update-candidate", action="store_true")
     parser.add_argument("--previous-manifest-sha")
     modes.add_argument("--review-managed-candidate", action="store_true")
     modes.add_argument("--inspect-prepared-candidate", action="store_true")
@@ -791,7 +1059,7 @@ def main():
     try:
         need(args.nonce is None or re.fullmatch(r"[a-f0-9]{64}",args.nonce),
              "candidate_package_nonce")
-        need(args.stage_update_candidate or args.previous_manifest_sha is None,
+        need(args.stage_update_candidate or args.review_update_candidate or args.previous_manifest_sha is None,
              "candidate_package_unexpected_previous_digest")
         if not (args.prepare_managed_candidate or args.apply_managed_candidate or args.rollback_managed_candidate or args.prepare_reboot_candidate or args.execute_reboot_candidate):
             need(args.maintenance_sha is None and args.maintenance_confirmation is None,
@@ -844,6 +1112,14 @@ def main():
             with trusted_root() as fd:
                 result = prepare_managed(fd,args.expected_manifest_sha,args.nonce,
                     args.maintenance_sha,args.selected_id,args.confirm,args.maintenance_confirmation)
+        elif args.review_update_candidate:
+            need(args.confirm is None and args.nonce is not None and
+                 sha_value(args.previous_manifest_sha) and sha_value(args.expected_manifest_sha) and
+                 args.previous_manifest_sha != args.expected_manifest_sha,
+                 "candidate_update_review_scope")
+            with staging_parent(create=False) as (fd, check), history_parent() as (hfd, hcheck):
+                result = review_update(fd, args.previous_manifest_sha, args.expected_manifest_sha,
+                                       hfd, parent_check=check, history_check=hcheck)
         elif args.stage_embedded_candidate or args.stage_update_candidate:
             need(args.confirm == (UPDATE_CONFIRM if args.stage_update_candidate else STAGE_CONFIRM)
                  and args.nonce is not None and
