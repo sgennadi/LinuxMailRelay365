@@ -290,12 +290,64 @@ internal sealed partial class MainForm
             WriteLine("Experimental TPM Broker reboot rollback verified by native transaction; no Postfix start or mail delivery requested.");
             return journal;
         }
+        async Task<string> StageUpdate(string previous)
+        {
+            Guard();
+            string nonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+            var expected=PrimaryTpmBrokerPackageClient.BuildUpdateStage(nonce,previous);
+            var result=endpoint.Username=="root"
+                ? await SshRemote.ExecuteAsync(endpoint,"bash -s",expected.Script,TimeSpan.FromMinutes(5))
+                : await SshRemote.RunRootScriptAsync(endpoint,expected.Script,TimeSpan.FromMinutes(5));
+            Guard();
+            if(result.ExitCode!=0)throw new InvalidDataException("Package update staging not verified.");
+            string receipt=PrimaryTpmBrokerPackageClient.ParseUpdateStage(result.StdOut,nonce,expected,previous);
+            WriteLine("TPM Broker update staged: "+receipt+"; active package and services unchanged.");
+            return receipt;
+        }
+        async Task<PrimaryTpmBrokerUpdatePlan> ReviewUpdate(string previous,bool reverse)
+        {
+            Guard();
+            string nonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+            var expected=PrimaryTpmBrokerPackageClient.BuildUpdateReview(nonce,previous,reverse);
+            var result=endpoint.Username=="root"
+                ? await SshRemote.ExecuteAsync(endpoint,"bash -s",expected.Script,TimeSpan.FromMinutes(5))
+                : await SshRemote.RunRootScriptAsync(endpoint,expected.Script,TimeSpan.FromMinutes(5));
+            Guard();
+            if(result.ExitCode!=0)throw new InvalidDataException("Package compatibility review not verified.");
+            return PrimaryTpmBrokerPackageClient.ParseUpdateReview(result.StdOut,nonce,expected,previous,reverse);
+        }
+        async Task<string> SwitchUpdate(string previous,PrimaryTpmBrokerUpdatePlan approved)
+        {
+            Guard();
+            string nonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+            var expected=PrimaryTpmBrokerPackageClient.BuildUpdateSwitch(nonce,previous,approved);
+            var result=endpoint.Username=="root"
+                ? await SshRemote.ExecuteAsync(endpoint,"bash -s",expected.Script,TimeSpan.FromMinutes(5))
+                : await SshRemote.RunRootScriptAsync(endpoint,expected.Script,TimeSpan.FromMinutes(5));
+            Guard();
+            if(result.ExitCode!=0)throw new InvalidDataException("Package exchange outcome unknown.");
+            string receipt=PrimaryTpmBrokerPackageClient.ParseUpdateSwitch(result.StdOut,nonce,expected,approved);
+            WriteLine("TPM Broker package exchange: "+receipt+"; no runtime or service changes requested.");
+            return receipt;
+        }
+        bool ShowPackageUpdate(IWin32Window owner)
+        {
+            Guard();
+            var screen=Screen.FromControl(this).WorkingArea.Size;
+            using var update=new PrimaryTpmBrokerUpdateDialog(
+                endpoint.Username+"@"+endpoint.Host+":"+endpoint.Port,
+                PreferredDialogSize(screen,DeviceDpi,720,530),PreferredDialogSize(screen,DeviceDpi,440,360),
+                Guard,StageUpdate,ReviewUpdate,SwitchUpdate,(ru,en,he)=>T(ru,en,he));
+            update.ShowDialog(owner);
+            Guard();
+            return update.OutcomeUnknown;
+        }
         var area=Screen.FromControl(this).WorkingArea.Size;
         using var dialog=new PrimaryTpmBrokerWizardDialog(
             endpoint.Username+"@"+endpoint.Host+":"+endpoint.Port,
             PreferredDialogSize(area,DeviceDpi,760,600),
             PreferredDialogSize(area,DeviceDpi,440,360),
-            Discover,CheckPackage,StagePackage,ReviewMaintenance,ReviewAccountIds,ReviewPrepared,PrepareCandidate,ApplyCandidate,ReviewInstalled,RollbackCandidate,ReviewReboot,PrepareRecovery,ExecuteRecovery,Guard,(ru,en,he)=>T(ru,en,he));
+            Discover,CheckPackage,StagePackage,ReviewMaintenance,ReviewAccountIds,ReviewPrepared,PrepareCandidate,ApplyCandidate,ReviewInstalled,RollbackCandidate,ReviewReboot,PrepareRecovery,ExecuteRecovery,Guard,(ru,en,he)=>T(ru,en,he),ShowPackageUpdate);
         dialog.ShowDialog(this);
         return Task.CompletedTask;
     }
