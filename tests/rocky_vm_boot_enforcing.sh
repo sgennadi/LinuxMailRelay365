@@ -398,7 +398,7 @@ ROCKY10_DATA_CONTEXT
                 echo LMR365_BROKER_ACCEPTANCE_MODES_CONFLICT
                 exit 1
             fi
-            ssh "${ssh_opts[@]}" ci@127.0.0.1 "bash -s -- ${LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE:-false} ${LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE:-false}" <<'BROKER_INSTALL' | tee "$work/tpm-broker-install"
+            ssh "${ssh_opts[@]}" ci@127.0.0.1 "bash -s -- ${LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE:-false} ${LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE:-false} ${LMR365_KVM_TPM_BROKER_REBOOT_ROLLBACK_ACCEPTANCE:-false}" <<'BROKER_INSTALL' | tee "$work/tpm-broker-install"
 set -Eeuo pipefail
 test "$(hostname -s)" = rocky-selinux-ci
 test "$(getenforce)" = Enforcing
@@ -409,7 +409,7 @@ sudo install -o root -g root -m 0644 /home/ci/linuxmailrelay365-primary-tpm-brok
 sudo install -o root -g root -m 0644 /home/ci/lmr365_tpm_signer.te /home/ci/lmr365_tpm_signer.fc "$root/selinux/"
 sudo install -o root -g root -m 0644 /home/ci/99-lmr365-primary-tpm-broker.rules "$root/udev/"
 sudo restorecon -R "$root"
-sudo env LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE="$1" LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE="$2" GITHUB_ACTIONS=true LMR365_KVM_TPM_BROKER_INSTALL_ACCEPTANCE=true timeout 1200 python3 -I -B "$root/rocky_vm_primary_tpm_pipe.py"
+sudo env LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE="$1" LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE="$2" LMR365_KVM_TPM_BROKER_REBOOT_ROLLBACK_ACCEPTANCE="$3" GITHUB_ACTIONS=true LMR365_KVM_TPM_BROKER_INSTALL_ACCEPTANCE=true timeout 1200 python3 -I -B "$root/rocky_vm_primary_tpm_pipe.py"
 BROKER_INSTALL
             if test "${LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE:-false}" = true; then
                 for expected in \
@@ -420,6 +420,9 @@ BROKER_INSTALL
                     'LMR365_BROKER_REBOOT_PREPARED=installed_durable_journal'; do
                     grep -Fxq "$expected" "$work/tpm-broker-install"
                 done
+                if test "${LMR365_KVM_TPM_BROKER_REBOOT_ROLLBACK_ACCEPTANCE:-false}" = true; then
+                    grep -Fxq "LMR365_BROKER_REBOOT_PREINSTALL_DAC=fixture_udev_rule" "$work/tpm-broker-install"
+                fi
                 old_boot="$(ssh "${ssh_opts[@]}" ci@127.0.0.1 'cat /proc/sys/kernel/random/boot_id')"
                 [[ "$old_boot" =~ ^[0-9a-f-]{36}$ ]]
                 ssh "${ssh_opts[@]}" ci@127.0.0.1 'sudo systemctl reboot' >/dev/null 2>&1 || true
