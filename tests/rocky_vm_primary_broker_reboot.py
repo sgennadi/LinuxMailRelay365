@@ -19,6 +19,10 @@ ROOT = Path("/var/lib/lmr365-disposable-broker-reboot")
 PROOF = "fixture-reboot.json"
 FINAL_PROOF = "fixture-rollback.json"
 GATE = "LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE"
+ROLLBACK_GATE = "LMR365_KVM_TPM_BROKER_REBOOT_ROLLBACK_ACCEPTANCE"
+BASELINE_RULE = "98-lmr365-ci-baseline-tpmrm.rules"
+BASELINE_BYTES = (b'SUBSYSTEM=="tpmrm", KERNEL=="tpmrm0", '
+                  b'OWNER="root", GROUP="m365mailer", MODE="0660"\n')
 
 
 def gate():
@@ -56,7 +60,46 @@ def config_digest(C, rows):
                         for raw, meta in rows])
 
 
-def seal(F, C, A, journal, approved, invocation, baseline, handles):
+def provision_baseline(F, C, exclusive):
+    """Dedicated guest only: model an existing persistent operator DAC rule.
+
+    This fixture rule precedes the broker's 99-* final assignments. It is
+    not part of the installed product and must survive broker rollback.
+    Never change existing rules, broaden device matching or grant raw TPM.
+    """
+    gate()
+    import m365_tpm_broker_reboot_target as target
+    F.need(os.environ.get(ROLLBACK_GATE) == "true" and
+           F.command("/usr/bin/hostname", "-s").strip() == b"rocky-selinux-ci",
+           "broker_fixture_baseline_gate")
+    exclusive(None, None)
+    before = C.device.observe_native()
+    F.need(before.gid == C.account.grp.getgrnam("m365mailer").gr_gid and
+           before.mode == 0o660, "broker_fixture_baseline_device_scope")
+    inventory = target.udev_inventory()
+    F.need(all(BASELINE_RULE not in inventory[str(p)]["files"] for p in target.RULE_DIRS),
+           "broker_fixture_baseline_rule_exists")
+    parent = Path("/etc/udev/rules.d")
+    with C.files.open_trusted_directory(parent) as fd:
+        C.files.write_regular(fd, BASELINE_RULE, BASELINE_BYTES, 0, 0, 0o644)
+        os.fsync(fd)
+    C.policy.run_native("restorecon", ["-F", str(parent / BASELINE_RULE)])
+    C.udev_command(["control", "--reload-rules"])
+    C.udev_command(["trigger", "--action=change", "--settle", before.sysfs])
+    exclusive(None, None)
+    after = target.udev_inventory()
+    expected = C.plain(inventory)
+    expected[str(parent)]["files"][BASELINE_RULE] = {
+        "kind": "regular", "uid": 0, "gid": 0, "mode": 0o644,
+        "bytes": len(BASELINE_BYTES), "sha256": C.files.sha_bytes(BASELINE_BYTES)}
+    F.need(after == expected and C.device.observe_native() == before,
+           "broker_fixture_persistent_baseline_unverified")
+    print("LMR365_BROKER_REBOOT_PREINSTALL_DAC=fixture_udev_rule", flush=True)
+    return C.tx.digest(after)
+
+
+def seal(F, C, A, journal, approved, invocation, baseline, handles,
+         baseline_udev=None):
     gate()
     F.disposable()
     journal.check()
@@ -66,10 +109,14 @@ def seal(F, C, A, journal, approved, invocation, baseline, handles):
            state["completed"] == len(C.tx.STAGES) and state["pending"] is None and
            review["boot"] == F.BOOT.read_text().strip() and
            A.active(A.show(A.command, A.KEYS)), "broker_reboot_install_not_verified")
+    F.need((baseline_udev is None and os.environ.get(ROLLBACK_GATE) != "true") or
+           (C.tx.sha(baseline_udev) and os.environ.get(ROLLBACK_GATE) == "true"),
+           "broker_fixture_baseline_inventory_missing")
     value = {"schema": 1, "boot": review["boot"], "approval": approved,
              "invocation": invocation, "journal": C.tx.digest(state),
              "review": C.tx.digest(review), "policy": C.policy.sha_bytes(pp),
-             "config": config_digest(C, baseline), "handles": sorted(handles)}
+             "config": config_digest(C, baseline), "handles": sorted(handles),
+             "baseline_udev": baseline_udev}
     data = C.tx.canonical(value)
     fd = os.open(PROOF, C.files.WRITE_FLAGS, 0o600, dir_fd=journal.fd)
     with os.fdopen(fd, "wb") as stream:
@@ -106,6 +153,9 @@ def rollback_fixture(F, C, A, B, journal, proof, review, pp, exclusive, V):
     target.broker_rule(observed, review["sources"]["udev/" + C.files.RULE])
     restored_rules = C.plain(observed)
     del restored_rules["/etc/udev/rules.d"]["files"][C.files.RULE]
+    F.need(C.tx.sha(proof["baseline_udev"]) and
+           C.tx.digest(restored_rules) == proof["baseline_udev"],
+           "broker_recovery_fixture_preinstall_inventory_changed")
 
     def fixture_scope(stage, direction):
         gate()
@@ -222,7 +272,9 @@ def verify(rollback=False):
             proof = json.loads(raw.decode("ascii"), object_pairs_hook=C.tx.unique)
             F.need(type(proof) is dict and set(proof) ==
                    {"schema", "boot", "approval", "invocation", "journal", "review",
-                    "policy", "config", "handles"} and proof["schema"] == 1 and
+                    "policy", "config", "handles", "baseline_udev"} and proof["schema"] == 1 and
+                   ((rollback and C.tx.sha(proof["baseline_udev"])) or
+                    (not rollback and proof["baseline_udev"] is None)) and
                    C.tx.canonical(proof) == raw and
                    all(C.tx.sha(proof[key]) for key in
                        ("approval", "journal", "review", "policy", "config")) and
@@ -393,10 +445,9 @@ def verify_restored():
                            "broker_third_boot_observation_changed")
                     print("LMR365_BROKER_THIRD_BOOT=distinct_boot", flush=True)
                     print("LMR365_BROKER_THIRD_BOOT_BASELINE=broker_absent_postfix_unchanged", flush=True)
-                    # Original fixture DAC was explicitly provisioned before
-                    # install. It may not be reproduced by the stock udev
-                    # rules. Report a mismatch and fail rather than chmod,
-                    # chown, trigger udev, or invent a durable baseline.
+                    # The independently provisioned guest baseline rule must
+                    # survive without chmod, chown, or a manual udev trigger.
+                    # Failure is evidence, not authorization to repair.
                     if (first.gid, first.mode) != (historical_target.gid, historical_target.mode):
                         print("LMR365_BROKER_THIRD_BOOT_DAC=baseline_mismatch", flush=True)
                         raise C.Refused("broker_third_boot_baseline_dac_mismatch")
