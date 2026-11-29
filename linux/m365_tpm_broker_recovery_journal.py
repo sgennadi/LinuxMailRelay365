@@ -176,7 +176,7 @@ def open_recovery(original, install_approval, proposal_approval, boot, create=Fa
         need(info.st_gid == os.getegid() and
              (info.st_dev, info.st_ino) != original.anchor[:2],
              "broker_recovery_directory_changed")
-        with child.exclusive():
+        with child.exclusive(create=create):
             r = Recovery(original, child, install_approval, proposal_approval, boot)
             yield r
             r.check()
