@@ -959,8 +959,107 @@ internal static class PrimaryTpmBrokerPackageClient
             "Integrity only. Publisher signature and production readiness are not verified. No changes made.";
     }
 
+
+    private static bool InterruptedReviewSelfTest()
+    {
+        string nonce=new('a',64), nextNonce=new('b',64);
+        string before=new('c',64), after=new('d',64);
+        string previous="11111111-1111-4111-8111-111111111111",
+            current="22222222-2222-4222-8222-222222222222";
+        var check=BuildInterruptedNewBootReview(nonce);
+        if(!check.Script.Contains(" --review-interrupted-new-boot <<'",StringComparison.Ordinal))return false;
+        for(int completed=0;completed<=PlanStages.Length;completed++)
+        {
+            var historical=new SortedDictionary<string,object?>(StringComparer.Ordinal){
+                ["boot"]=previous,["fsdev"]=1,["inode"]=2,["rdev"]=253,
+                ["sysfs"]="/sys/devices/platform/tpm/tpmrm/tpmrm0",
+                ["label"]="system_u:object_r:tpm_device_t:s0",["uid"]=0,["gid"]=816,["mode"]=384};
+            var device=new SortedDictionary<string,object?>(historical,StringComparer.Ordinal){
+                ["boot"]=current,["inode"]=3,["gid"]=completed>3?813:816,["mode"]=completed>3?432:384};
+            var observations=PlanStages.Select((name,index)=>new SortedDictionary<string,object?>(StringComparer.Ordinal){
+                ["name"]=name,["position"]=index<completed?"after":"before",
+                ["fingerprint"]=index<completed?after:before}).ToArray();
+            var stage=new SortedDictionary<string,object?>(StringComparer.Ordinal){
+                ["name"]="device",["before"]=before,["after"]=after};
+            var evidence=new SortedDictionary<string,object?>(StringComparer.Ordinal){
+                ["schema"]=1,["manifest_sha256"]=check.ManifestSha,["journal_sha256"]=new string('1',64),
+                ["approval"]=new string('2',64),["review_sha256"]=new string('3',64),
+                ["identity_sha256"]=new string('4',64),["maintenance_sha256"]=new string('5',64),
+                ["historical_maintenance_sha256"]=new string('6',64),["boot"]=current,["previous_boot"]=previous,
+                ["transaction_id"]=new string('7',32),["phase"]="install",["revision"]=completed*2,
+                ["completed"]=completed,["pending"]=null,["pending_position"]=null,["observations"]=observations,
+                ["observed_installed"]=completed,["historical_device"]=historical,["current_device"]=device,
+                ["device_position"]=completed>3?"after":"before",["device_cursor_matches"]=true,
+                ["current_device_stage"]=stage,["udev_inventory_sha256"]=new string('8',64),
+                ["activation_invocation"]=completed==7?new string('9',32):null,["target_dac_independently_verified"]=false};
+            string Observation(SortedDictionary<string,object?> e)=>JsonSerializer.Serialize(new {
+                schema=1,nonce,state="candidate_interrupted_new_boot_reviewed",evidence=e,
+                review_sha256=Sha(JsonSerializer.SerializeToUtf8Bytes(e)),journal_written=false,
+                changes_applied=false,rollback_supported=false,resume_supported=false,target_dac_verified=false,
+                kernel_exclusion_proven=false,physical_tpm_verified=false,automatic_retry=false,production_ready=false});
+            var raw=Observation(evidence);
+            var observed=ParseInterruptedNewBootReview(raw,nonce,check);
+            if(!observed.Contiguous || observed.ObservedInstalled!=completed)return false;
+            var targetCheck=BuildInterruptedNewBootReview(nextNonce,observed.ObservationSha);
+            if(!targetCheck.Script.Contains(" --review-interrupted-new-boot-target --interrupted-review-sha="+
+                observed.ObservationSha+" <<'",StringComparison.Ordinal))return false;
+            var targetDevice=new SortedDictionary<string,object?>(device,StringComparer.Ordinal){
+                ["gid"]=historical["gid"],["mode"]=historical["mode"]};
+            var target=new SortedDictionary<string,object?>(StringComparer.Ordinal){
+                ["schema"]=1,["manifest_sha256"]=check.ManifestSha,["observation_sha256"]=observed.ObservationSha,
+                ["historical_journal_sha256"]=evidence["journal_sha256"],["historical_approval"]=evidence["approval"],
+                ["identity_sha256"]=evidence["identity_sha256"],["current_boot"]=current,
+                ["current_maintenance_sha256"]=evidence["maintenance_sha256"],["current_device"]=device,
+                ["target_device"]=targetDevice,["current_device_stage"]=stage,["target_group_sha256"]=new string('a',64),
+                ["udev_inventory_sha256"]=evidence["udev_inventory_sha256"],["normalized_udev_sha256"]=new string('b',64),
+                ["activation_invocation"]=evidence["activation_invocation"],["observations"]=observations,
+                ["observed_installed"]=completed,["reviewed_reverse_order"]=PlanStages.Take(completed).Reverse().ToArray()};
+            string Target(SortedDictionary<string,object?> e)=>JsonSerializer.Serialize(new {
+                schema=1,nonce=nextNonce,state="candidate_interrupted_new_boot_target_reviewed",evidence=e,
+                target_review_sha256=Sha(JsonSerializer.SerializeToUtf8Bytes(e)),target_dac_reviewed=true,
+                target_group_verified=true,udev_inventory_verified=true,udev_rule_semantics_verified=false,
+                future_device_dac_verified=false,journal_written=false,changes_applied=false,rollback_supported=false,
+                resume_supported=false,kernel_exclusion_proven=false,physical_tpm_verified=false,automatic_retry=false,production_ready=false});
+            string targetRaw=Target(target);
+            if(!ParseInterruptedTargetReview(targetRaw,nextNonce,targetCheck,observed)
+                .Contains("No recovery journal created",StringComparison.Ordinal))return false;
+            foreach(string bad in new[]{
+                raw.Replace("\"changes_applied\":false","\"changes_applied\":true",StringComparison.Ordinal),
+                raw.Replace(observed.ObservationSha,new string('0',64),StringComparison.Ordinal),
+                Observation(new SortedDictionary<string,object?>(evidence,StringComparer.Ordinal){["previous_boot"]=current})})
+            {
+                try{ParseInterruptedNewBootReview(bad,nonce,check);return false;}catch(InvalidDataException){}
+            }
+            foreach(string bad in new[]{
+                targetRaw.Replace("\"rollback_supported\":false","\"rollback_supported\":true",StringComparison.Ordinal),
+                Target(new SortedDictionary<string,object?>(target,StringComparer.Ordinal){["observation_sha256"]=new string('0',64)}),
+                Target(new SortedDictionary<string,object?>(target,StringComparer.Ordinal){["target_device"]=
+                    new SortedDictionary<string,object?>(targetDevice,StringComparer.Ordinal){["gid"]=999}})})
+            {
+                try{ParseInterruptedTargetReview(bad,nextNonce,targetCheck,observed);return false;}catch(InvalidDataException){}
+            }
+            if(completed==5)
+            {
+                // Reboot restored DAC while a later persistent stage is still
+                // present: observation is valid, but no prefix rollback is safe.
+                var changed=observations.Select(x=>new SortedDictionary<string,object?>(x,StringComparer.Ordinal)).ToArray();
+                changed[3]["position"]="before";changed[3]["fingerprint"]=before;
+                var gap=new SortedDictionary<string,object?>(evidence,StringComparer.Ordinal){
+                    ["observations"]=changed,["observed_installed"]=4,["device_position"]="before",
+                    ["device_cursor_matches"]=false,["current_device"]=targetDevice};
+                var nonprefix=ParseInterruptedNewBootReview(Observation(gap),nonce,check);
+                if(nonprefix.Contiguous)return false;
+                try{ParseInterruptedTargetReview(targetRaw,nextNonce,targetCheck,nonprefix);return false;}
+                catch(InvalidDataException){}
+            }
+        }
+        try{BuildInterruptedNewBootReview(nonce,"unsafe;echo 1");return false;}catch(InvalidDataException){}
+        return true;
+    }
+
     internal static bool SelfTest()
     {
+        if(!InterruptedReviewSelfTest())return false;
         var fixture=new SortedDictionary<string,byte[]>(StringComparer.Ordinal){{"a.py",new byte[]{97,98,99}}};
         string canonical=Encoding.ASCII.GetString(Manifest(fixture));
         if(canonical!="{\"files\":{\"a.py\":{\"bytes\":3,\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"}},\"kind\":\"primary-tpm-broker-experimental\",\"schema\":1}")
