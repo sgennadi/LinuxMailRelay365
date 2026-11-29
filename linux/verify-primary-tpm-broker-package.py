@@ -373,7 +373,7 @@ def update_receipt(verified, previous, published):
 
 
 @contextmanager
-def staging_parent():
+def staging_parent(create=True):
     need(os.geteuid() == os.getegid() == 0 and sys.flags.isolated and
          sys.dont_write_bytecode, "candidate_stage_root_required")
     # Only this dedicated parent may be created. /opt must already exist,
@@ -386,11 +386,12 @@ def staging_parent():
             directory(opt, 0, 0, exact=False)
             name = ROOT.parent.name
             created = False
-            try:
-                os.mkdir(name, 0o755, dir_fd=opt)
-                created = True
-            except FileExistsError:
-                pass
+            if create:
+                try:
+                    os.mkdir(name, 0o755, dir_fd=opt)
+                    created = True
+                except FileExistsError:
+                    pass
             fd = os.open(name, DIR_FLAGS, dir_fd=opt)
             try:
                 if created:
@@ -853,7 +854,7 @@ def main():
                  "candidate_stage_confirmation_required")
             data = decoded_payload(globals().get("EMBEDDED_PAYLOAD"),
                                    args.expected_manifest_sha)
-            with staging_parent() as (fd, check):
+            with staging_parent(create=not args.stage_update_candidate) as (fd, check):
                 result = stage(fd, data, args.expected_manifest_sha, parent_check=check,
                                previous=args.previous_manifest_sha)
         else:
