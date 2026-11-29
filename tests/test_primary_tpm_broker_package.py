@@ -1256,7 +1256,7 @@ class CandidatePackageTests(unittest.TestCase):
             def run(probe):
                 return V.review_restored_baseline(x.fd,x.old,x.new,x.hfd,"7"*64,
                     plan["plan_sha256"],x.owner,x.group,probe=probe)
-            with self.assertRaises(FileNotFoundError):
+            with self.assertRaisesRegex(ValueError,"retirement_archive_or_history_changed"):
                 run(lambda *args:self.fail("missing archive ran probe"))
             archived=V.archive_terminal_history(x.fd,x.old,x.new,x.hfd,
                 plan["plan_sha256"],V.ARCHIVE_CONFIRM,x.owner,x.group)
