@@ -565,7 +565,7 @@ def execute_reboot(maintenance, install_approval, install_journal, target, propo
 
 
 def run(action, maintenance_sha, maintenance_confirmation, confirmation,
-        approval=None, uid=None, gid=None, expected_journal=None):
+        approval=None, uid=None, gid=None, expected_journal=None, expected_identity=None):
     """Only exact first prepare, approved install and same-boot rollback."""
     need(action in ("prepare", "apply", "rollback") and
          confirmation == {"prepare": PREPARE, "apply": T.APPLY,
@@ -573,6 +573,13 @@ def run(action, maintenance_sha, maintenance_confirmation, confirmation,
          "broker_installer_explicit_action_required")
     need(expected_journal is None or (action == "rollback" and T.sha(expected_journal)),
          "broker_installer_invalid_expected_journal")
+    need(expected_identity is None or (action in ("prepare", "apply") and T.sha(expected_identity)),
+         "broker_installer_invalid_expected_identity")
+    def identity_guard():
+        if expected_identity is not None:
+            need(C.identity.read_primary_snapshot().approval_digest() == expected_identity,
+                 "broker_installer_historical_identity_changed")
+
     if action == "prepare":
         need(approval is None and type(uid) is int and type(gid) is int and
              201 <= uid <= 999 and 201 <= gid <= 999,
@@ -582,13 +589,16 @@ def run(action, maintenance_sha, maintenance_confirmation, confirmation,
              "broker_installer_exact_plan_required")
     inspector = C.load_preview()
     with M.native_session(maintenance_sha, maintenance_confirmation, inspector, action=action) as active:
+        identity_guard()
         with journal(create=action == "prepare") as (record, check):
             bound = None
             def guard(stage=None, direction=None):
                 check()
                 if bound is not None:
                     verify_binding(record, bound)
+                identity_guard()
                 active.guard(stage, direction)
+                identity_guard()
                 check()
                 if bound is not None:
                     verify_binding(record, bound)
@@ -599,6 +609,9 @@ def run(action, maintenance_sha, maintenance_confirmation, confirmation,
                      not C.files.exists(record.fd, BINDING),
                      "broker_installer_recovery_or_binding_exists")
                 approved = C.prepare_review(record, uid, gid, guard, inspector)
+                if expected_identity is not None:
+                    need(C.read_review(record)[0]["identity"] == expected_identity,
+                         "broker_installer_historical_review_identity_changed")
                 bound = binding_bytes(record, maintenance_sha, approved)
                 save_binding(record, bound)
                 guard()
@@ -613,6 +626,8 @@ def run(action, maintenance_sha, maintenance_confirmation, confirmation,
             bound = binding_bytes(record, maintenance_sha, approval)
             verify_binding(record, bound)
             review, pp = C.read_review(record)
+            need(expected_identity is None or review["identity"] == expected_identity,
+                 "broker_installer_historical_review_identity_changed")
             need(review["boot"] == inspector.platform(), "broker_installer_new_boot_review_required")
             with C.native_coordinator(review, pp, guard, inspector) as coordinator:
                 need(T.digest(coordinator.plan()) == approval, "broker_installer_plan_changed")
@@ -636,6 +651,7 @@ def run(action, maintenance_sha, maintenance_confirmation, confirmation,
                      "broker_installer_outcome_unverified")
                 guard()
                 T.check_completed(final, guard, coordinator.probe)
+                identity_guard()
                 return {"state": expected, "approval": approval,
                         "journal": T.digest(final), "production_ready": False,
                         "cloud_delivery_verified": False, "physical_tpm_verified": False}

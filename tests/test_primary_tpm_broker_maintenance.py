@@ -716,5 +716,41 @@ class InstallerTests(unittest.TestCase):
             native.assert_not_called()
 
 
+    def test_historical_identity_mismatch_prevents_journal_creation_and_apply(self):
+        @contextmanager
+        def session(*args,**kwargs):
+            yield Mock()
+        snapshot=Mock()
+        snapshot.approval_digest.return_value="e"*64
+        with patch.object(I.C,"load_preview",return_value=Mock()), \
+             patch.object(M,"native_session",side_effect=session), \
+             patch.object(I.C.identity,"read_primary_snapshot",return_value=snapshot), \
+             patch.object(I,"journal",side_effect=AssertionError) as journal:
+            for action,confirmation,params in (("prepare",I.PREPARE,{"uid":850,"gid":850}),
+                    ("apply",T.APPLY,{"approval":"b"*64})):
+                with self.assertRaisesRegex(T.Refused,"historical_identity_changed"):
+                    I.run(action,"a"*64,M.CONFIRM,confirmation,expected_identity="d"*64,**params)
+            journal.assert_not_called()
+
+    def test_historical_identity_guard_rechecks_after_maintenance_observation(self):
+        snapshot=Mock()
+        snapshot.approval_digest.side_effect=["d"*64,"d"*64,"e"*64]
+        record=Mock()
+        @contextmanager
+        def session(*args,**kwargs):
+            yield Mock()
+        @contextmanager
+        def journal(*args,**kwargs):
+            yield record,Mock()
+        with patch.object(I.C,"load_preview",return_value=Mock()), \
+             patch.object(M,"native_session",side_effect=session), \
+             patch.object(I,"journal",side_effect=journal), \
+             patch.object(I.C.identity,"read_primary_snapshot",return_value=snapshot), \
+             patch.object(I.C,"prepare_review",side_effect=AssertionError) as prepare:
+            with self.assertRaisesRegex(T.Refused,"historical_identity_changed"):
+                I.run("prepare","a"*64,M.CONFIRM,I.PREPARE,uid=850,gid=850,expected_identity="d"*64)
+            prepare.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

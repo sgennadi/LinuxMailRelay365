@@ -52,7 +52,9 @@ def request(raw):
     value = json.loads(raw.decode("ascii"), object_pairs_hook=unique)
     need(type(value) is dict and (set(value) == FIELDS or
          (set(value) == FIELDS | {"expected_journal"} and value.get("action") == "rollback" and
-          sha(value.get("expected_journal")))) and
+          sha(value.get("expected_journal"))) or
+         (set(value) == FIELDS | {"expected_identity"} and value.get("action") in ("prepare", "apply") and
+          sha(value.get("expected_identity")))) and
          type(value["version"]) is int and value["version"] == 1 and
          sha(value["nonce"]) and type(value["action"]) is str and
          value["action"] in CONFIRMATIONS)
@@ -86,7 +88,7 @@ def dispatch(value, maintenance, installer):
         m = result["digest"]
         state = "maintenance_reviewed"
     else:
-        extra = {"expected_journal":value["expected_journal"]} if "expected_journal" in value else {}
+        extra = {key:value[key] for key in ("expected_journal","expected_identity") if key in value}
         result = installer.run(action, m, value["maintenance_confirmation"],
                                value["confirmation"], approval=a,
                                uid=value["uid"], gid=value["gid"], **extra)

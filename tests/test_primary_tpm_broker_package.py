@@ -305,7 +305,14 @@ class CandidatePackageTests(unittest.TestCase):
             self.assertEqual(request["gid"],998)
             self.assertIsNone(request["approval"])
             self.assertEqual(invoke.call_args[0][3],"--experimental-managed-json")
+            self.assertNotIn("expected_identity",request)
+            V.prepare_managed(1,expected,nonce,maintenance,998,V.PREPARE_CONFIRM,V.MAINTENANCE_CONFIRM,
+                              expected_identity="f"*64)
+            self.assertEqual(invoke.call_args[0][4]["expected_identity"],"f"*64)
             invoke.reset_mock()
+            with self.assertRaisesRegex(ValueError,"install_identity_digest"):
+                V.prepare_managed(1,expected,nonce,maintenance,998,V.PREPARE_CONFIRM,V.MAINTENANCE_CONFIRM,
+                                  expected_identity="wrong")
             for args in ({"digest":"0"*64},{"selected":996},{"confirmation":"APPLY_PRIMARY_TPM_BROKER"},
                          {"exclusion":""},{"selected":True}):
                 with self.assertRaises(ValueError):
@@ -344,7 +351,13 @@ class CandidatePackageTests(unittest.TestCase):
                 "maintenance":maintenance,"approval":approval,
                 "maintenance_confirmation":V.MAINTENANCE_CONFIRM,
                 "confirmation":V.APPLY_CONFIRM,"uid":None,"gid":None})
+            V.apply_managed(1,expected,nonce,maintenance,approval,V.APPLY_CONFIRM,V.MAINTENANCE_CONFIRM,
+                            expected_identity="f"*64)
+            self.assertEqual(invoke.call_args[0][4]["expected_identity"],"f"*64)
             invoke.reset_mock()
+            with self.assertRaisesRegex(ValueError,"install_identity_digest"):
+                V.apply_managed(1,expected,nonce,maintenance,approval,V.APPLY_CONFIRM,V.MAINTENANCE_CONFIRM,
+                                expected_identity="wrong")
             for args in ({"digest":"0"*64},{"plan":"0"*64},{"confirmation":V.PREPARE_CONFIRM},
                          {"confirmation":"ROLLBACK_PRIMARY_TPM_BROKER"},{"exclusion":""}):
                 with self.assertRaises(ValueError):
@@ -1521,6 +1534,104 @@ class CandidatePackageTests(unittest.TestCase):
                            "--confirm",V.COLD_ACTIVATE_CONFIRM,"--retirement-exclusion","wrong"],
                           ["--review-cold-activation","--cold-review-sha","0"*64],
                           ["--review-cold-activation","--confirm",V.COLD_ACTIVATE_CONFIRM]):
+                with patch.object(sys,"argv",base+extra):
+                    self.assertEqual(V.main(),1)
+
+
+    def test_cold_install_requires_fresh_history_and_preserves_identity(self):
+        for recovery in (False,True):
+            with self.subTest(recovery=recovery), self.archive_fixture(recovery) as x:
+                r=self.cold_activation_fixture(x,recovery)
+                r.activate(r.review()["review_sha256"])
+                active=x.packages/V.ROOT.name
+                manifest=json.loads((active/V.MANIFEST).read_bytes())
+                old_review=json.loads(r.source["review.json"])
+                new_review=dict(old_review,id="f"*32,sources={
+                    target:manifest["files"][asset]["sha256"] for target,asset in V.HISTORY_SOURCES.items()})
+                new_review["sources"]["runtime/python3"]="1"*64
+                plan=dict(x.state["plan"],preview=V.sha(V.canonical(new_review)))
+                approval=V.sha(V.canonical(plan))
+                binding={"schema":1,"maintenance":"8"*64,"approval":approval,
+                    "review":V.sha(V.canonical(new_review)),"policy":V.sha(r.source["reviewed-policy.pp"])}
+                state=dict(x.state,id=new_review["id"],plan=plan,approval=approval,
+                           phase="installed",completed=7,pending=None,revision=15)
+                journal_sha=V.sha(V.canonical(state))
+                def prepare(*args,**kwargs):
+                    self.assertEqual(kwargs,{"expected_identity":"6"*64})
+                    self.assertFalse(x.journal.exists())
+                    x.journal.mkdir(mode=0o700)
+                    for name,raw in (("transaction.lock",b""),("reviewed-policy.pp",r.source["reviewed-policy.pp"])):
+                        p=x.journal/name
+                        p.write_bytes(raw)
+                        p.chmod(0o600)
+                    x.put(x.journal,"review.json",new_review)
+                    x.put(x.journal,"maintenance.json",binding)
+                    return {"managed_prepare":{"approval":approval}}
+                def apply(*args,**kwargs):
+                    self.assertEqual(kwargs,{"expected_identity":"6"*64})
+                    self.assertEqual(args[4],approval)
+                    x.put(x.journal,"transaction.json",state)
+                    return {"managed_apply":{"approval":approval,"journal":journal_sha}}
+                def run(confirm,identity="6"*64,**kwargs):
+                    return V.cold_install(x.fd,x.old,x.new,x.hfd,"7"*64,
+                        r.retired["history"]["digest"],identity,"8"*64,confirm,
+                        V.MAINTENANCE_CONFIRM,V.RETIRE_EXCLUSION,owner=x.owner,group=x.group,**kwargs)
+                with patch.object(V,"prepare_managed",side_effect=prepare) as prep, \
+                     patch.object(V,"apply_managed",side_effect=apply) as app:
+                    with self.assertRaisesRegex(ValueError,"cold_install_identity_changed"):
+                        run(V.COLD_PREPARE_CONFIRM,identity="0"*64,selected=850)
+                    prep.assert_not_called()
+                    result=run(V.COLD_PREPARE_CONFIRM,selected=850)
+                    self.assertEqual(result["state"],"candidate_cold_install_prepared")
+                    self.assertFalse(result["runtime_installed"])
+                    self.assertTrue(result["identity_verified"])
+                    app.assert_not_called()
+                    with self.assertRaisesRegex(ValueError,"cold_install_live_history_exists"):
+                        run(V.COLD_PREPARE_CONFIRM,selected=850)
+                    with self.assertRaisesRegex(ValueError,"cold_install_new_review_binding"):
+                        run(V.COLD_APPLY_CONFIRM,approval=x.state["approval"])
+                    app.assert_not_called()
+                    result=run(V.COLD_APPLY_CONFIRM,approval=approval)
+                    self.assertEqual(result["state"],"candidate_cold_install_applied")
+                    self.assertTrue(result["runtime_installed"])
+                    self.assertTrue(result["identity_verified"])
+                    self.assertFalse(result["postfix_cutover_performed"])
+                    self.assertFalse(result["cloud_delivery_verified"])
+                    self.assertFalse(result["automatic_retry"])
+                    self.assertFalse(result["production_ready"])
+                    prep.assert_called_once()
+                    app.assert_called_once()
+                    with self.assertRaisesRegex(ValueError,"cold_install_new_history_state"):
+                        run(V.COLD_APPLY_CONFIRM,approval=approval)
+                    app.assert_called_once()
+                for name in (r.target.name,r.retired["archive"]):
+                    self.assertEqual(V.archive_read_files(x.hfd,name,x.owner,x.group,recovery),r.source)
+                self.assertEqual(self.verify(active,x.new)["manifest_sha256"],x.new)
+                self.assertEqual(self.verify(x.packages/(V.UPDATE_PREFIX+x.new),x.old)["manifest_sha256"],x.old)
+
+    def test_cold_install_refuses_retained_archive_drift_before_dispatch(self):
+        with self.archive_fixture() as x:
+            r=self.cold_activation_fixture(x)
+            r.activate(r.review()["review_sha256"])
+            (x.history/r.retired["archive"]/"reviewed-policy.pp").write_bytes(b"tampered")
+            with patch.object(V,"prepare_managed",side_effect=AssertionError) as prepare:
+                with self.assertRaises(ValueError):
+                    V.cold_install(x.fd,x.old,x.new,x.hfd,"7"*64,r.retired["history"]["digest"],
+                        "6"*64,"8"*64,V.COLD_PREPARE_CONFIRM,V.MAINTENANCE_CONFIRM,V.RETIRE_EXCLUSION,
+                        selected=850,owner=x.owner,group=x.group)
+                prepare.assert_not_called()
+            self.assertFalse(x.journal.exists())
+
+    def test_cold_install_cli_rejects_missing_identity_or_confirmation(self):
+        base=["verify","--expected-manifest-sha","a"*64,"--nonce","b"*64,
+              "--previous-manifest-sha","c"*64,"--retired-history-sha","d"*64,
+              "--maintenance-sha","e"*64,"--maintenance-confirmation",V.MAINTENANCE_CONFIRM,
+              "--retirement-exclusion",V.RETIRE_EXCLUSION,"--prepare-cold-install","--selected-id","850"]
+        with patch.object(V,"staging_parent",side_effect=AssertionError), \
+             contextlib.redirect_stderr(io.StringIO()):
+            for extra in ([],["--confirm",V.COLD_PREPARE_CONFIRM],
+                          ["--historical-identity-sha","wrong","--confirm",V.COLD_PREPARE_CONFIRM],
+                          ["--historical-identity-sha","f"*64,"--confirm",V.PREPARE_CONFIRM]):
                 with patch.object(sys,"argv",base+extra):
                     self.assertEqual(V.main(),1)
 
