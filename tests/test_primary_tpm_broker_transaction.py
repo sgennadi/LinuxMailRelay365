@@ -173,5 +173,46 @@ class TransactionTests(unittest.TestCase):
             T.validate_plan(bad)
 
 
+    def test_replaced_lock_inode_refuses_further_transaction_writes(self):
+        with self.assertRaisesRegex(T.Refused, "lock_changed"):
+            with self.journal.exclusive():
+                original = self.begin()
+                raw = (self.root / T.STATE).read_bytes()
+                lock = self.root / T.LOCK
+                lock.unlink()
+                with lock.open("xb"):
+                    pass
+                lock.chmod(0o600)
+                self.journal.save(original, dict(original, revision=1))
+        self.assertEqual((self.root / T.STATE).read_bytes(), raw)
+        self.assertEqual(self.actions, [])
+
+    def test_unlinked_or_modified_lock_refuses_read_and_exit(self):
+        for change in ("unlink", "chmod", "content", "relink"):
+            with self.subTest(change=change), tempfile.TemporaryDirectory() as d:
+                directory = pathlib.Path(d)
+                fd = os.open(str(directory), os.O_RDONLY | os.O_DIRECTORY)
+                try:
+                    journal = T.Journal(fd, owner=os.getuid())
+                    with self.assertRaisesRegex(T.Refused, "lock_changed"):
+                        with journal.exclusive():
+                            lock = directory / T.LOCK
+                            if change == "unlink":
+                                lock.unlink()
+                            elif change == "chmod":
+                                lock.chmod(0o644)
+                            elif change == "content":
+                                lock.write_bytes(b"changed")
+                            else:
+                                os.link(str(lock), str(directory / "alias"))
+                            if change != "relink":
+                                journal.read()
+                            # Relink case exercises the exit-time check.
+                    self.assertFalse(journal.locked)
+                    self.assertFalse((directory / T.STATE).exists())
+                finally:
+                    os.close(fd)
+
+
 if __name__ == "__main__":
     unittest.main()

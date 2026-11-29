@@ -271,7 +271,7 @@ def review(sampler):
             "kernel_exclusion_proven": False, "operator_exclusion_required": True}
 
 
-ACTIONS = (None, "prepare", "apply", "rollback", "recovery_prepare")
+ACTIONS = (None, "prepare", "apply", "rollback", "recovery_prepare", "recovery_execute")
 
 
 def allowed_scope(action, stage, direction):
@@ -283,7 +283,7 @@ def allowed_scope(action, stage, direction):
         return (stage, direction) == ("policy", "compile")
     if action == "apply":
         return stage in T.STAGES and direction == "install"
-    if action == "rollback":
+    if action in ("rollback", "recovery_execute"):
         return stage in T.STAGES and direction == "rollback"
     # Compatibility for existing observation/fixture callers. No compile.
     return action is None and stage in T.STAGES and direction in ("install","rollback")

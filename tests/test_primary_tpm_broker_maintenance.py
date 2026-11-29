@@ -606,5 +606,115 @@ class InstallerTests(unittest.TestCase):
             native.assert_not_called()
 
 
+    def test_recovery_child_reader_requires_existing_lock_and_refuses_writer(self):
+        with tempfile.TemporaryDirectory() as d:
+            parent = Path(d)
+            child = parent / I.J.DIRECTORY
+            child.mkdir(mode=0o700)
+            fd = os.open(str(parent), os.O_RDONLY | os.O_DIRECTORY)
+            cfd = os.open(str(child), os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                record = Mock(fd=fd, owner=os.getuid(), group=os.getgid(),
+                              anchor=I.C.files.directory_id(fd, os.getuid(), os.getgid(), 0o700))
+                with self.assertRaises(FileNotFoundError):
+                    with I.read_recovery_child(record):
+                        self.fail("missing child lock accepted")
+                self.assertEqual(list(child.iterdir()), [])
+                journal = T.Journal(cfd, owner=os.getuid())
+                with journal.exclusive():
+                    with self.assertRaisesRegex(T.Refused, "journal_busy"):
+                        with I.read_recovery_child(record):
+                            self.fail("writer not excluded")
+                for name in (T.STATE, I.J.PROPOSAL):
+                    (child / name).write_bytes(b"{}")
+                    (child / name).chmod(0o600)
+                with I.read_recovery_child(record) as reader:
+                    reader.check()
+                    with self.assertRaises(T.Refused):
+                        with journal.exclusive(create=False):
+                            self.fail("writer acquired shared lock")
+                (child / "unexpected").touch()
+                with self.assertRaisesRegex(T.Refused, "artifacts_unverified"):
+                    with I.read_recovery_child(record):
+                        self.fail("foreign artifact accepted")
+            finally:
+                os.close(cfd)
+                os.close(fd)
+
+    def test_recovery_prepared_review_rejects_progress_and_changed_evidence(self):
+        plan = {"preview":"a"*64,"stages":[{"name":n,"before":"b"*64,"after":"c"*64}
+                for n in T.STAGES]}
+        proposal = {"binding":{"id":"a"*32,"target_review":"d"*64,
+                                "current_boot":"fixture"},"plan":plan}
+        saved = {"proposal":proposal,"digest":T.digest(proposal)}
+        cursor = {"schema":1,"id":"a"*32,"plan":plan,"approval":T.digest(plan),
+                  "phase":"rollback","completed":7,"pending":None,"revision":0}
+        original = {"approval":"e"*64}
+        record = Mock()
+        record.read.return_value = original
+        child = Mock()
+        child.read.return_value = cursor
+        inspector = Mock()
+        fresh = {"proposal":saved["digest"],"reverse_plan":cursor["approval"],
+                 "target_review":"d"*64,"install_journal":T.digest(original),
+                 "current_boot":"fixture","journal_written":False,"changes_applied":False}
+        with patch.object(I.C.files,"read_regular",return_value=T.canonical(saved)), \
+             patch.object(I.J,"validate",return_value=proposal), \
+             patch.object(I,"inspect_reboot_record",return_value=fresh) as review:
+            result = I.inspect_recovery_record(record,child,inspector,Mock())
+            self.assertEqual(result["state"],"recovery_prepared_verified")
+            self.assertEqual(result["recovery_journal"],T.digest(cursor))
+            self.assertTrue(result["original_journal_unchanged"])
+            self.assertFalse(result["journal_written"])
+            review.return_value = dict(fresh,proposal="0"*64)
+            with self.assertRaisesRegex(T.Refused,"prepared_review_changed"):
+                I.inspect_recovery_record(record,child,inspector,Mock())
+            child.read.return_value = dict(cursor,revision=1,
+                pending={"name":"activation","direction":"rollback"})
+            with self.assertRaisesRegex(T.Refused,"initial_cursor_required"):
+                I.require_recovery_initial(record,child,inspector)
+
+
+    def test_recovery_execute_scope_excludes_install_and_compile(self):
+        for stage in T.STAGES:
+            self.assertTrue(M.allowed_scope("recovery_execute",stage,"rollback"))
+            self.assertFalse(M.allowed_scope("recovery_execute",stage,"install"))
+            self.assertFalse(M.allowed_scope("recovery_execute",stage,"compile"))
+        self.assertTrue(M.allowed_scope("recovery_execute",None,None))
+        self.assertFalse(M.allowed_scope("recovery_execute",None,"rollback"))
+
+    def test_recovery_execute_refuses_changed_prepared_receipt_before_native_dispatch(self):
+        m,a,j,t,p,c=("a"*64,"b"*64,"c"*64,"d"*64,"e"*64,"f"*64)
+        fresh={"maintenance":m,"install_approval":a,"install_journal":j,
+               "target_review":t,"proposal":p,"recovery_journal":"0"*64}
+        record=Mock(fd=10,owner=0)
+        active=Mock()
+        inspector=Mock()
+        @contextmanager
+        def session(*args,**kw):
+            self.assertEqual(kw,{"action":"recovery_execute"})
+            yield active
+        @contextmanager
+        def journal(*args,**kw):
+            self.assertEqual(kw,{"existing_lock":True})
+            yield record,lambda:None
+        @contextmanager
+        def child(*args):
+            yield Mock()
+        from m365_tpm_broker_recovery_executor import EXECUTE
+        with patch.object(I.C,"load_preview",return_value=inspector), \
+             patch.object(M,"native_session",side_effect=session), \
+             patch.object(I,"journal",side_effect=journal), \
+             patch.object(I,"read_recovery_child",side_effect=child), \
+             patch.object(I.os,"listdir",return_value=[T.LOCK,T.STATE,I.C.REVIEW,I.C.POLICY_PACKAGE,I.BINDING,I.J.DIRECTORY]), \
+             patch.object(I,"inspect_recovery_record",return_value=fresh), \
+             patch.object(M.N,"execute_native",side_effect=AssertionError) as native:
+            with self.assertRaisesRegex(T.Refused,"execute_review_changed"):
+                I.execute_reboot(m,a,j,t,p,c,EXECUTE,M.CONFIRM)
+            with self.assertRaisesRegex(T.Refused,"execute_not_confirmed"):
+                I.execute_reboot(m,a,j,t,p,c,I.J.PREPARE,M.CONFIRM)
+            native.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

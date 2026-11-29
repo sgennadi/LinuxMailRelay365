@@ -3,7 +3,8 @@
 
 Invoke from a separately verified, root-owned package with python3 -I -B.
 No automatic package deployment, Postfix route changes, mail submission,
-cloud calls, reboot, retry or post-reboot rollback. A local root administrator
+cloud calls, reboot or automatic retry. Post-reboot rollback is separately
+confirmed and bound to an untouched recovery cursor. A local root administrator
 must independently review the source package and exclusive maintenance.
 A failure after dispatch is an unknown outcome; inspect the durable journal.
 """
@@ -24,6 +25,7 @@ CONFIRMATIONS = {
 }
 MAINTENANCE = "EXCLUSIVE_PRIMARY_TPM_BROKER_MAINTENANCE"
 RECOVERY_PREPARE = "PREPARE_PRIMARY_TPM_BROKER_REBOOT_ROLLBACK"
+RECOVERY_EXECUTE = "EXECUTE_PRIMARY_TPM_BROKER_REBOOT_ROLLBACK"
 FIELDS = {"version", "nonce", "action", "maintenance", "approval",
           "maintenance_confirmation", "confirmation", "uid", "gid"}
 
@@ -139,15 +141,20 @@ def prepared_request(raw):
     return value
 
 
-def recovery_prepare_request(raw):
+def recovery_prepare_request(raw, execute=False):
     need(type(raw) is bytes and 0 < len(raw) <= MAX_REQUEST)
     value = json.loads(raw.decode("ascii"), object_pairs_hook=unique)
+    need(type(execute) is bool)
     hashes = ("nonce","maintenance","install_approval","install_journal","target_review","proposal")
+    if execute:
+        hashes += ("initial_recovery_journal",)
     need(type(value) is dict and set(value) == set(hashes) |
          {"version","confirmation","maintenance_confirmation"} and
          type(value["version"]) is int and value["version"] == 1 and
          all(sha(value[k]) for k in hashes) and value["proposal"] != value["install_approval"] and
-         value["confirmation"] == RECOVERY_PREPARE and value["maintenance_confirmation"] == MAINTENANCE)
+         value["confirmation"] == (RECOVERY_EXECUTE if execute else RECOVERY_PREPARE) and
+         value["maintenance_confirmation"] == MAINTENANCE and
+         (not execute or value["initial_recovery_journal"] != value["install_journal"]))
     return value
 
 
@@ -156,9 +163,11 @@ def main():
         mode = sys.argv[1:]
         need(mode in (["--experimental-managed-json"],["--experimental-prepared-json"],
                       ["--experimental-account-ids-json"],["--experimental-installed-json"],
-                      ["--experimental-reboot-review-json"],["--experimental-recovery-prepare-json"]))
+                      ["--experimental-reboot-review-json"],["--experimental-recovery-prepare-json"],
+                      ["--experimental-recovery-prepared-json"],["--experimental-recovery-execute-json"]))
         raw = sys.stdin.buffer.read(MAX_REQUEST + 1)
         value = (request(raw) if mode == ["--experimental-managed-json"] else
+                 recovery_prepare_request(raw, execute=True) if mode == ["--experimental-recovery-execute-json"] else
                  recovery_prepare_request(raw) if mode == ["--experimental-recovery-prepare-json"] else
                  prepared_request(raw))
         trusted_package()
@@ -171,6 +180,13 @@ def main():
             result = dict(I.prepare_reboot(value["maintenance"], value["install_approval"],
                 value["install_journal"], value["target_review"], value["proposal"],
                 value["confirmation"], value["maintenance_confirmation"]), version=1, nonce=value["nonce"])
+        elif mode == ["--experimental-recovery-execute-json"]:
+            result = dict(I.execute_reboot(value["maintenance"], value["install_approval"],
+                value["install_journal"], value["target_review"], value["proposal"],
+                value["initial_recovery_journal"], value["confirmation"],
+                value["maintenance_confirmation"]), version=1, nonce=value["nonce"])
+        elif mode == ["--experimental-recovery-prepared-json"]:
+            result = dict(I.inspect_recovery(), version=1, nonce=value["nonce"])
         elif mode == ["--experimental-reboot-review-json"]:
             result = dict(I.inspect_reboot(), version=1, nonce=value["nonce"])
         elif mode == ["--experimental-installed-json"]:

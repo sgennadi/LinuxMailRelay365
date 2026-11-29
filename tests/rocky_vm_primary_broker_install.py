@@ -95,16 +95,23 @@ def activation_diagnostics(F, A, C):
 
 
 def run_managed(F, T, C, A, D, S, selected, exclusive, inspector,
-                before_device, before_identity, inventory, handles):
+                before_device, before_identity, inventory, handles, baseline):
     """Exercise the managed library at its actual reserved journal path."""
     import m365_tpm_broker_maintenance as M
     import m365_tpm_broker_installer as I
+    import rocky_vm_primary_broker_reboot as Boot
     F.disposable()
-    F.need(os.environ.get("LMR365_KVM_TPM_BROKER_MANAGED_INSTALL_ACCEPTANCE") == "true" and
-           os.environ.get("LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE") != "true" and
+    reboot = os.environ.get(Boot.GATE) == "true"
+    F.need(Boot.managed_mode() and
+           (not reboot or os.environ.get("LMR365_KVM_TPM_BROKER_RECOVERY_ACCEPTANCE") == "true") and
            os.environ.get("LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE") != "true" and
            not os.path.lexists(str(I.ROOT)), "broker_managed_disposable_scope")
     exclusive(None, None)
+    if reboot:
+        import rocky_vm_primary_broker_recovery as recovery_fixture
+        recovery_fixture.baseline_rule(F, C, D, before_device)
+        F.command("/usr/bin/systemctl", "disable", "postfix.service")
+        exclusive(None, None)
     # Fixed diagnostic values from this disposable guest only. The test
     # does not repair or change the raw TPM node to satisfy the guard.
     raw = Path("/dev/tpm0").lstat()
@@ -262,6 +269,23 @@ def run_managed(F, T, C, A, D, S, selected, exclusive, inspector,
     else:
         raise RuntimeError("broker_managed_repeated_install_accepted")
     print("LMR365_BROKER_MANAGED_REPEAT_APPLY=refused", flush=True)
+    if reboot:
+        # Persist only independent fixture evidence outside the strict
+        # managed journal. No manual broker start on the next boot.
+        with Boot.prepare_directory() as folder:
+            with C.files.open_trusted_directory(Path(folder)) as proof_fd:
+                with I.journal(existing_lock=True) as (record, check):
+                    Boot.seal(F, C, A, record, approval,
+                              A.show(A.command, A.KEYS)["InvocationID"],
+                              baseline, handles, proof_fd=proof_fd)
+                    data = C.tx.canonical({"schema": 1, "manifest": expected,
+                                           "binding": C.files.sha_bytes(binding)})
+                    C.files.write_regular(proof_fd, Boot.MANAGED_PROOF, data, 0, 0, 0o600)
+                    os.fsync(proof_fd)
+                    check()
+        exclusive(None, None)
+        print("LMR365_BROKER_MANAGED_REBOOT=installed_fixed_package", flush=True)
+        return True
     print("LMR365_BROKER_MANAGED_STAGE=rollback", flush=True)
     with V.trusted_root() as package_fd:
         inspected = V.installed_review(package_fd,expected,"d"*64)["installed_review"]
@@ -352,7 +376,7 @@ def run_fixture(F, T, P, config, queue, baseline, snapshot, stopped):
            "broker_install_fixture_system_id_unavailable")
     if os.environ.get("LMR365_KVM_TPM_BROKER_MANAGED_INSTALL_ACCEPTANCE") == "true":
         return run_managed(F, T, C, A, D, S, selected, exclusive, inspector,
-                           before_device, before_identity, inventory, handles)
+                           before_device, before_identity, inventory, handles, baseline)
     reboot = os.environ.get("LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE") == "true"
     F.need(not reboot or os.environ.get("LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE") != "true",
            "broker_acceptance_modes_conflict")

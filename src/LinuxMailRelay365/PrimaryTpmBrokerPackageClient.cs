@@ -9,6 +9,15 @@ internal sealed record PrimaryTpmBrokerAccountIds(string Maintenance,int[] Candi
 internal sealed record PrimaryTpmBrokerPreparedPlan(string Approval,string Maintenance,int Uid,int Gid,string Report);
 internal sealed record PrimaryTpmBrokerInstalledPlan(string Approval,string Maintenance,string Journal,int Uid,int Gid,string Report);
 
+internal sealed record PrimaryTpmBrokerRebootPlan(string Maintenance,string InstallApproval,string InstallJournal,
+    string TargetReview,string Proposal,string ReversePlan,string PreviousBoot,string CurrentBoot,
+    string CurrentDevice,string TargetDevice,uint CurrentGid,int CurrentMode,uint TargetGid,int TargetMode,
+    string? RecoveryJournal,string Report)
+{
+    internal bool SameReview(PrimaryTpmBrokerRebootPlan other) =>
+        (this with {RecoveryJournal=null,Report=""})==(other with {RecoveryJournal=null,Report=""});
+}
+
 internal static class PrimaryTpmBrokerPackageClient
 {
     private const string Kind="primary-tpm-broker-experimental";
@@ -408,38 +417,43 @@ internal static class PrimaryTpmBrokerPackageClient
         return receipt;
     }
 
-    internal static PrimaryTpmBrokerPackageCheck BuildRebootReview(string nonce)
+    internal static PrimaryTpmBrokerPackageCheck BuildRebootReview(string nonce,bool prepared=false)
     {
         var verified=Build(nonce);
         string anchor=" <<'"+Boundary+"'";
         Need(verified.Script.Contains(anchor,StringComparison.Ordinal));
         return verified with {Script=verified.Script.Replace(anchor,
-            " --review-reboot-candidate"+anchor,StringComparison.Ordinal)};
+            (prepared?" --review-prepared-recovery":" --review-reboot-candidate")+anchor,StringComparison.Ordinal)};
     }
 
-    internal static string DescribeRebootReview(string raw,string nonce,PrimaryTpmBrokerPackageCheck expected)
+    internal static string DescribeRebootReview(string raw,string nonce,PrimaryTpmBrokerPackageCheck expected) =>
+        ParseRebootReview(raw,nonce,expected).Report;
+
+    internal static PrimaryTpmBrokerRebootPlan ParseRebootReview(string raw,string nonce,
+        PrimaryTpmBrokerPackageCheck expected,bool prepared=false)
     {
         using var doc=PrimaryMailboxDeliveryClient.Document(raw);
         var root=doc.RootElement;
-        PrimaryMailboxDeliveryClient.Exact(root,"schema","nonce","manifest_sha256","reboot_review");
+        string field=prepared?"recovery_prepared_review":"reboot_review";
+        PrimaryMailboxDeliveryClient.Exact(root,"schema","nonce","manifest_sha256",field);
         Need(PrimaryMailboxOfflineClient.IsSha(nonce) && PrimaryMailboxOfflineClient.IsSha(expected.ManifestSha) &&
             root.GetProperty("schema").GetInt32()==1 && PrimaryMailboxDeliveryClient.Read(root,"nonce")==nonce &&
             PrimaryMailboxDeliveryClient.Read(root,"manifest_sha256")==expected.ManifestSha);
-        var value=root.GetProperty("reboot_review");
+        var value=root.GetProperty(field);
         string[] hashes=["maintenance","install_approval","install_journal","target_review","proposal",
             "reverse_plan","current_device","target_device"];
         string[] falseFlags=["journal_written","changes_applied","rollback_supported","future_device_dac_verified",
             "udev_rule_semantics_verified","kernel_exclusion_proven","production_ready"];
         PrimaryMailboxDeliveryClient.Exact(value,["version","nonce","state","previous_boot","current_boot",
             "current_gid","current_mode","target_gid","target_mode","rollback_order","operator_exclusion_required",
-            ..hashes,..falseFlags]);
+            ..hashes,..falseFlags,..(prepared?new[]{"recovery_journal","completed","original_journal_unchanged"}:Array.Empty<string>())]);
         string Read(string key)=>PrimaryMailboxDeliveryClient.Read(value,key);
         string previous=Read("previous_boot"),current=Read("current_boot");
         bool Boot(string boot)=>Guid.TryParseExact(boot,"D",out var id) && id.ToString("D")==boot;
         uint gid=value.GetProperty("current_gid").GetUInt32(),targetGid=value.GetProperty("target_gid").GetUInt32();
         int mode=value.GetProperty("current_mode").GetInt32(),targetMode=value.GetProperty("target_mode").GetInt32();
         Need(value.GetProperty("version").GetInt32()==1 && Read("nonce")==nonce &&
-            Read("state")=="new_boot_rollback_reviewed" && hashes.All(k=>PrimaryMailboxOfflineClient.IsSha(Read(k))) &&
+            Read("state")==(prepared?"recovery_prepared_verified":"new_boot_rollback_reviewed") && hashes.All(k=>PrimaryMailboxOfflineClient.IsSha(Read(k))) &&
             new[]{Read("install_approval"),Read("proposal"),Read("reverse_plan")}.Distinct(StringComparer.Ordinal).Count()==3 &&
             Read("current_device")!=Read("target_device") && Boot(previous) && Boot(current) && previous!=current &&
             gid is >=201 and <=999 && targetGid<uint.MaxValue && gid!=targetGid && mode==432 &&
@@ -448,8 +462,12 @@ internal static class PrimaryTpmBrokerPackageClient
         var order=value.GetProperty("rollback_order");
         Need(order.ValueKind==JsonValueKind.Array && order.GetArrayLength()==PlanStages.Length &&
             order.EnumerateArray().Select(x=>x.GetString()).SequenceEqual(PlanStages.Reverse()));
-        return string.Join(Environment.NewLine,new[]{
-            "New-boot rollback review (read-only).",
+        string? recoveryJournal=prepared?Read("recovery_journal"):null;
+        if(prepared)Need(PrimaryMailboxOfflineClient.IsSha(recoveryJournal!) &&
+            recoveryJournal!=Read("install_journal") && value.GetProperty("completed").GetInt32()==PlanStages.Length &&
+            value.GetProperty("original_journal_unchanged").ValueKind==JsonValueKind.True);
+        string report=string.Join(Environment.NewLine,new[]{
+            prepared?"Prepared reboot recovery (read-only).":"New-boot rollback review (read-only).",
             "Previous boot: "+previous,"Current boot: "+current,
             "Original install SHA-256: "+Read("install_approval"),"Original journal SHA-256: "+Read("install_journal"),
             "Current maintenance SHA-256: "+Read("maintenance"),"Target review SHA-256: "+Read("target_review"),
@@ -459,7 +477,71 @@ internal static class PrimaryTpmBrokerPackageClient
                 " -> 0"+Convert.ToString(targetMode,8),
             "Reverse order: "+string.Join(", ",PlanStages.Reverse()),
             "Future boot DAC and udev semantics are not proven. No journal or service changes.",
-            "This is not rollback authorization. Separate preparation and execution are not exposed here."});
+            prepared?"Prepared recovery journal SHA-256: "+recoveryJournal:"Recovery journal not yet prepared.",
+            "This review is not execution authorization. Separate confirmation and administrator exclusion are required."});
+        return new PrimaryTpmBrokerRebootPlan(Read("maintenance"),Read("install_approval"),Read("install_journal"),
+            Read("target_review"),Read("proposal"),Read("reverse_plan"),previous,current,
+            Read("current_device"),Read("target_device"),gid,mode,targetGid,targetMode,recoveryJournal,report);
+    }
+
+    internal const string RecoveryPreparePhrase="PREPARE_PRIMARY_TPM_BROKER_REBOOT_ROLLBACK";
+    internal const string RecoveryExecutePhrase="EXECUTE_PRIMARY_TPM_BROKER_REBOOT_ROLLBACK";
+
+    internal static PrimaryTpmBrokerPackageCheck BuildRecovery(string nonce,PrimaryTpmBrokerRebootPlan plan,bool execute)
+    {
+        Need(new[]{nonce,plan.Maintenance,plan.InstallApproval,plan.InstallJournal,plan.TargetReview,
+            plan.Proposal,plan.ReversePlan}.All(PrimaryMailboxOfflineClient.IsSha) &&
+            plan.Proposal!=plan.InstallApproval && (execute?
+                plan.RecoveryJournal is { } journal && PrimaryMailboxOfflineClient.IsSha(journal) &&
+                journal!=plan.InstallJournal:plan.RecoveryJournal is null));
+        var verified=Build(nonce);
+        string anchor=" <<'"+Boundary+"'";
+        Need(verified.Script.Contains(anchor,StringComparison.Ordinal));
+        string args=(execute?" --execute-reboot-candidate":" --prepare-reboot-candidate")+
+            " --maintenance-sha="+plan.Maintenance+" --approval-sha="+plan.InstallApproval+
+            " --journal-sha="+plan.InstallJournal+" --target-sha="+plan.TargetReview+" --proposal-sha="+plan.Proposal+
+            (execute?" --initial-recovery-sha="+plan.RecoveryJournal:"")+
+            " --confirm="+(execute?RecoveryExecutePhrase:RecoveryPreparePhrase)+
+            " --maintenance-confirmation="+PrimaryTpmBrokerManagedRequest.MaintenancePhrase;
+        return verified with {Script=verified.Script.Replace(anchor,args+anchor,StringComparison.Ordinal)};
+    }
+
+    internal static string ParseRecovery(string raw,string nonce,PrimaryTpmBrokerPackageCheck expected,
+        PrimaryTpmBrokerRebootPlan plan,bool execute)
+    {
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        string field=execute?"recovery_execute":"recovery_prepare";
+        PrimaryMailboxDeliveryClient.Exact(root,"schema","nonce","manifest_sha256",field);
+        Need(PrimaryMailboxOfflineClient.IsSha(nonce) && PrimaryMailboxOfflineClient.IsSha(expected.ManifestSha) &&
+            root.GetProperty("schema").GetInt32()==1 && PrimaryMailboxDeliveryClient.Read(root,"nonce")==nonce &&
+            PrimaryMailboxDeliveryClient.Read(root,"manifest_sha256")==expected.ManifestSha);
+        var value=root.GetProperty(field);
+        string[] extra=execute?["initial_recovery_journal","cloud_delivery_verified","physical_tpm_verified"]:["rollback_supported"];
+        PrimaryMailboxDeliveryClient.Exact(value,["version","nonce","state","maintenance","install_approval",
+            "install_journal","target_review","proposal","reverse_plan","current_boot","recovery_journal",
+            "completed","original_journal_unchanged","journal_written","changes_applied","future_device_dac_verified",
+            "kernel_exclusion_proven","production_ready","automatic_retry",..extra]);
+        string Read(string key)=>PrimaryMailboxDeliveryClient.Read(value,key);
+        string journal=Read("recovery_journal");
+        Need(value.GetProperty("version").GetInt32()==1 && Read("nonce")==nonce &&
+            Read("state")==(execute?"recovery_rolled_back":"recovery_prepared") &&
+            Read("maintenance")==plan.Maintenance && Read("install_approval")==plan.InstallApproval &&
+            Read("install_journal")==plan.InstallJournal && Read("target_review")==plan.TargetReview &&
+            Read("proposal")==plan.Proposal && Read("reverse_plan")==plan.ReversePlan && Read("current_boot")==plan.CurrentBoot &&
+            PrimaryMailboxOfflineClient.IsSha(journal) && journal!=plan.InstallJournal &&
+            value.GetProperty("completed").GetInt32()==(execute?0:PlanStages.Length) &&
+            value.GetProperty("original_journal_unchanged").ValueKind==JsonValueKind.True &&
+            value.GetProperty("journal_written").ValueKind==JsonValueKind.True &&
+            value.GetProperty("changes_applied").ValueKind==(execute?JsonValueKind.True:JsonValueKind.False));
+        foreach(string flag in new[]{"future_device_dac_verified","kernel_exclusion_proven","production_ready","automatic_retry"})
+            Need(value.GetProperty(flag).ValueKind==JsonValueKind.False);
+        if(execute)Need(plan.RecoveryJournal is { } initial && PrimaryMailboxOfflineClient.IsSha(initial) &&
+            Read("initial_recovery_journal")==initial && journal!=initial &&
+            value.GetProperty("cloud_delivery_verified").ValueKind==JsonValueKind.False &&
+            value.GetProperty("physical_tpm_verified").ValueKind==JsonValueKind.False);
+        else Need(plan.RecoveryJournal is null && value.GetProperty("rollback_supported").ValueKind==JsonValueKind.False);
+        return journal;
     }
 
     internal static string DescribeStage(string raw,string nonce,PrimaryTpmBrokerPackageCheck expected)
@@ -678,6 +760,68 @@ internal static class PrimaryTpmBrokerPackageClient
         {
             try{DescribeRebootReview(bad,nonce,reboot);return false;}catch(InvalidDataException){}
         }
+        var rebootPlan=ParseRebootReview(rebootJson,nonce,reboot);
+        if(rebootPlan.RecoveryJournal is not null || rebootPlan.CurrentBoot!=newBoot)return false;
+        var recoveryPrepareCheck=BuildRecovery(nonce,rebootPlan,false);
+        if(recoveryPrepareCheck.ManifestSha!=expected.ManifestSha ||
+            !recoveryPrepareCheck.Script.Contains("--prepare-reboot-candidate",StringComparison.Ordinal) ||
+            !recoveryPrepareCheck.Script.Contains("--proposal-sha="+rebootPlan.Proposal,StringComparison.Ordinal))return false;
+        string childSha=new('3',64),finalSha=new('4',64);
+        using var rebootDoc=JsonDocument.Parse(rebootJson);
+        var childReview=JsonSerializer.Deserialize<Dictionary<string,object>>(
+            rebootDoc.RootElement.GetProperty("reboot_review").GetRawText())!;
+        childReview["state"]="recovery_prepared_verified";
+        childReview["recovery_journal"]=childSha;
+        childReview["completed"]=7;
+        childReview["original_journal_unchanged"]=true;
+        var recoveryReviewCheck=BuildRebootReview(nonce,true);
+        string recoveryReviewJson=JsonSerializer.Serialize(new {schema=1,nonce,manifest_sha256=recoveryReviewCheck.ManifestSha,
+            recovery_prepared_review=childReview});
+        var childPlan=ParseRebootReview(recoveryReviewJson,nonce,recoveryReviewCheck,true);
+        if(childPlan.RecoveryJournal!=childSha || !childPlan.SameReview(rebootPlan) ||
+            childPlan.SameReview(rebootPlan with {CurrentBoot=oldBoot}) ||
+            !recoveryReviewCheck.Script.Contains("--review-prepared-recovery",StringComparison.Ordinal))return false;
+        foreach(string bad in new[]{recoveryReviewJson.Replace("\"completed\":7","\"completed\":6"),
+            recoveryReviewJson.Replace("\"original_journal_unchanged\":true","\"original_journal_unchanged\":false"),
+            recoveryReviewJson.Replace("\"recovery_journal\":\""+childSha+"\"","\"recovery_journal\":\""+rebootPlan.InstallJournal+"\"")})
+        {
+            try{ParseRebootReview(bad,nonce,recoveryReviewCheck,true);return false;}catch(InvalidDataException){}
+        }
+        var recoveryReceipt=new Dictionary<string,object>{
+            ["version"]=1,["nonce"]=nonce,["state"]="recovery_prepared",["maintenance"]=rebootPlan.Maintenance,
+            ["install_approval"]=rebootPlan.InstallApproval,["install_journal"]=rebootPlan.InstallJournal,
+            ["target_review"]=rebootPlan.TargetReview,["proposal"]=rebootPlan.Proposal,["reverse_plan"]=rebootPlan.ReversePlan,
+            ["current_boot"]=rebootPlan.CurrentBoot,["recovery_journal"]=childSha,["completed"]=7,
+            ["original_journal_unchanged"]=true,["journal_written"]=true,["changes_applied"]=false,
+            ["future_device_dac_verified"]=false,["kernel_exclusion_proven"]=false,["production_ready"]=false,
+            ["automatic_retry"]=false,["rollback_supported"]=false};
+        string prepareRecoveryJson=JsonSerializer.Serialize(new {schema=1,nonce,manifest_sha256=recoveryPrepareCheck.ManifestSha,
+            recovery_prepare=recoveryReceipt});
+        if(ParseRecovery(prepareRecoveryJson,nonce,recoveryPrepareCheck,rebootPlan,false)!=childSha)return false;
+        var recoveryExecuteCheck=BuildRecovery(nonce,childPlan,true);
+        if(!recoveryExecuteCheck.Script.Contains("--execute-reboot-candidate",StringComparison.Ordinal) ||
+            !recoveryExecuteCheck.Script.Contains("--initial-recovery-sha="+childSha,StringComparison.Ordinal))return false;
+        recoveryReceipt.Remove("rollback_supported");
+        recoveryReceipt["state"]="recovery_rolled_back";
+        recoveryReceipt["initial_recovery_journal"]=childSha;
+        recoveryReceipt["recovery_journal"]=finalSha;
+        recoveryReceipt["completed"]=0;
+        recoveryReceipt["changes_applied"]=true;
+        recoveryReceipt["cloud_delivery_verified"]=false;
+        recoveryReceipt["physical_tpm_verified"]=false;
+        string executeRecoveryJson=JsonSerializer.Serialize(new {schema=1,nonce,manifest_sha256=recoveryExecuteCheck.ManifestSha,
+            recovery_execute=recoveryReceipt});
+        if(ParseRecovery(executeRecoveryJson,nonce,recoveryExecuteCheck,childPlan,true)!=finalSha)return false;
+        foreach(string bad in new[]{executeRecoveryJson.Replace("\"completed\":0","\"completed\":1"),
+            executeRecoveryJson.Replace("\"automatic_retry\":false","\"automatic_retry\":true"),
+            executeRecoveryJson.Replace("\"initial_recovery_journal\":\""+childSha+"\"","\"initial_recovery_journal\":\""+finalSha+"\""),
+            executeRecoveryJson.Replace("\"recovery_journal\":\""+finalSha+"\"","\"recovery_journal\":\""+childSha+"\"")})
+        {
+            try{ParseRecovery(bad,nonce,recoveryExecuteCheck,childPlan,true);return false;}catch(InvalidDataException){}
+        }
+        try{BuildRecovery(nonce,rebootPlan,true);return false;}catch(InvalidDataException){}
+        try{BuildRecovery(nonce,childPlan,false);return false;}catch(InvalidDataException){}
+        try{BuildRecovery(nonce,childPlan with {Proposal="invalid;echo injected"},true);return false;}catch(InvalidDataException){}
         return true;
     }
 }

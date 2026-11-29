@@ -514,5 +514,29 @@ class RebootReviewTests(unittest.TestCase):
                 self.assertEqual(cursor.read(), state)
 
 
+    def test_managed_execution_pins_initial_cursor_and_never_resumes(self):
+        import m365_tpm_broker_recovery_journal as J
+        import m365_tpm_broker_recovery_executor as E
+        with self.journal.exclusive():
+            self.installed()
+            report, backend, values, before = self.executor_fixture()
+            with J.open_recovery(self.journal, self.approved, report["digest"], self.boot) as r:
+                initial = T.digest(r.read()[1])
+            def execute(expected):
+                return E.execute(self.journal, self.approved, report["digest"], E.EXECUTE,
+                                 self.boot, self.recovery_report, backend, expected_initial=expected)
+            with self.assertRaisesRegex(T.Refused, "initial_cursor_changed"):
+                execute("0"*64)
+            backend.mutate.assert_not_called()
+            result = execute(initial)
+            self.assertEqual(result["completed"], 0)
+            self.assertTrue(result["progressed"])
+            self.assertEqual(values, before)
+            backend.mutate.reset_mock()
+            with self.assertRaisesRegex(T.Refused, "initial_cursor_changed"):
+                execute(initial)
+            backend.mutate.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

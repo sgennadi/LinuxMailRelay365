@@ -82,7 +82,7 @@ class NativeBrokerInstallContractTests(unittest.TestCase):
         fixture = (ROOT / "tests/rocky_vm_primary_broker_recovery.py").read_text()
         install = (ROOT / "tests/rocky_vm_primary_broker_install.py").read_text()
         self.assertIn("LMR365_KVM_TPM_BROKER_RECOVERY_ACCEPTANCE: " +
-                      "${{ github.ref_name == 'feature/primary-tpm-broker-reboot-native-acceptance' }}", workflow)
+                      "${{ github.ref_name == 'feature/primary-tpm-broker-reboot-native-acceptance' || github.ref_name == 'feature/primary-tpm-broker-recovery-prepared-review' }}", workflow)
         self.assertIn('test "$third_boot" != "$second_boot"', shell)
         self.assertIn('test "$third_boot" != "$old_boot"', shell)
         self.assertIn('recovery_fixture.baseline_rule(F, C, D, before_device)', install)
@@ -133,6 +133,38 @@ class NativeBrokerInstallContractTests(unittest.TestCase):
             full="LMR365_BROKER_MANAGED_"+marker
             self.assertIn(full,fixture)
             self.assertIn("'" + full + "'",shell)
+
+
+    def test_managed_recovery_requires_actual_package_commands_and_three_boots(self):
+        workflow = (ROOT / ".github/workflows/rocky-enforcing-vm.yml").read_text()
+        shell = (ROOT / "tests/rocky_vm_boot_enforcing.sh").read_text()
+        recovery = (ROOT / "tests/rocky_vm_primary_broker_recovery.py").read_text()
+        install = (ROOT / "tests/rocky_vm_primary_broker_install.py").read_text()
+        boot = (ROOT / "tests/rocky_vm_primary_broker_reboot.py").read_text()
+        self.assertIn("LMR365_KVM_TPM_BROKER_MANAGED_INSTALL_ACCEPTANCE: " +
+                      "${{ github.ref_name == 'feature/primary-tpm-broker-recovery-prepared-review' }}",
+                      workflow)
+        self.assertIn("Boot.prepare_directory()", install)
+        self.assertIn("proof_fd=proof_fd", install)
+        self.assertIn("return I.ROOT", boot)
+        self.assertIn("C.files.open_trusted_directory(Boot.journal_root())", recovery)
+        managed = recovery.split("def run_managed():", 1)[1].split("def verify_third():", 1)[0]
+        for name in ("reboot_review", "recovery_prepare", "recovery_prepared_review", "recovery_execute"):
+            self.assertIn("P." + name + "(", managed)
+        self.assertIn("P.verify(package_fd, expected)", managed)
+        self.assertIn('cursor["revision"] == 0', managed)
+        self.assertIn("I.execute_reboot(*args", managed)
+        self.assertIn("managed_proof(C, F, I, journal, proof_fd)", managed)
+        self.assertNotIn("N.execute_native(", managed)
+        for marker in ("RECOVERY_PREPARED_REVIEW=verified", "RECOVERY_REPEAT=refused",
+                       "RECOVERY_WRONG_DIGEST=refused"):
+            full = "LMR365_BROKER_MANAGED_" + marker
+            self.assertIn(full, managed)
+            self.assertIn("'" + full + "'", shell)
+        self.assertIn("LMR365_BROKER_MANAGED_REBOOT=installed_fixed_package", install)
+        self.assertIn("'LMR365_BROKER_MANAGED_REBOOT=installed_fixed_package'", shell)
+        self.assertIn('test "$third_boot" != "$second_boot"', shell)
+        self.assertIn('test "$third_boot" != "$old_boot"', shell)
 
 
 if __name__ == "__main__":

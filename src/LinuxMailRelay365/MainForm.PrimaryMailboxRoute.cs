@@ -230,30 +230,72 @@ internal sealed partial class MainForm
             WriteLine("Experimental TPM Broker same-boot rollback verified by native transaction.");
             return receipt;
         }
-        async Task<string> ReviewReboot()
+        async Task<PrimaryTpmBrokerRebootPlan> ReviewReboot(bool prepared)
         {
             Guard();
             var current=await Discover();
-            if(PrimaryTpmBrokerWizardPlan.Recommend(current)!=PrimaryTpmBrokerWizardPath.ReviewPostRebootRollback)
-                throw new InvalidOperationException("Fresh inventory does not show an unrecovered installation after reboot.");
+            if(!(prepared?PrimaryTpmBrokerWizardPlan.CanReviewPreparedRecovery(current):
+                PrimaryTpmBrokerWizardPlan.CanPrepareRecovery(current)))
+                throw new InvalidOperationException("Fresh inventory does not permit the requested recovery review.");
             Guard();
             string nonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
-            var expected=PrimaryTpmBrokerPackageClient.BuildRebootReview(nonce);
+            var expected=PrimaryTpmBrokerPackageClient.BuildRebootReview(nonce,prepared);
             var result=endpoint.Username=="root"
                 ? await SshRemote.ExecuteAsync(endpoint,"bash -s",expected.Script,TimeSpan.FromMinutes(7))
                 : await SshRemote.RunRootScriptAsync(endpoint,expected.Script,TimeSpan.FromMinutes(7));
             Guard();
-            if(result.ExitCode!=0)throw new InvalidDataException("New-boot rollback review not verified.");
-            string report=PrimaryTpmBrokerPackageClient.DescribeRebootReview(result.StdOut,nonce,expected);
-            WriteLine("New-boot TPM Broker rollback review verified; no journal or system changes requested.");
+            if(result.ExitCode!=0)throw new InvalidDataException("Reboot recovery review not verified.");
+            var report=PrimaryTpmBrokerPackageClient.ParseRebootReview(result.StdOut,nonce,expected,prepared);
+            WriteLine("TPM Broker reboot recovery review verified; no journal or system changes requested.");
             return report;
+        }
+        async Task<PrimaryTpmBrokerRebootPlan> PrepareRecovery(PrimaryTpmBrokerRebootPlan reviewed)
+        {
+            Guard();
+            var fresh=await ReviewReboot(false);
+            if(!fresh.SameReview(reviewed) || reviewed.RecoveryJournal is not null)
+                throw new InvalidOperationException("Recovery proposal changed before Prepare.");
+            Guard();
+            string nonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+            var expected=PrimaryTpmBrokerPackageClient.BuildRecovery(nonce,fresh,false);
+            var result=endpoint.Username=="root"
+                ? await SshRemote.ExecuteAsync(endpoint,"bash -s",expected.Script,TimeSpan.FromMinutes(22))
+                : await SshRemote.RunRootScriptAsync(endpoint,expected.Script,TimeSpan.FromMinutes(22));
+            Guard();
+            if(result.ExitCode!=0)throw new InvalidDataException("Recovery Prepare refused or outcome unknown; inspect journal.");
+            string journal=PrimaryTpmBrokerPackageClient.ParseRecovery(result.StdOut,nonce,expected,fresh,false);
+            var saved=await ReviewReboot(true);
+            Guard();
+            if(!saved.SameReview(fresh) || saved.RecoveryJournal!=journal)
+                throw new InvalidDataException("Prepared recovery journal not independently verified.");
+            WriteLine("TPM Broker recovery journal independently verified; no rollback requested.");
+            return saved;
+        }
+        async Task<string> ExecuteRecovery(PrimaryTpmBrokerRebootPlan reviewed)
+        {
+            Guard();
+            var fresh=await ReviewReboot(true);
+            if(!fresh.SameReview(reviewed) || fresh.RecoveryJournal is null ||
+                fresh.RecoveryJournal!=reviewed.RecoveryJournal)
+                throw new InvalidOperationException("Prepared recovery journal changed before Execute.");
+            Guard();
+            string nonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+            var expected=PrimaryTpmBrokerPackageClient.BuildRecovery(nonce,fresh,true);
+            var result=endpoint.Username=="root"
+                ? await SshRemote.ExecuteAsync(endpoint,"bash -s",expected.Script,TimeSpan.FromMinutes(37))
+                : await SshRemote.RunRootScriptAsync(endpoint,expected.Script,TimeSpan.FromMinutes(37));
+            Guard();
+            if(result.ExitCode!=0)throw new InvalidDataException("Recovery Execute refused or outcome unknown; inspect journal, do not retry.");
+            string journal=PrimaryTpmBrokerPackageClient.ParseRecovery(result.StdOut,nonce,expected,fresh,true);
+            WriteLine("Experimental TPM Broker reboot rollback verified by native transaction; no Postfix start or mail delivery requested.");
+            return journal;
         }
         var area=Screen.FromControl(this).WorkingArea.Size;
         using var dialog=new PrimaryTpmBrokerWizardDialog(
             endpoint.Username+"@"+endpoint.Host+":"+endpoint.Port,
             PreferredDialogSize(area,DeviceDpi,760,600),
             PreferredDialogSize(area,DeviceDpi,440,360),
-            Discover,CheckPackage,StagePackage,ReviewMaintenance,ReviewAccountIds,ReviewPrepared,PrepareCandidate,ApplyCandidate,ReviewInstalled,RollbackCandidate,ReviewReboot,Guard,(ru,en,he)=>T(ru,en,he));
+            Discover,CheckPackage,StagePackage,ReviewMaintenance,ReviewAccountIds,ReviewPrepared,PrepareCandidate,ApplyCandidate,ReviewInstalled,RollbackCandidate,ReviewReboot,PrepareRecovery,ExecuteRecovery,Guard,(ru,en,he)=>T(ru,en,he));
         dialog.ShowDialog(this);
         return Task.CompletedTask;
     }

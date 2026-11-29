@@ -455,5 +455,78 @@ class CandidatePackageTests(unittest.TestCase):
             self.assertEqual(invoke.call_count,before+1)
 
 
+    def test_prepared_recovery_review_requires_initial_cursor_and_no_writes(self):
+        nonce,expected="a"*64,"b"*64
+        receipt={"version":1,"nonce":nonce,"state":"recovery_prepared_verified",
+                 "maintenance":"a"*64,"install_approval":"b"*64,"install_journal":"c"*64,
+                 "target_review":"d"*64,"proposal":"e"*64,"reverse_plan":"f"*64,
+                 "previous_boot":"11111111-1111-4111-8111-111111111111",
+                 "current_boot":"22222222-2222-4222-8222-222222222222",
+                 "current_device":"1"*64,"target_device":"2"*64,"current_gid":850,
+                 "current_mode":432,"target_gid":0,"target_mode":384,
+                 "rollback_order":list(reversed(V.PLAN_STAGES)),
+                 "operator_exclusion_required":True,"journal_written":False,
+                 "changes_applied":False,"rollback_supported":False,
+                 "future_device_dac_verified":False,"udev_rule_semantics_verified":False,
+                 "kernel_exclusion_proven":False,"production_ready":False,
+                 "recovery_journal":"3"*64,"completed":7,"original_journal_unchanged":True}
+        with patch.object(V,"invoke_readonly",return_value=receipt) as invoke:
+            self.assertEqual(V.recovery_prepared_review(1,expected,nonce)["recovery_prepared_review"],receipt)
+            self.assertEqual(invoke.call_args[0][:4],(1,expected,nonce,"recovery"))
+            for key,bad in (("completed",6),("completed",True),
+                            ("original_journal_unchanged",False),
+                            ("recovery_journal",receipt["install_journal"]),
+                            ("journal_written",True),("changes_applied",True),
+                            ("rollback_supported",True)):
+                old=receipt[key]
+                receipt[key]=bad
+                with self.assertRaises(ValueError):
+                    V.recovery_prepared_review(1,expected,nonce)
+                receipt[key]=old
+            with self.assertRaises(ValueError):
+                V.reboot_review(1,expected,nonce)
+
+
+    def test_recovery_execute_binds_prepared_receipt_and_never_retries(self):
+        nonce,expected="a"*64,"b"*64
+        fresh={"maintenance":"a"*64,"install_approval":"b"*64,"install_journal":"c"*64,
+               "target_review":"d"*64,"proposal":"e"*64,"reverse_plan":"f"*64,
+               "current_boot":"22222222-2222-4222-8222-222222222222","recovery_journal":"1"*64}
+        receipt=dict(fresh,version=1,nonce=nonce,state="recovery_rolled_back",
+            initial_recovery_journal=fresh["recovery_journal"],recovery_journal="2"*64,
+            completed=0,original_journal_unchanged=True,journal_written=True,changes_applied=True,
+            future_device_dac_verified=False,kernel_exclusion_proven=False,
+            production_ready=False,cloud_delivery_verified=False,physical_tpm_verified=False,
+            automatic_retry=False)
+        with patch.object(V,"recovery_prepared_review",return_value={"recovery_prepared_review":fresh}), \
+             patch.object(V,"invoke_verified",return_value=receipt) as invoke:
+            def execute(initial=fresh["recovery_journal"],confirmation=V.RECOVERY_EXECUTE_CONFIRM):
+                return V.recovery_execute(1,expected,nonce,fresh["maintenance"],
+                    fresh["install_approval"],fresh["install_journal"],fresh["target_review"],
+                    fresh["proposal"],initial,confirmation,V.MAINTENANCE_CONFIRM)
+            self.assertEqual(execute()["recovery_execute"],receipt)
+            self.assertEqual(invoke.call_args[0][3],"--experimental-recovery-execute-json")
+            invoke.reset_mock()
+            with self.assertRaisesRegex(ValueError,"review_changed"):
+                execute(initial="0"*64)
+            with self.assertRaisesRegex(ValueError,"confirmation"):
+                execute(confirmation=V.RECOVERY_PREPARE_CONFIRM)
+            invoke.assert_not_called()
+            for field,bad in (("completed",1),("completed",False),("journal_written",False),
+                              ("changes_applied",False),("original_journal_unchanged",False),
+                              ("automatic_retry",True),("future_device_dac_verified",True),
+                              ("recovery_journal",fresh["recovery_journal"])):
+                old=receipt[field]
+                receipt[field]=bad
+                with self.assertRaisesRegex(ValueError,"execute_receipt"):
+                    execute()
+                receipt[field]=old
+            invoke.side_effect=OSError("lost response")
+            before=invoke.call_count
+            with self.assertRaises(OSError):
+                execute()
+            self.assertEqual(invoke.call_count,before+1)
+
+
 if __name__=="__main__":
     unittest.main()
