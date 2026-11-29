@@ -16,7 +16,8 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         Func<bool,Task<PrimaryTpmBrokerRebootPlan>> reviewReboot,
         Func<PrimaryTpmBrokerRebootPlan,Task<PrimaryTpmBrokerRebootPlan>> prepareRecovery,
         Func<PrimaryTpmBrokerRebootPlan,Task<string>> executeRecovery, Action guard,
-        Func<string,string,string,string> tr, Func<IWin32Window,bool>? updatePackage=null)
+        Func<string,string,string,string> tr, Func<IWin32Window,bool>? updatePackage=null,
+        Func<Task<string>>? reviewInterruptedNewBoot=null)
     {
         Text=tr("TPM Broker | Мастер установки и восстановления",
             "TPM Broker | Install / Recovery wizard","TPM Broker | אשף התקנה ושחזור");
@@ -53,13 +54,14 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         var installed=UiTheme.Action(tr("Проверить установленный Broker","Review installed Broker","בדיקת Broker מותקן"));
         var rollback=UiTheme.Action(tr("Откат (Preview)","Rollback (Preview)","שחזור (ניסיוני)"));
         var reboot=UiTheme.Action(tr("План после перезагрузки","Review after reboot","סקירה לאחר אתחול"));
+        var interrupted=UiTheme.Action(tr("Проверить прерванную установку","Review interrupted install","בדיקת התקנה שנקטעה"));
         var recoveryPrepare=UiTheme.Action(tr("Подготовить восстановление","Prepare recovery","הכנת שחזור"));
         var recoveryExecute=UiTheme.Action(tr("Выполнить восстановление","Execute recovery","ביצוע שחזור"));
         var back=UiTheme.Action(tr("Назад","Back","חזרה"));
         var next=UiTheme.Action(tr("Далее","Next","הבא"),true);
         var copy=UiTheme.Action(tr("Копировать отчёт","Copy report","העתקת דוח"));
         var close=UiTheme.Action(tr("Закрыть","Close","סגירה"));
-        bar.Controls.AddRange([refresh,package,update,stage,maintenance,idsLabel,ids,prepare,prepared,apply,installed,rollback,reboot,recoveryPrepare,recoveryExecute,back,next,copy,close]);
+        bar.Controls.AddRange([refresh,package,update,stage,maintenance,idsLabel,ids,prepare,prepared,apply,installed,rollback,reboot,interrupted,recoveryPrepare,recoveryExecute,back,next,copy,close]);
         layout.Controls.Add(heading,0,0);layout.Controls.Add(endpoint,0,1);
         layout.Controls.Add(status,0,2);layout.Controls.Add(body,0,3);layout.Controls.Add(bar,0,4);
         Controls.Add(layout);
@@ -223,7 +225,11 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
             recoveryExecute.Visible=page==2 && savedRecovery;
             recoveryExecute.Enabled=recoveryExecute.Visible && !busy && !recoveryUnknown && packageVerified &&
                 recoveryPlan is {RecoveryJournal:not null};
-            if(newRecovery || savedRecovery)stage.Visible=maintenance.Visible=false;
+            bool interruptedReview=reviewInterruptedNewBoot is not null && evidence is { } interruptedEvidence &&
+                PrimaryTpmBrokerWizardPlan.CanReviewInterruptedNewBoot(interruptedEvidence);
+            interrupted.Visible=page>=1 && interruptedReview;
+            interrupted.Enabled=interrupted.Visible && !busy && packageVerified;
+            if(newRecovery || savedRecovery || interruptedReview)stage.Visible=maintenance.Visible=false;
             back.Enabled=!busy && page>0;
             next.Enabled=!busy && evidence is not null && page<2;
             copy.Enabled=!busy && evidence is not null && page==2;
@@ -547,6 +553,29 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
                 maintenanceReport=tr("План восстановления не подтверждён. Не использовать старое разрешение.",
                     "Recovery plan not verified. Do not reuse an earlier approval.",
                     "תכנית השחזור לא אומתה. אין להשתמש באישור קודם.");
+                CheckContext();
+            }
+            finally {busy=false;if(!IsDisposed)Render();}
+        };
+        interrupted.Click+=async (_,_)=>{
+            if(busy || !packageVerified || reviewInterruptedNewBoot is null ||
+                evidence is not { } i || !PrimaryTpmBrokerWizardPlan.CanReviewInterruptedNewBoot(i) ||
+                !CheckContext())return;
+            maintenanceReport=null;installedPlan=null;preparedPlan=null;recoveryPlan=null;busy=true;Render();
+            try
+            {
+                guard();
+                var report=await reviewInterruptedNewBoot();
+                guard();
+                maintenanceReport=DateTimeOffset.UtcNow.ToString("u")+NL+report;
+                page=2;
+            }
+            catch
+            {
+                InvalidateReports();
+                maintenanceReport=tr("Проверка прерванной установки не подтверждена. Изменения недоступны.",
+                    "Interrupted installation review not verified. Changes are unavailable.",
+                    "בדיקת ההתקנה שנקטעה לא אומתה. שינויים אינם זמינים.");
                 CheckContext();
             }
             finally {busy=false;if(!IsDisposed)Render();}
