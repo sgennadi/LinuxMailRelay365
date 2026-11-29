@@ -104,10 +104,14 @@ def suggest_install_ids():
 
 class PreparedReader:
     """Existing journal only, shared nonblocking lock; never create a file."""
-    def __init__(self, fd, handle, owner, group, parent_check, installed=False):
+    def __init__(self, fd, handle, owner, group, parent_check, installed=False,
+                 recovery=False, child=False):
         self.fd, self.handle, self.owner, self.group = fd, handle, owner, group
         self.parent_check = parent_check
         self.installed = installed
+        need(not (recovery and child) and (not recovery or installed) and
+             (not child or installed), "broker_prepared_reader_scope")
+        self.recovery, self.child = recovery, child
         self.anchor = C.files.directory_id(fd, owner, group, 0o700)
         info = os.fstat(handle)
         T.checked_private(info, owner)
@@ -125,6 +129,10 @@ class PreparedReader:
         artifacts = {T.LOCK, C.REVIEW, C.POLICY_PACKAGE, BINDING}
         if self.installed:
             artifacts.add(T.STATE)
+        if self.recovery:
+            artifacts.add(J.DIRECTORY)
+        if self.child:
+            artifacts = {T.LOCK, T.STATE, J.PROPOSAL}
         need(set(os.listdir(self.fd)) == artifacts, "broker_prepared_artifacts_unverified")
 
 
@@ -140,7 +148,8 @@ class PreparedReader:
 
 
 @contextmanager
-def read_prepared(fd, parent_check, owner=0, group=0, installed=False):
+def read_prepared(fd, parent_check, owner=0, group=0, installed=False,
+                  recovery=False, child=False):
     C.files.directory_id(fd, owner, group, 0o700)
     handle = os.open(T.LOCK, C.files.READ_FLAGS, dir_fd=fd)
     try:
@@ -148,7 +157,8 @@ def read_prepared(fd, parent_check, owner=0, group=0, installed=False):
             fcntl.flock(handle, fcntl.LOCK_SH | fcntl.LOCK_NB)
         except BlockingIOError:
             raise T.Refused("broker_prepared_journal_busy") from None
-        reader = PreparedReader(fd, handle, owner, group, parent_check, installed)
+        reader = PreparedReader(fd, handle, owner, group, parent_check, installed,
+                                recovery, child)
         yield reader
         reader.check()
     finally:
@@ -246,8 +256,8 @@ def inspect_record(record, inspector, sampler, installed=False):
     return result
 
 
-def inspect_prepared(installed=False, reboot=False):
-    need(not reboot or installed, "broker_reboot_installed_journal_required")
+def inspect_prepared(installed=False, reboot=False, recovery=False):
+    need((not recovery or (reboot and installed)) and (not reboot or installed), "broker_reboot_installed_journal_required")
     need(os.geteuid() == os.getegid() == 0, "broker_installer_root_required")
     inspector = C.load_preview()
     with C.files.open_trusted_directory(ROOT.parent) as parent:
@@ -259,7 +269,11 @@ def inspect_prepared(installed=False, reboot=False):
                 need(C.files.directory_id(fd, 0, 0, 0o700) == anchor and
                      (info.st_dev, info.st_ino) == anchor[:2],
                      "broker_prepared_journal_changed")
-            with read_prepared(fd, check, installed=installed) as record:
+            with read_prepared(fd, check, installed=installed, recovery=recovery) as record:
+                if recovery:
+                    with read_recovery_child(record) as child:
+                        return inspect_recovery_record(record, child, inspector,
+                                                       lambda: M.native_review(inspector))
                 if reboot:
                     return inspect_reboot_record(record, inspector, lambda: M.native_review(inspector))
                 return inspect_record(record, inspector, lambda: M.native_review(inspector), installed)
@@ -267,7 +281,7 @@ def inspect_prepared(installed=False, reboot=False):
             os.close(fd)
 
 
-def inspect_reboot_record(record, inspector, sampler):
+def inspect_reboot_record(record, inspector, sampler, recovery_prepared=False):
     """Read-only new-boot proposal. The historical installation stays immutable."""
     record.check()
     raw = C.files.read_regular(record.fd, BINDING, record.owner, os.getegid(),
@@ -284,7 +298,8 @@ def inspect_reboot_record(record, inspector, sampler):
     original = J.R.original(record, approval)
     review, pp, state = original
     current = J.B.boot_id(inspector.platform())
-    need(current != review["boot"] and not C.files.exists(record.fd, J.DIRECTORY),
+    need(type(recovery_prepared) is bool and current != review["boot"] and
+         C.files.exists(record.fd, J.DIRECTORY) == recovery_prepared,
          "broker_reboot_new_review_required")
     before = sampler()
     need(T.sha(before["digest"]) and before["kernel_exclusion_proven"] is False and
@@ -295,7 +310,7 @@ def inspect_reboot_record(record, inspector, sampler):
         record.check()
         need(stage is None and direction is None, "broker_reboot_review_mutation_refused")
         need(inspector.platform() == current and
-             not C.files.exists(record.fd, J.DIRECTORY),
+             C.files.exists(record.fd, J.DIRECTORY) == recovery_prepared,
              "broker_reboot_review_changed")
         inspector.postfix_evidence()
         verify_binding(record, raw)
@@ -330,6 +345,75 @@ def inspect_reboot_record(record, inspector, sampler):
 
 def inspect_reboot():
     return inspect_prepared(installed=True, reboot=True)
+
+
+@contextmanager
+def read_recovery_child(record):
+    """Existing child only; no lock, directory, or cursor creation."""
+    record.check()
+    fd = os.open(J.DIRECTORY, C.files.DIR_FLAGS, dir_fd=record.fd)
+    try:
+        anchor = C.files.directory_id(fd, record.owner, record.group, 0o700)
+        need(anchor[:2] != record.anchor[:2], "broker_recovery_child_alias")
+
+        def check():
+            record.check()
+            info = os.stat(J.DIRECTORY, dir_fd=record.fd, follow_symlinks=False)
+            need(C.files.directory_id(fd, record.owner, record.group, 0o700) == anchor and
+                 (info.st_dev, info.st_ino) == anchor[:2],
+                 "broker_recovery_child_changed")
+
+        with read_prepared(fd, check, record.owner, record.group,
+                           installed=True, child=True) as child:
+            yield child
+    finally:
+        os.close(fd)
+
+
+def require_recovery_initial(record, child, inspector):
+    """Validate the saved proposal and untouched reverse cursor at this boot."""
+    record.check()
+    child.check()
+    raw = C.files.read_regular(child.fd, J.PROPOSAL, child.owner, child.group,
+                               0o600, J.MAX_PROPOSAL)
+    saved = json.loads(raw.decode("ascii"), object_pairs_hook=T.unique)
+    need(type(saved) is dict and set(saved) == {"proposal", "digest"} and
+         raw == T.canonical(saved) and T.sha(saved["digest"]),
+         "broker_recovery_saved_proposal_unverified")
+    state = record.read()
+    need(state is not None, "broker_recovery_original_missing")
+    approved = state["approval"]
+    plan = J.validate(saved, record, approved, saved["digest"], inspector.platform())
+    cursor = child.read()
+    expected = {"schema": 1, "id": plan["binding"]["id"], "plan": plan["plan"],
+                "approval": T.digest(plan["plan"]), "phase": "rollback",
+                "completed": len(T.STAGES), "pending": None, "revision": 0}
+    need(cursor == expected, "broker_recovery_initial_cursor_required")
+    child.check()
+    record.check()
+    return saved, cursor
+
+
+def inspect_recovery_record(record, child, inspector, sampler):
+    """Independently re-observe prepared recovery without approving Execute."""
+    initial = require_recovery_initial(record, child, inspector)
+    saved, cursor = initial
+    original = record.read()
+    fresh = inspect_reboot_record(record, inspector, sampler, recovery_prepared=True)
+    need(fresh["proposal"] == saved["digest"] and
+         fresh["reverse_plan"] == cursor["approval"] and
+         fresh["target_review"] == saved["proposal"]["binding"]["target_review"] and
+         fresh["install_journal"] == T.digest(original) and
+         fresh["current_boot"] == saved["proposal"]["binding"]["current_boot"] and
+         require_recovery_initial(record, child, inspector) == initial and
+         record.read() == original, "broker_recovery_prepared_review_changed")
+    return dict(fresh, state="recovery_prepared_verified",
+                recovery_journal=T.digest(cursor), completed=len(T.STAGES),
+                original_journal_unchanged=True)
+
+
+def inspect_recovery():
+    return inspect_prepared(installed=True, reboot=True, recovery=True)
 
 
 def prepare_reboot(maintenance, install_approval, install_journal, target, proposal,
