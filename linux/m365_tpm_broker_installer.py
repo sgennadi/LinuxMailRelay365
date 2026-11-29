@@ -351,19 +351,20 @@ def inspect_reboot():
 def read_recovery_child(record):
     """Existing child only; no lock, directory, or cursor creation."""
     record.check()
+    group = getattr(record, "group", os.getegid())
     fd = os.open(J.DIRECTORY, C.files.DIR_FLAGS, dir_fd=record.fd)
     try:
-        anchor = C.files.directory_id(fd, record.owner, record.group, 0o700)
+        anchor = C.files.directory_id(fd, record.owner, group, 0o700)
         need(anchor[:2] != record.anchor[:2], "broker_recovery_child_alias")
 
         def check():
             record.check()
             info = os.stat(J.DIRECTORY, dir_fd=record.fd, follow_symlinks=False)
-            need(C.files.directory_id(fd, record.owner, record.group, 0o700) == anchor and
+            need(C.files.directory_id(fd, record.owner, group, 0o700) == anchor and
                  (info.st_dev, info.st_ino) == anchor[:2],
                  "broker_recovery_child_changed")
 
-        with read_prepared(fd, check, record.owner, record.group,
+        with read_prepared(fd, check, record.owner, group,
                            installed=True, child=True) as child:
             yield child
     finally:
@@ -477,6 +478,90 @@ def prepare_reboot(maintenance, install_approval, install_journal, target, propo
                     "journal_written":True,"changes_applied":False,"rollback_supported":False,
                     "future_device_dac_verified":False,"kernel_exclusion_proven":False,
                     "production_ready":False,"automatic_retry":False}
+
+
+def execute_reboot(maintenance, install_approval, install_journal, target, proposal,
+                   initial_journal, confirmation, maintenance_confirmation):
+    """First approved post-reboot execution only, never resume automatically.
+
+    A separate current-boot review must identify the exact prepared cursor.
+    The native reverse executor repeats the cursor check under its exclusive
+    child lock. The original lock is retained throughout the operation.
+    """
+    from m365_tpm_broker_recovery_native import execute_native
+    from m365_tpm_broker_recovery_executor import EXECUTE
+    need(all(T.sha(x) for x in (maintenance, install_approval, install_journal,
+                                target, proposal, initial_journal)) and
+         proposal != install_approval and initial_journal != install_journal and
+         confirmation == EXECUTE and maintenance_confirmation == M.CONFIRM,
+         "broker_recovery_execute_not_confirmed")
+    inspector = C.load_preview()
+    with M.native_session(maintenance, maintenance_confirmation, inspector,
+                          action="recovery_execute") as active:
+        with journal(existing_lock=True) as (record, check):
+            artifacts = {T.LOCK, T.STATE, C.REVIEW, C.POLICY_PACKAGE, BINDING, J.DIRECTORY}
+            need(set(os.listdir(record.fd)) == artifacts,
+                 "broker_recovery_execute_original_artifacts")
+            active.guard()
+            # The original Journal is already exclusively locked. Acquire
+            # only the existing child shared lock for the independent review.
+            # Its read-only descriptor is closed before native execution.
+            with read_recovery_child(record) as child:
+                fresh = inspect_recovery_record(record, child, inspector,
+                                                lambda: M.native_review(inspector))
+            keys = ("maintenance", "install_approval", "install_journal",
+                    "target_review", "proposal", "recovery_journal")
+            need(tuple(fresh[k] for k in keys) ==
+                 (maintenance, install_approval, install_journal, target, proposal,
+                  initial_journal), "broker_recovery_execute_review_changed")
+            history = J.R.original(record, install_approval)
+            raw = C.files.read_regular(record.fd, BINDING, record.owner, os.getegid(),
+                                       0o600, MAX_BINDING)
+
+            def guard(stage=None, direction=None):
+                check()
+                active.guard(stage, direction)
+                need(inspector.platform() == fresh["current_boot"] and
+                     J.R.original(record, install_approval) == history and
+                     set(os.listdir(record.fd)) == artifacts,
+                     "broker_recovery_execute_history_changed")
+                verify_binding(record, raw)
+                check()
+
+            guard()
+            result = execute_native(record, install_approval, proposal, confirmation,
+                                    guard, inspector, expected_initial=initial_journal)
+            guard()
+            need(type(result) is dict and result["state"] == "rollback_verified_current_boot" and
+                 result["proposal"] == proposal and result["plan"] == fresh["reverse_plan"] and
+                 T.sha(result["journal"]) and result["journal"] != initial_journal and
+                 result["completed"] == 0 and result["progressed"] is True and
+                 result["original_journal_unchanged"] is True and
+                 all(result[k] is False for k in ("future_device_dac_verified",
+                      "production_ready", "cloud_delivery_verified", "physical_tpm_verified")),
+                 "broker_recovery_execute_outcome_unverified")
+            with J.open_recovery(record, install_approval, proposal, inspector.platform) as child:
+                saved, cursor = child.read()
+                need(saved is not None and saved["digest"] == proposal and
+                     cursor is not None and cursor["phase"] == "rolled_back" and
+                     cursor["completed"] == 0 and cursor["pending"] is None and
+                     cursor["revision"] == 2 * len(T.STAGES) + 1 and
+                     cursor["approval"] == fresh["reverse_plan"] and
+                     T.digest(cursor) == result["journal"],
+                     "broker_recovery_execute_cursor_unverified")
+                guard()
+            guard()
+            return {"state": "recovery_rolled_back", "maintenance": maintenance,
+                    "install_approval": install_approval, "install_journal": install_journal,
+                    "target_review": target, "proposal": proposal,
+                    "reverse_plan": fresh["reverse_plan"], "current_boot": fresh["current_boot"],
+                    "initial_recovery_journal": initial_journal,
+                    "recovery_journal": result["journal"], "completed": 0,
+                    "original_journal_unchanged": True, "journal_written": True,
+                    "changes_applied": True, "future_device_dac_verified": False,
+                    "kernel_exclusion_proven": False, "production_ready": False,
+                    "cloud_delivery_verified": False, "physical_tpm_verified": False,
+                    "automatic_retry": False}
 
 
 def run(action, maintenance_sha, maintenance_confirmation, confirmation,
