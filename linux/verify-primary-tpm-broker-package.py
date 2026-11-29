@@ -9,7 +9,7 @@ Default mode is read-only. The explicit staging mode publishes only a new\nallow
 import argparse
 import base64
 import binascii
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 import ctypes
 import fcntl
 import hashlib
@@ -810,6 +810,78 @@ def migration_domains(changed):
             if set(changed) & members}
 
 
+@contextmanager
+def migration_pair(fd, previous, expected, history_fd, owner, group,
+                   parent_check, history_check, exclusive, *,
+                   reverse_origin_sha=None, relocation=None):
+    """Bind reverse retirement to both retained original journal trees.
+
+    In reverse mode previous is the currently active newer package and
+    expected is the historical target package in the newer digest slot.
+    """
+    reverse = reverse_origin_sha is not None
+    need(not reverse or sha_value(reverse_origin_sha),
+         "candidate_reverse_migration_origin_required")
+    with update_pair(fd, previous, expected, history_fd, owner, group,
+                     parent_check, history_check, reverse, exclusive,
+                     relocation=relocation) as (current, pair_check):
+        if not reverse:
+            yield current, pair_check
+            return
+        need(current["history"]["state"] != "absent" and
+             current["history"]["source_bindings_match"] is True and
+             bool(set(migration_domains(current["changed_files"])) - {"verifier"}),
+             "candidate_reverse_migration_live_history_or_scope")
+        retained = retired_name(expected, reverse_origin_sha)
+        archive = archive_name(expected, reverse_origin_sha)
+        with hold_retained_history(history_fd, retained, owner, group) as rc, \
+             hold_retained_history(history_fd, archive, owner, group) as ac:
+            old = os.open(current["exchange_slot"], DIR_FLAGS, dir_fd=fd)
+            try:
+                manifest = verified_manifest(old, expected, owner, group)
+                origin = history_snapshot(history_fd, manifest, owner, group,
+                                          journal_name=retained)
+                need(origin["digest"] == reverse_origin_sha and
+                     origin["state"] in ("rolled_back", "recovery_complete") and
+                     origin["source_bindings_match"] is True and
+                     stamp(os.stat(retained, dir_fd=history_fd, follow_symlinks=False))[:2] !=
+                     stamp(os.stat(archive, dir_fd=history_fd, follow_symlinks=False))[:2],
+                     "candidate_reverse_migration_origin_changed")
+                completed = origin["state"] == "recovery_complete"
+                source = archive_read_files(history_fd, retained, owner, group, completed)
+                old_review = json.loads(source["review.json"].decode("ascii"), object_pairs_hook=unique)
+                old_binding = json.loads(source["maintenance.json"].decode("ascii"), object_pairs_hook=unique)
+                with history_locked(history_fd, HISTORY_ROOT.name, owner, group) as (live, lc):
+                    new_review, _ = history_json(live, "review.json", owner, group, 2*1024*1024)
+                    new_binding, _ = history_json(live, "maintenance.json", owner, group, 4096)
+                    lc()
+                need(sha_value(old_review.get("identity")) and
+                     new_review.get("identity") == old_review["identity"] and
+                     new_review["id"] != old_review["id"] and
+                     new_binding["approval"] != old_binding["approval"],
+                     "candidate_reverse_migration_identity_or_approval")
+
+                def recheck():
+                    pair_check()
+                    rc()
+                    ac()
+                    need(verified_manifest(old, expected, owner, group) == manifest and
+                         history_snapshot(history_fd, manifest, owner, group, journal_name=retained) == origin and
+                         history_snapshot(history_fd, manifest, owner, group, journal_name=archive) == origin and
+                         archive_read_files(history_fd, retained, owner, group, completed) == source and
+                         archive_read_files(history_fd, archive, owner, group, completed) == source,
+                         "candidate_reverse_migration_origin_changed")
+                need(not any(n.startswith(ARCHIVE_SCRATCH) for n in os.listdir(history_fd)),
+                     "candidate_archive_interrupted_review_required")
+                evidence = dict(current, reverse_origin={"history": origin, "archive": archive,
+                    "retired_history": retained, "identity": old_review["identity"]})
+                recheck()
+                yield evidence, recheck
+                recheck()
+            finally:
+                os.close(old)
+
+
 def migration_plan(evidence):
     """Describe a cold migration, not permission to run or migrate code.
 
@@ -824,7 +896,8 @@ def migration_plan(evidence):
     need(state in ("absent", "prepared", "installed", "rolled_back",
                    "recovery_prepared", "recovery_complete"),
          "candidate_migration_unknown_history")
-    need(evidence["direction"] == "forward", "candidate_migration_forward_only")
+    reverse = evidence["direction"] == "reverse" and type(evidence.get("reverse_origin")) is dict
+    need(evidence["direction"] == "forward" or reverse, "candidate_migration_forward_only")
     steps = []
     if history["source_bindings_match"] is False:
         path = "resolve_historical_package_mismatch"
@@ -854,7 +927,13 @@ def migration_plan(evidence):
                       "approve_and_install_new_broker",
                       "verify_selinux_tpm_systemd_and_postfix",
                       "verify_reboot_and_mail_delivery_before_cutover"]
-    return {"schema": 1, "path": path, "previous_manifest_sha256": evidence["previous_manifest_sha256"],
+    if reverse:
+        steps = [step.replace("using_old_package", "using_active_package")
+                     .replace("review_old_install", "review_active_install")
+                     .replace("activate_new_package_with_separate_approval", "restore_original_package_with_separate_approval")
+                     .replace("approve_and_install_new_broker", "approve_and_reinstall_original_broker")
+                 for step in steps]
+    result = {"schema": 1, "path": path, "previous_manifest_sha256": evidence["previous_manifest_sha256"],
             "manifest_sha256": evidence["manifest_sha256"], "history": history,
             "compatibility_review_sha256": sha(canonical(evidence)),
             "changed_domains": groups, "required_steps": steps,
@@ -865,12 +944,15 @@ def migration_plan(evidence):
                 state in ("rolled_back", "recovery_complete") and history["source_bindings_match"] is True,
             "activation_supported": False,
             "native_baseline_verified": False, "production_ready": False}
+    if reverse:
+        result.update(direction="reverse", reverse_origin=evidence["reverse_origin"])
+    return result
 
 
 def review_migration(fd, previous, expected, history_fd, owner=0, group=0,
-                     parent_check=lambda: None, history_check=lambda: None):
-    with update_pair(fd, previous, expected, history_fd, owner, group,
-                     parent_check, history_check, False, False) as (evidence, recheck):
+                     parent_check=lambda: None, history_check=lambda: None, *, reverse_origin_sha=None):
+    with migration_pair(fd, previous, expected, history_fd, owner, group,
+                     parent_check, history_check, False, reverse_origin_sha=reverse_origin_sha) as (evidence, recheck):
         plan = migration_plan(evidence)
         recheck()
         return {"schema": 1, "state": "candidate_runtime_migration_reviewed",
@@ -936,7 +1018,7 @@ def archive_write_file(fd, name, content, owner, group):
 
 def archive_terminal_history(fd, previous, expected, history_fd, approved, confirmation,
                              owner=0, group=0, parent_check=lambda: None,
-                             history_check=lambda: None):
+                             history_check=lambda: None, *, reverse_origin_sha=None):
     """Durable private archive copy; never retire the live history or switch packages.
 
     This is preservation of evidence, not native rollback/baseline proof.
@@ -945,8 +1027,8 @@ def archive_terminal_history(fd, previous, expected, history_fd, approved, confi
     """
     need(sha_value(approved) and confirmation == ARCHIVE_CONFIRM,
          "candidate_archive_confirmation")
-    with update_pair(fd, previous, expected, history_fd, owner, group,
-                     parent_check, history_check, False, True) as (evidence, recheck):
+    with migration_pair(fd, previous, expected, history_fd, owner, group,
+                     parent_check, history_check, True, reverse_origin_sha=reverse_origin_sha) as (evidence, recheck):
         plan = migration_plan(evidence)
         need(sha(canonical(plan)) == approved, "candidate_archive_plan_changed")
         history = plan["history"]
@@ -1230,11 +1312,11 @@ def invoke_restored_probe(active, previous, nonce, label, runner=subprocess.run,
 
 def review_restored_baseline(fd, previous, expected, history_fd, nonce, approved,
                              owner=0, group=0, parent_check=lambda: None,
-                             history_check=lambda: None, probe=invoke_restored_probe):
+                             history_check=lambda: None, probe=invoke_restored_probe, *, reverse_origin_sha=None):
     """Read-only prerequisite for retirement; no journal is moved or edited."""
     need(sha_value(nonce) and sha_value(approved), "candidate_retirement_plan_required")
-    with update_pair(fd, previous, expected, history_fd, owner, group,
-                     parent_check, history_check, False, False) as (evidence, recheck):
+    with migration_pair(fd, previous, expected, history_fd, owner, group,
+                     parent_check, history_check, False, reverse_origin_sha=reverse_origin_sha) as (evidence, recheck):
         return restored_baseline_locked(fd, previous, expected, history_fd, nonce, approved,
                                         owner, group, evidence, recheck, probe)
 
@@ -1331,7 +1413,7 @@ def retired_name(previous, history):
 def retire_terminal_history(fd, previous, expected, history_fd, nonce, approved,
                             baseline_approval, confirmation, exclusion,
                             owner=0, group=0, parent_check=lambda: None,
-                            history_check=lambda: None, probe=invoke_restored_probe):
+                            history_check=lambda: None, probe=invoke_restored_probe, *, reverse_origin_sha=None):
     """Move the exact terminal journal to a distinct private retained sibling.
 
     The archive copy remains independent; the original inode is retained,
@@ -1344,8 +1426,8 @@ def retire_terminal_history(fd, previous, expected, history_fd, nonce, approved,
          confirmation == RETIRE_CONFIRM and exclusion == RETIRE_EXCLUSION,
          "candidate_retirement_confirmation")
     relocation = {"name": HISTORY_ROOT.name, "stamp": None}
-    with update_pair(fd, previous, expected, history_fd, owner, group,
-                     parent_check, history_check, False, True,
+    with migration_pair(fd, previous, expected, history_fd, owner, group,
+                     parent_check, history_check, True, reverse_origin_sha=reverse_origin_sha,
                      relocation=relocation) as (evidence, recheck):
         fresh = restored_baseline_locked(fd, previous, expected, history_fd, nonce,
                                          approved, owner, group, evidence, recheck, probe)
@@ -1907,70 +1989,117 @@ def apply_managed(fd, expected, nonce, maintenance, approval, confirmation,
 
 COLD_PREPARE_CONFIRM = "PREPARE_COLD_PRIMARY_TPM_BROKER_INSTALL"
 COLD_APPLY_CONFIRM = "APPLY_COLD_PRIMARY_TPM_BROKER_INSTALL"
+COLD_REINSTALL_PREPARE = "PREPARE_ORIGINAL_PRIMARY_TPM_BROKER_REINSTALL"
+COLD_REINSTALL_APPLY = "APPLY_ORIGINAL_PRIMARY_TPM_BROKER_REINSTALL"
+
+
+@contextmanager
+def retained_install_history(parent, package, digest, manifest, identity, owner, group):
+    """Lock and independently verify a terminal original/archive pair."""
+    retained = retired_name(package, digest)
+    archive = archive_name(package, digest)
+    with hold_retained_history(parent, retained, owner, group) as rc, \
+         hold_retained_history(parent, archive, owner, group) as ac:
+        history = history_snapshot(parent, manifest, owner, group, journal_name=retained)
+        need(history["digest"] == digest and history["source_bindings_match"] is True and
+             history["state"] in ("rolled_back", "recovery_complete") and
+             stamp(os.stat(retained, dir_fd=parent, follow_symlinks=False))[:2] !=
+             stamp(os.stat(archive, dir_fd=parent, follow_symlinks=False))[:2],
+             "candidate_cold_install_retained_history")
+        completed = history["state"] == "recovery_complete"
+        source = archive_read_files(parent, retained, owner, group, completed)
+        review = json.loads(source["review.json"].decode("ascii"), object_pairs_hook=unique)
+        binding = json.loads(source["maintenance.json"].decode("ascii"), object_pairs_hook=unique)
+        need(review["identity"] == identity, "candidate_cold_install_identity_changed")
+
+        def check():
+            rc()
+            ac()
+            need(history_snapshot(parent, manifest, owner, group, journal_name=retained) == history and
+                 history_snapshot(parent, manifest, owner, group, journal_name=archive) == history and
+                 archive_read_files(parent, retained, owner, group, completed) == source and
+                 archive_read_files(parent, archive, owner, group, completed) == source,
+                 "candidate_cold_install_retained_evidence_changed")
+
+        check()
+        yield review["id"], binding["approval"], check
+        check()
 
 
 @contextmanager
 def cold_install_context(fd, previous, expected, history_fd, history_sha, identity_sha,
-                         owner, group, parent_check, history_check):
-    """Verify the exchanged package pair and lock the two retained journal trees.
+                         owner, group, parent_check, history_check, *,
+                         restoring=False, newer_history_sha=None):
+    """Verify the oriented package pair and lock retained journal trees.
 
-    The live journal belongs to the new installer and must not be locked
-    by the wrapper across its subprocess. Existing maintenance and journal
-    guards in the installer serialize each actual installation transaction.
-    External manager exclusion is required throughout migration.
+    The live journal belongs to the installer; never lock it across the
+    native subprocess. Historical and newer approvals cannot be reused.
+    The operator must exclude all managers and consumers during migration.
     """
     need(all(sha_value(x) for x in (previous, expected, history_sha, identity_sha)) and
-         previous != expected, "candidate_cold_install_scope")
+         previous != expected and type(restoring) is bool and
+         (newer_history_sha is None or (restoring and sha_value(newer_history_sha))),
+         "candidate_cold_install_scope")
+    active_sha, inactive_sha = (previous, expected) if restoring else (expected, previous)
     anchor = directory(fd, owner, group)
     fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
     try:
-        need(not any(n.startswith(STAGE_PREFIX) for n in os.listdir(fd)) and
-             not any(n.startswith(ARCHIVE_SCRATCH) for n in os.listdir(history_fd)),
-             "candidate_cold_install_interrupted_review_required")
         slot = UPDATE_PREFIX + expected
-        retained = retired_name(previous, history_sha)
-        archive = archive_name(previous, history_sha)
+
+        def scope_check():
+            need(not any(n.startswith(STAGE_PREFIX) for n in os.listdir(fd)) and
+                 not any(n.startswith(ARCHIVE_SCRATCH) for n in os.listdir(history_fd)),
+                 "candidate_cold_install_interrupted_review_required")
+            if restoring and newer_history_sha is None:
+                # The early restore path may omit newer history only if no
+                # retained/archive trees exist for that package at all.
+                need(not any(n.startswith((RETIRED_PREFIX + expected + "-",
+                                           ARCHIVE_PREFIX + expected + "-"))
+                             for n in os.listdir(history_fd)),
+                     "candidate_cold_reinstall_newer_history_required")
+
+        scope_check()
         active = os.open(ROOT.name, DIR_FLAGS, dir_fd=fd)
         try:
-            old = os.open(slot, DIR_FLAGS, dir_fd=fd)
+            inactive = os.open(slot, DIR_FLAGS, dir_fd=fd)
             try:
-                active_stamp, old_stamp = stamp(os.fstat(active)), stamp(os.fstat(old))
-                need(active_stamp[:2] != old_stamp[:2], "candidate_cold_install_package_alias")
-                with hold_retained_history(history_fd, retained, owner, group) as rc, \
-                     hold_retained_history(history_fd, archive, owner, group) as ac:
-                    old_manifest = verified_manifest(old, previous, owner, group)
-                    new_manifest = verified_manifest(active, expected, owner, group)
-                    changed = sorted(n for n in FILES if old_manifest["files"][n] != new_manifest["files"][n])
-                    need(bool(set(migration_domains(changed)) - {"verifier"}),
-                         "candidate_cold_install_scope")
-                    history = history_snapshot(history_fd, old_manifest, owner, group, journal_name=retained)
-                    need(history["digest"] == history_sha and history["source_bindings_match"] is True and
-                         history["state"] in ("rolled_back", "recovery_complete") and
-                         stamp(os.stat(retained, dir_fd=history_fd, follow_symlinks=False))[:2] !=
-                         stamp(os.stat(archive, dir_fd=history_fd, follow_symlinks=False))[:2],
-                         "candidate_cold_install_retained_history")
-                    completed = history["state"] == "recovery_complete"
-                    source = archive_read_files(history_fd, retained, owner, group, completed)
-                    old_review = json.loads(source["review.json"].decode("ascii"), object_pairs_hook=unique)
-                    old_binding = json.loads(source["maintenance.json"].decode("ascii"), object_pairs_hook=unique)
-                    need(old_review["identity"] == identity_sha, "candidate_cold_install_identity_changed")
+                active_stamp, inactive_stamp = stamp(os.fstat(active)), stamp(os.fstat(inactive))
+                need(active_stamp[:2] != inactive_stamp[:2], "candidate_cold_install_package_alias")
+                active_manifest = verified_manifest(active, active_sha, owner, group)
+                inactive_manifest = verified_manifest(inactive, inactive_sha, owner, group)
+                original_manifest = active_manifest if restoring else inactive_manifest
+                newer_manifest = inactive_manifest if restoring else active_manifest
+                changed = sorted(n for n in FILES if original_manifest["files"][n] != newer_manifest["files"][n])
+                need(bool(set(migration_domains(changed)) - {"verifier"}),
+                     "candidate_cold_install_scope")
+                with ExitStack() as locks:
+                    original_id, original_approval, original_check = locks.enter_context(
+                        retained_install_history(history_fd, previous, history_sha,
+                                                 original_manifest, identity_sha, owner, group))
+                    ids, approvals, history_checks = {original_id}, {original_approval}, [original_check]
+                    if newer_history_sha is not None:
+                        new_id, new_approval, newer_check = locks.enter_context(
+                            retained_install_history(history_fd, expected, newer_history_sha,
+                                                     newer_manifest, identity_sha, owner, group))
+                        need(new_id not in ids and new_approval not in approvals,
+                             "candidate_cold_reinstall_history_alias")
+                        ids.add(new_id)
+                        approvals.add(new_approval)
+                        history_checks.append(newer_check)
 
                     def check():
                         parent_check()
                         history_check()
-                        rc()
-                        ac()
+                        scope_check()
+                        for history_guard in history_checks:
+                            history_guard()
                         need(directory(fd, owner, group) == anchor and
                              stamp(os.fstat(active)) == stamp(os.stat(ROOT.name, dir_fd=fd,
                                  follow_symlinks=False)) == active_stamp and
-                             stamp(os.fstat(old)) == stamp(os.stat(slot, dir_fd=fd,
-                                 follow_symlinks=False)) == old_stamp and
-                             verified_manifest(active, expected, owner, group) == new_manifest and
-                             verified_manifest(old, previous, owner, group) == old_manifest and
-                             history_snapshot(history_fd, old_manifest, owner, group, journal_name=retained) == history and
-                             history_snapshot(history_fd, old_manifest, owner, group, journal_name=archive) == history and
-                             archive_read_files(history_fd, retained, owner, group, completed) == source and
-                             archive_read_files(history_fd, archive, owner, group, completed) == source,
+                             stamp(os.fstat(inactive)) == stamp(os.stat(slot, dir_fd=fd,
+                                 follow_symlinks=False)) == inactive_stamp and
+                             verified_manifest(active, active_sha, owner, group) == active_manifest and
+                             verified_manifest(inactive, inactive_sha, owner, group) == inactive_manifest,
                              "candidate_cold_install_retained_evidence_changed")
 
                     def live(state, approval=None, journal_sha=None):
@@ -1980,14 +2109,14 @@ def cold_install_context(fd, previous, expected, history_fd, history_sha, identi
                                  "candidate_cold_install_live_history_exists")
                             return
                         with hold_retained_history(history_fd, HISTORY_ROOT.name, owner, group):
-                            observed = history_snapshot(history_fd, new_manifest, owner, group)
+                            observed = history_snapshot(history_fd, active_manifest, owner, group)
                             need(observed["state"] == state and observed["source_bindings_match"] is True,
                                  "candidate_cold_install_new_history_state")
                             with history_locked(history_fd, HISTORY_ROOT.name, owner, group) as (jfd, jc):
                                 review, _ = history_json(jfd, "review.json", owner, group, 2*1024*1024)
                                 binding, _ = history_json(jfd, "maintenance.json", owner, group, 4096)
-                                need(review["identity"] == identity_sha and review["id"] != old_review["id"] and
-                                     binding["approval"] == approval and approval != old_binding["approval"],
+                                need(review["identity"] == identity_sha and review["id"] not in ids and
+                                     binding["approval"] == approval and approval not in approvals,
                                      "candidate_cold_install_new_review_binding")
                                 if journal_sha is not None:
                                     _, actual = history_json(jfd, "transaction.json", owner, group)
@@ -1999,49 +2128,508 @@ def cold_install_context(fd, previous, expected, history_fd, history_sha, identi
                     yield active, live, check
                     check()
             finally:
-                os.close(old)
+                os.close(inactive)
         finally:
             os.close(active)
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
 
 
+# Historical packages may predate expected_identity in the managed request.
+# Use a fixed independently verified read-only identity observation, not a
+# trial write followed by fallback. The old native coordinator binds its
+# fresh reviewed identity to every guarded Apply stage.
+IDENTITY_PROBE = r"""
+import json
+import os
+from pathlib import Path
+import re
+import sys
+
+if not (os.geteuid() == os.getegid() == 0 and sys.flags.isolated and sys.dont_write_bytecode):
+    raise ValueError("broker_reinstall_identity_root_required")
+raw = sys.stdin.buffer.read(4097)
+request = json.loads(raw.decode("ascii"))
+def canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode("ascii")
+if (len(raw) > 4096 or type(request) is not dict or set(request) != {"nonce"} or
+    type(request["nonce"]) is not str or not re.fullmatch(r"[a-f0-9]{64}", request["nonce"]) or
+    raw != canonical(request)):
+    raise ValueError("broker_reinstall_identity_request")
+root = Path("/opt/linuxmailrelay365/primary-tpm-broker-candidate")
+sys.path.insert(0, str(root))
+import m365_tpm_broker_identity as identity
+digest = identity.read_primary_snapshot().approval_digest()
+if type(digest) is not str or not re.fullmatch(r"[a-f0-9]{64}", digest):
+    raise ValueError("broker_reinstall_identity_unverified")
+sys.stdout.buffer.write(canonical({"schema":1,"nonce":request["nonce"],
+                                  "identity":digest,"changes_applied":False}))
+"""
+
+
+def invoke_identity_probe(active, expected, nonce, identity, runner=subprocess.run):
+    need(sha_value(nonce) and sha_value(identity), "candidate_cold_reinstall_identity_scope")
+    verified = verify(active, expected)
+    anchor = stamp(os.fstat(active))
+    def check():
+        need(stamp(os.stat(str(ROOT), follow_symlinks=False)) ==
+             stamp(os.fstat(active)) == anchor,
+             "candidate_cold_reinstall_identity_package_changed")
+    check()
+    result = runner(["/usr/bin/python3", "-I", "-B", "-c", IDENTITY_PROBE],
+                    input=canonical({"nonce":nonce}), stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL, timeout=60, check=True, cwd="/",
+                    env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C"})
+    check()
+    need(verify(active, expected) == verified, "candidate_cold_reinstall_identity_package_changed")
+    check()
+    raw = result.stdout
+    need(type(raw) is bytes and 0 < len(raw) <= 4096, "candidate_cold_reinstall_identity_receipt")
+    value = json.loads(raw.decode("ascii"), object_pairs_hook=unique)
+    need(raw == canonical(value) and type(value) is dict and
+         set(value) == {"schema","nonce","identity","changes_applied"} and
+         type(value["schema"]) is int and value["schema"] == 1 and value["nonce"] == nonce and
+         value["identity"] == identity and value["changes_applied"] is False,
+         "candidate_cold_reinstall_identity_changed")
+
+
 def cold_install(fd, previous, expected, history_fd, nonce, history_sha, identity_sha,
                  maintenance, confirmation, maintenance_confirmation, exclusion, *,
                  selected=None, approval=None, owner=0, group=0,
-                 parent_check=lambda: None, history_check=lambda: None, runner=subprocess.run):
-    """Prepare or apply a new seven-stage plan, never reuse an old approval."""
-    preparing = confirmation == COLD_PREPARE_CONFIRM
+                 parent_check=lambda: None, history_check=lambda: None, runner=subprocess.run,
+                 restoring=False, newer_history_sha=None, identity_probe=invoke_identity_probe):
+    """Prepare or apply a fresh plan; never reuse any retained approval."""
+    need(type(restoring) is bool, "candidate_cold_install_scope")
+    prepare_confirm = COLD_REINSTALL_PREPARE if restoring else COLD_PREPARE_CONFIRM
+    apply_confirm = COLD_REINSTALL_APPLY if restoring else COLD_APPLY_CONFIRM
+    preparing = confirmation == prepare_confirm
     need(all(sha_value(x) for x in (nonce, maintenance, identity_sha)) and
          maintenance_confirmation == MAINTENANCE_CONFIRM and exclusion == RETIRE_EXCLUSION and
          ((preparing and type(selected) is int and 201 <= selected <= 999 and approval is None) or
-          (confirmation == COLD_APPLY_CONFIRM and selected is None and sha_value(approval))),
+          (confirmation == apply_confirm and selected is None and sha_value(approval))),
          "candidate_cold_install_confirmation")
+    active_sha = previous if restoring else expected
     with cold_install_context(fd, previous, expected, history_fd, history_sha, identity_sha,
-                              owner, group, parent_check, history_check) as (active, live, check):
+                              owner, group, parent_check, history_check, restoring=restoring,
+                              newer_history_sha=newer_history_sha) as (active, live, check):
+        # The historical managed protocol is kept intact. Its native
+        # coordinator verifies the fresh review identity during Apply.
+        options = {} if restoring else {"expected_identity":identity_sha}
         if preparing:
             live("absent")
-            result = prepare_managed(active, expected, nonce, maintenance, selected,
-                        PREPARE_CONFIRM, maintenance_confirmation, runner, expected_identity=identity_sha)
+            if restoring:
+                identity_probe(active, active_sha, nonce, identity_sha, runner)
+                live("absent")
+            result = prepare_managed(active, active_sha, nonce, maintenance, selected,
+                        PREPARE_CONFIRM, maintenance_confirmation, runner, **options)
             receipt = result["managed_prepare"]
             live("prepared", receipt["approval"])
-            state = "candidate_cold_install_prepared"
+            state = "candidate_cold_reinstall_prepared" if restoring else "candidate_cold_install_prepared"
         else:
             live("prepared", approval)
-            result = apply_managed(active, expected, nonce, maintenance, approval,
-                        APPLY_CONFIRM, maintenance_confirmation, runner, expected_identity=identity_sha)
+            if restoring:
+                identity_probe(active, active_sha, nonce, identity_sha, runner)
+                live("prepared", approval)
+            result = apply_managed(active, active_sha, nonce, maintenance, approval,
+                        APPLY_CONFIRM, maintenance_confirmation, runner, **options)
             receipt = result["managed_apply"]
             live("installed", approval, receipt["journal"])
-            state = "candidate_cold_install_applied"
+            state = "candidate_cold_reinstall_applied" if restoring else "candidate_cold_install_applied"
+        if restoring:
+            identity_probe(active, active_sha, nonce, identity_sha, runner)
+            live("prepared", receipt["approval"]) if preparing else live("installed", approval, receipt["journal"])
         check()
-        return {"schema":1,"nonce":nonce,"state":state,
-                "previous_manifest_sha256":previous,"manifest_sha256":expected,
+        result = {"schema":1,"nonce":nonce,"state":state,
+                "previous_manifest_sha256":expected if restoring else previous,"manifest_sha256":active_sha,
                 "retired_history_sha256":history_sha,"identity_sha256":identity_sha,
                 "managed_receipt":receipt,"previous_package_retained":True,
                 "history_retained":True,"identity_verified":True,
                 "runtime_installed":not preparing,"postfix_cutover_performed":False,
                 "cloud_delivery_verified":False,"physical_tpm_verified":False,
                 "kernel_exclusion_proven":False,"automatic_retry":False,"production_ready":False}
+        if restoring:
+            result.update(direction="reinstall_original", newer_history_sha256=newer_history_sha)
+        return result
+
+
+# Same-boot read-only inspection can use an independently verified older
+# package too. Never run a newer coordinator against historical evidence.
+INTERRUPTED_PROBE = r"""
+import json
+import os
+from pathlib import Path
+import sys
+
+if not (os.geteuid() == os.getegid() == 0 and sys.flags.isolated and sys.dont_write_bytecode):
+    raise ValueError("broker_interrupted_root_required")
+root = Path("/opt/linuxmailrelay365/primary-tpm-broker-candidate")
+sys.path.insert(0, str(root))
+import m365_tpm_broker_installer as I
+C, T, M = I.C, I.T, I.M
+need = T.need
+raw = sys.stdin.buffer.read(4097)
+request = json.loads(raw.decode("ascii"), object_pairs_hook=T.unique)
+need(C.HERE == root and len(raw) <= 4096 and type(request) is dict and
+     set(request) == {"nonce"} and T.sha(request["nonce"]) and raw == T.canonical(request),
+     "broker_interrupted_request")
+inspector = C.load_preview()
+with C.files.open_trusted_directory(I.ROOT.parent) as parent:
+    fd = os.open(I.ROOT.name, C.files.DIR_FLAGS, dir_fd=parent)
+    try:
+        anchor = C.files.directory_id(fd, 0, 0, 0o700)
+        def check_path():
+            current = os.stat(I.ROOT.name, dir_fd=parent, follow_symlinks=False)
+            need(C.files.directory_id(fd, 0, 0, 0o700) == anchor and
+                 (current.st_dev, current.st_ino) == anchor[:2],
+                 "broker_interrupted_journal_changed")
+        # Existing original journal, shared lock, no recovery child. The
+        # reader's artifact set rejects incomplete preparation and scratch.
+        with I.read_prepared(fd, check_path, installed=True) as record:
+            state = record.read()
+            need(state["phase"] in ("install", "rollback"),
+                 "broker_interrupted_not_in_progress")
+            review, pp = C.read_review(record)
+            bound = C.files.read_regular(fd, I.BINDING, 0, 0, 0o600, I.MAX_BINDING)
+            binding = json.loads(bound.decode("ascii"), object_pairs_hook=T.unique)
+            approval, maintenance = state["approval"], binding["maintenance"]
+            need(bound == I.binding_bytes(record, maintenance, approval) and
+                 review["id"] == state["id"] and state["plan"]["preview"] == T.digest(review),
+                 "broker_interrupted_review_binding")
+
+            def guard(stage=None, direction=None):
+                need((stage, direction) == (None, None), "broker_interrupted_read_only")
+                record.check()
+                I.verify_binding(record, bound)
+                need(record.read() == state and C.read_review(record) == (review, pp) and
+                     inspector.platform() == review["boot"] and
+                     C.identity.read_primary_snapshot().approval_digest() == review["identity"],
+                     "broker_interrupted_history_boot_or_identity_changed")
+                inspector.postfix_evidence()
+                record.check()
+
+            def maintenance_check():
+                sampled = M.native_review(inspector)
+                need(sampled["digest"] == maintenance and
+                     sampled["digest"] == T.digest(sampled["evidence"]) and
+                     sampled["kernel_exclusion_proven"] is False and
+                     sampled["operator_exclusion_required"] is True,
+                     "broker_interrupted_maintenance_changed")
+
+            guard()
+            maintenance_check()
+            with C.native_coordinator(review, pp, guard, inspector) as coordinator:
+                need(coordinator.plan() == state["plan"], "broker_interrupted_plan_changed")
+                def sample():
+                    result = []
+                    for index, item in enumerate(state["plan"]["stages"]):
+                        coordinator.global_guard()
+                        actual = T.observe(item, coordinator.probe)
+                        if state["pending"] is None or item["name"] != state["pending"]["name"]:
+                            need(actual == item["after" if index < state["completed"] else "before"],
+                                 "broker_interrupted_unexpected_stage")
+                        result.append({"name":item["name"],"fingerprint":actual})
+                    coordinator.global_guard()
+                    return result
+                first = sample()
+                need(sample() == first and coordinator.plan() == state["plan"],
+                     "broker_interrupted_observation_changed")
+            maintenance_check()
+            guard()
+            sys.stdout.buffer.write(T.canonical({
+                "schema":1,"nonce":request["nonce"],"state":"interrupted_install_observed",
+                "journal":state,"maintenance":maintenance,"identity":review["identity"],
+                "boot":review["boot"],"observations":first,"changes_applied":False}))
+    finally:
+        os.close(fd)
+"""
+
+
+def interrupted_evidence(value, expected, nonce):
+    """Independently validate every stage and derive rollback-only intent."""
+    need(sha_value(expected) and sha_value(nonce) and type(value) is dict and
+         set(value) == {"schema","nonce","state","journal","maintenance","identity",
+                        "boot","observations","changes_applied"} and
+         type(value["schema"]) is int and value["schema"] == 1 and value["nonce"] == nonce and
+         value["state"] == "interrupted_install_observed" and value["changes_applied"] is False and
+         all(sha_value(value[k]) for k in ("maintenance","identity")) and
+         type(value["boot"]) is str and str(uuid.UUID(value["boot"])) == value["boot"],
+         "candidate_interrupted_receipt")
+    cursor = value["journal"]
+    need(type(cursor) is dict and type(cursor.get("id")) is str and
+         re.fullmatch(r"[a-f0-9]{32}",cursor["id"]) and cursor.get("phase") in ("install","rollback") and
+         "pending" in cursor, "candidate_interrupted_cursor")
+    # Reuse exact plan/revision validation, then check the outstanding
+    # intention separately. Never silently treat an incomplete cursor as final.
+    history_cursor(dict(cursor, pending=None), cursor["id"])
+    pending = cursor["pending"]
+    count, phase = cursor["completed"], cursor["phase"]
+    if pending is not None:
+        need(type(pending) is dict and
+             ((phase == "install" and count < len(PLAN_STAGES) and
+               pending == {"name":PLAN_STAGES[count],"direction":"install"}) or
+              (phase == "rollback" and count > 0 and
+               pending == {"name":PLAN_STAGES[count-1],"direction":"rollback"})),
+             "candidate_interrupted_pending")
+    observed = value["observations"]
+    need(type(observed) is list and len(observed) == len(PLAN_STAGES),
+         "candidate_interrupted_observations")
+    states = []
+    for index, (item, stage) in enumerate(zip(observed,cursor["plan"]["stages"])):
+        need(type(item) is dict and set(item) == {"name","fingerprint"} and
+             item["name"] == stage["name"] and item["fingerprint"] in (stage["before"],stage["after"]),
+             "candidate_interrupted_foreign_or_partial_stage")
+        position = "after" if item["fingerprint"] == stage["after"] else "before"
+        if pending is None or item["name"] != pending["name"]:
+            need(position == ("after" if index < count else "before"),
+                 "candidate_interrupted_unexpected_stage")
+        states.append({"name":item["name"],"position":position,"fingerprint":item["fingerprint"]})
+    effective = [item["name"] for item in states if item["position"] == "after"]
+    pending_position = next((item["position"] for item in states
+                            if pending is not None and item["name"] == pending["name"]), None)
+    return {"schema":1,"manifest_sha256":expected,"journal_sha256":sha(canonical(cursor)),
+            "approval":cursor["approval"],"review_sha256":cursor["plan"]["preview"],
+            "identity_sha256":value["identity"],"maintenance_sha256":value["maintenance"],
+            "boot":value["boot"],"transaction_id":cursor["id"],"phase":phase,
+            "revision":cursor["revision"],"completed":count,"pending":pending,
+            "pending_position":pending_position,"observations":states,
+            "observed_installed":len(effective),"rollback_order":list(reversed(effective))}
+
+
+def interrupted_review(fd, expected, nonce, runner=subprocess.run):
+    """Read-only report, not execution permission. No automatic resume."""
+    need(sha_value(nonce), "candidate_interrupted_nonce")
+    verified = verify(fd, expected)
+    anchor = stamp(os.fstat(fd))
+    def check():
+        need(stamp(os.stat(str(ROOT), follow_symlinks=False)) ==
+             stamp(os.fstat(fd)) == anchor, "candidate_interrupted_package_changed")
+    check()
+    response = runner(["/usr/bin/python3","-I","-B","-c",INTERRUPTED_PROBE],
+                      input=canonical({"nonce":nonce}), stdout=subprocess.PIPE,
+                      stderr=subprocess.DEVNULL, timeout=300, check=True, cwd="/",
+                      env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C"})
+    check()
+    need(verify(fd, expected) == verified, "candidate_interrupted_package_changed")
+    check()
+    raw = response.stdout
+    need(type(raw) is bytes and 0 < len(raw) <= 8192, "candidate_interrupted_receipt_size")
+    value = json.loads(raw.decode("ascii"), object_pairs_hook=unique)
+    need(raw == canonical(value), "candidate_interrupted_receipt_noncanonical")
+    evidence = interrupted_evidence(value, expected, nonce)
+    return {"schema":1,"nonce":nonce,"state":"candidate_interrupted_install_reviewed",
+            "evidence":evidence,"review_sha256":sha(canonical(evidence)),
+            "native_stage_observations_verified":True,"journal_written":False,
+            "changes_applied":False,"rollback_supported":False,"resume_supported":False,
+            "kernel_exclusion_proven":False,"automatic_retry":False,"production_ready":False}
+
+
+INTERRUPTED_ROLLBACK_CONFIRM = "ROLLBACK_REVIEWED_INTERRUPTED_PRIMARY_TPM_BROKER"
+
+# Fixed adapter compatible with historical managed packages. The native
+# maintenance lock and existing journal's exclusive lock remain held from
+# re-observation through the last rollback commit.
+INTERRUPTED_ROLLBACK = r"""
+import json
+import os
+from pathlib import Path
+import sys
+
+if not (os.geteuid() == os.getegid() == 0 and sys.flags.isolated and sys.dont_write_bytecode):
+    raise ValueError("broker_interrupted_root_required")
+root = Path("/opt/linuxmailrelay365/primary-tpm-broker-candidate")
+sys.path.insert(0, str(root))
+import m365_tpm_broker_installer as I
+C, T, M = I.C, I.T, I.M
+need = T.need
+raw = sys.stdin.buffer.read(8193)
+request = json.loads(raw.decode("ascii"), object_pairs_hook=T.unique)
+need(C.HERE == root and len(raw) <= 8192 and type(request) is dict and
+     set(request) == {"nonce","evidence","approval","confirmation","exclusion","maintenance_confirmation"} and
+     T.sha(request["nonce"]) and T.sha(request["approval"]) and
+     raw == T.canonical(request) and
+     request["confirmation"] == "ROLLBACK_REVIEWED_INTERRUPTED_PRIMARY_TPM_BROKER" and
+     request["exclusion"] == "EXCLUDE_ALL_PRIMARY_TPM_BROKER_MANAGERS_AND_CONSUMERS" and
+     request["maintenance_confirmation"] == M.CONFIRM and
+     T.digest(request["evidence"]) == request["approval"],
+     "broker_interrupted_rollback_request")
+evidence = request["evidence"]
+maintenance = evidence["maintenance_sha256"]
+inspector = C.load_preview()
+with M.native_session(maintenance, M.CONFIRM, inspector, action="rollback") as active:
+    with I.journal(existing_lock=True) as (record, check):
+        fd = record.fd
+        artifacts = {T.LOCK, T.STATE, C.REVIEW, C.POLICY_PACKAGE, I.BINDING}
+        need(set(os.listdir(fd)) == artifacts, "broker_interrupted_artifacts")
+        state = record.read()
+        need(state is not None and state["phase"] in ("install","rollback") and
+             T.digest(state) == evidence["journal_sha256"] and
+             state["approval"] == evidence["approval"] and
+             state["id"] == evidence["transaction_id"],
+             "broker_interrupted_rollback_cursor_changed")
+        # Also enforce group and canonical bytes on the original cursor.
+        need(C.files.read_regular(fd, T.STATE, 0, 0, 0o600, T.MAX_STATE) == T.canonical(state),
+             "broker_interrupted_cursor_metadata")
+        review, pp = C.read_review(record)
+        bound = C.files.read_regular(fd, I.BINDING, 0, 0, 0o600, I.MAX_BINDING)
+        need(bound == I.binding_bytes(record, maintenance, state["approval"]) and
+             review["id"] == state["id"] and state["plan"]["preview"] == T.digest(review) and
+             review["boot"] == evidence["boot"] and review["identity"] == evidence["identity_sha256"],
+             "broker_interrupted_rollback_binding_changed")
+        original = state
+        execution = False
+        remaining = list(evidence["rollback_order"])
+
+        def guard(stage=None, direction=None):
+            need((stage, direction) == (None, None) or
+                 (execution and stage in T.STAGES and direction == "rollback"),
+                 "broker_interrupted_rollback_scope")
+            check()
+            I.verify_binding(record, bound)
+            cursor = record.read()
+            need(cursor is not None and cursor["id"] == original["id"] and
+                 cursor["plan"] == original["plan"] and cursor["approval"] == original["approval"] and
+                 (execution or cursor == original) and
+                 C.read_review(record) == (review, pp) and
+                 inspector.platform() == review["boot"] and
+                 C.identity.read_primary_snapshot().approval_digest() == review["identity"] and
+                 set(os.listdir(fd)) == artifacts,
+                 "broker_interrupted_rollback_evidence_changed")
+            active.guard(stage, direction)
+            inspector.postfix_evidence()
+            check()
+
+        guard()
+        with C.native_coordinator(review, pp, guard, inspector) as coordinator:
+            need(coordinator.plan() == original["plan"], "broker_interrupted_rollback_plan_changed")
+            def sample():
+                result = []
+                for index, item in enumerate(original["plan"]["stages"]):
+                    coordinator.global_guard()
+                    actual = T.observe(item, coordinator.probe)
+                    position = "after" if actual == item["after"] else "before"
+                    if original["pending"] is None or item["name"] != original["pending"]["name"]:
+                        need(position == ("after" if index < original["completed"] else "before"),
+                             "broker_interrupted_unexpected_stage")
+                    result.append({"name":item["name"],"position":position,"fingerprint":actual})
+                coordinator.global_guard()
+                return result
+            observed = sample()
+            effective = [item["name"] for item in observed if item["position"] == "after"]
+            pending_position = next((item["position"] for item in observed
+                if original["pending"] is not None and item["name"] == original["pending"]["name"]), None)
+            current = {"schema":1,"manifest_sha256":evidence["manifest_sha256"],
+                "journal_sha256":T.digest(original),"approval":original["approval"],
+                "review_sha256":original["plan"]["preview"],"identity_sha256":review["identity"],
+                "maintenance_sha256":maintenance,"boot":review["boot"],"transaction_id":original["id"],
+                "phase":original["phase"],"revision":original["revision"],"completed":original["completed"],
+                "pending":original["pending"],"pending_position":pending_position,"observations":observed,
+                "observed_installed":len(effective),"rollback_order":list(reversed(effective))}
+            need(current == evidence and T.digest(current) == request["approval"] and
+                 sample() == observed and coordinator.plan() == original["plan"],
+                 "broker_interrupted_rollback_review_changed")
+            initial = {item["name"]:item["fingerprint"] for item in observed}
+            def probe(stage):
+                actual = coordinator.probe(stage)
+                if record.read() == original:
+                    need(actual == initial[stage], "broker_interrupted_rollback_review_changed")
+                return actual
+
+            def mutate(stage, direction):
+                need(direction == "rollback" and remaining and stage == remaining[0],
+                     "broker_interrupted_rollback_order_changed")
+                reviewed_stage = original["plan"]["stages"][T.STAGES.index(stage)]
+                need(coordinator.probe(stage) == reviewed_stage["after"],
+                     "broker_interrupted_rollback_review_changed")
+                coordinator.mutate(stage, direction)
+                need(coordinator.probe(stage) == reviewed_stage["before"],
+                     "broker_interrupted_rollback_stage_unverified")
+                # A previously pending rollback can complete its mutation
+                # while the durable cursor still equals the initial cursor.
+                # Advance only this observed fingerprint after verification;
+                # the transaction engine must still commit the exact intent.
+                initial[stage] = reviewed_stage["before"]
+                remaining.pop(0)
+
+            execution = True
+            final = T.rollback(record, original["approval"], T.ROLLBACK,
+                               coordinator.global_guard, probe, mutate)
+            need(not remaining and final["phase"] == "rolled_back" and final["completed"] == 0 and
+                 final["pending"] is None and final["id"] == original["id"] and
+                 final["plan"] == original["plan"] and final["approval"] == original["approval"] and
+                 final["revision"] > original["revision"] and record.read() == final,
+                 "broker_interrupted_rollback_outcome_unverified")
+            T.check_completed(final, coordinator.global_guard, coordinator.probe)
+            guard()
+        need(C.files.read_regular(fd, T.STATE, 0, 0, 0o600, T.MAX_STATE) == T.canonical(final),
+             "broker_interrupted_rollback_final_metadata")
+        guard()
+        result = {"schema":1,"nonce":request["nonce"],"state":"interrupted_install_rolled_back",
+                  "review_sha256":request["approval"],"previous_journal":T.digest(original),
+                  "journal":final,"identity":review["identity"],"boot":review["boot"],
+                  "restored_order":evidence["rollback_order"],"native_baseline_verified":True,
+                  "automatic_retry":False,"production_ready":False}
+sys.stdout.buffer.write(T.canonical(result))
+"""
+
+
+def interrupted_rollback_receipt(value, evidence, approved, nonce):
+    need(type(value) is dict and set(value) == {"schema","nonce","state","review_sha256",
+         "previous_journal","journal","identity","boot","restored_order","native_baseline_verified",
+         "automatic_retry","production_ready"} and type(value["schema"]) is int and
+         value["schema"] == 1 and value["nonce"] == nonce and
+         value["state"] == "interrupted_install_rolled_back" and
+         value["review_sha256"] == approved and value["previous_journal"] == evidence["journal_sha256"] and
+         value["identity"] == evidence["identity_sha256"] and value["boot"] == evidence["boot"] and
+         value["restored_order"] == evidence["rollback_order"] and
+         value["native_baseline_verified"] is True and value["automatic_retry"] is False and
+         value["production_ready"] is False, "candidate_interrupted_rollback_receipt")
+    final = value["journal"]
+    need(type(final) is dict, "candidate_interrupted_rollback_final")
+    history_cursor(final, evidence["transaction_id"])
+    need(final["phase"] == "rolled_back" and final["completed"] == 0 and
+         final["approval"] == evidence["approval"] and final["plan"]["preview"] == evidence["review_sha256"] and
+         final["revision"] > evidence["revision"] and sha(canonical(final)) != evidence["journal_sha256"],
+         "candidate_interrupted_rollback_final")
+    return sha(canonical(final))
+
+
+def rollback_interrupted(fd, expected, nonce, approved, confirmation, exclusion,
+                         maintenance_confirmation, runner=subprocess.run):
+    """Explicit rollback only, no resume-install path or automatic retry."""
+    need(all(sha_value(x) for x in (expected,nonce,approved)) and
+         confirmation == INTERRUPTED_ROLLBACK_CONFIRM and exclusion == RETIRE_EXCLUSION and
+         maintenance_confirmation == MAINTENANCE_CONFIRM, "candidate_interrupted_rollback_confirmation")
+    fresh = interrupted_review(fd, expected, nonce, runner)
+    evidence = fresh["evidence"]
+    need(fresh["review_sha256"] == approved and sha(canonical(evidence)) == approved,
+         "candidate_interrupted_rollback_review_changed")
+    verified = verify(fd, expected)
+    anchor = stamp(os.fstat(fd))
+    def check():
+        need(stamp(os.stat(str(ROOT), follow_symlinks=False)) == stamp(os.fstat(fd)) == anchor,
+             "candidate_interrupted_package_changed")
+    check()
+    request = {"nonce":nonce,"evidence":evidence,"approval":approved,"confirmation":confirmation,
+               "exclusion":exclusion,"maintenance_confirmation":maintenance_confirmation}
+    response = runner(["/usr/bin/python3","-I","-B","-c",INTERRUPTED_ROLLBACK],
+                      input=canonical(request), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                      timeout=600, check=True, cwd="/",
+                      env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C"})
+    check()
+    need(verify(fd, expected) == verified, "candidate_interrupted_package_changed")
+    check()
+    raw = response.stdout
+    need(type(raw) is bytes and 0 < len(raw) <= 8192, "candidate_interrupted_rollback_receipt_size")
+    value = json.loads(raw.decode("ascii"), object_pairs_hook=unique)
+    need(raw == canonical(value), "candidate_interrupted_rollback_noncanonical")
+    final_sha = interrupted_rollback_receipt(value, evidence, approved, nonce)
+    return {"schema":1,"nonce":nonce,"manifest_sha256":expected,
+            "state":"candidate_interrupted_install_rolled_back","review_sha256":approved,
+            "previous_journal_sha256":evidence["journal_sha256"],"journal_sha256":final_sha,
+            "identity_sha256":evidence["identity_sha256"],"restored_order":evidence["rollback_order"],
+            "native_baseline_verified":True,"journal_written":True,"runtime_restored":True,
+            "resume_supported":False,"kernel_exclusion_proven":False,
+            "automatic_retry":False,"production_ready":False}
 
 
 def installed_review(fd, expected, nonce, runner=subprocess.run):
@@ -2219,6 +2807,10 @@ def main():
     modes.add_argument("--restore-cold-package", action="store_true")
     modes.add_argument("--prepare-cold-install", action="store_true")
     modes.add_argument("--apply-cold-install", action="store_true")
+    modes.add_argument("--prepare-cold-reinstall", action="store_true")
+    modes.add_argument("--apply-cold-reinstall", action="store_true")
+    parser.add_argument("--newer-history-sha")
+    parser.add_argument("--reverse-migration", action="store_true")
     parser.add_argument("--historical-identity-sha")
     parser.add_argument("--retired-history-sha")
     parser.add_argument("--cold-review-sha")
@@ -2237,6 +2829,9 @@ def main():
     modes.add_argument("--prepare-managed-candidate", action="store_true")
     modes.add_argument("--apply-managed-candidate", action="store_true")
     modes.add_argument("--inspect-installed-candidate", action="store_true")
+    modes.add_argument("--review-interrupted-candidate", action="store_true")
+    modes.add_argument("--rollback-interrupted-candidate", action="store_true")
+    parser.add_argument("--interrupted-review-sha")
     modes.add_argument("--review-reboot-candidate", action="store_true")
     modes.add_argument("--prepare-reboot-candidate", action="store_true")
     modes.add_argument("--execute-reboot-candidate", action="store_true")
@@ -2262,11 +2857,20 @@ def main():
              "candidate_package_unexpected_switch_fields")
         cold_restoring = args.review_cold_restore or args.restore_cold_package
         cold = args.review_cold_activation or args.activate_cold_package or cold_restoring
-        cold_installing = args.prepare_cold_install or args.apply_cold_install
+        reinstalling = args.prepare_cold_reinstall or args.apply_cold_reinstall
+        cold_installing = args.prepare_cold_install or args.apply_cold_install or reinstalling
+        need(reinstalling or args.newer_history_sha is None, "candidate_cold_reinstall_unexpected_history")
+        need(args.newer_history_sha is None or sha_value(args.newer_history_sha), "candidate_cold_reinstall_history_digest")
         need(cold_installing or args.historical_identity_sha is None, "candidate_cold_unexpected_identity")
-        need(cold or cold_installing or args.retired_history_sha is None, "candidate_cold_unexpected_history")
+        reverse_migration = args.reverse_migration
+        need(not reverse_migration or ((args.review_runtime_migration or args.archive_runtime_history or
+             args.review_restored_baseline or args.retire_runtime_history) and sha_value(args.retired_history_sha)),
+             "candidate_reverse_migration_scope")
+        need(cold or cold_installing or reverse_migration or args.retired_history_sha is None, "candidate_cold_unexpected_history")
         need(args.activate_cold_package or args.restore_cold_package or args.cold_review_sha is None, "candidate_cold_unexpected_review")
-        need(args.retire_runtime_history or cold or cold_installing or args.retirement_exclusion is None,
+        need(args.rollback_interrupted_candidate or args.interrupted_review_sha is None,
+             "candidate_interrupted_unexpected_review")
+        need(args.retire_runtime_history or cold or cold_installing or args.rollback_interrupted_candidate or args.retirement_exclusion is None,
              "candidate_retirement_unexpected_exclusion")
         need(args.retire_runtime_history or cold or args.baseline_review_sha is None,
              "candidate_retirement_unexpected_fields")
@@ -2274,12 +2878,12 @@ def main():
              "candidate_archive_unexpected_plan")
         need(args.stage_update_candidate or reviewing or switching or args.review_runtime_migration or args.archive_runtime_history or args.review_restored_baseline or args.retire_runtime_history or cold or cold_installing or args.previous_manifest_sha is None,
              "candidate_package_unexpected_previous_digest")
-        if not (cold_installing or args.prepare_managed_candidate or args.apply_managed_candidate or args.rollback_managed_candidate or args.prepare_reboot_candidate or args.execute_reboot_candidate):
+        if not (args.rollback_interrupted_candidate or cold_installing or args.prepare_managed_candidate or args.apply_managed_candidate or args.rollback_managed_candidate or args.prepare_reboot_candidate or args.execute_reboot_candidate):
             need(args.maintenance_sha is None and args.maintenance_confirmation is None,
                  "candidate_package_unexpected_maintenance_fields")
-        need(args.prepare_managed_candidate or args.prepare_cold_install or args.selected_id is None,
+        need(args.prepare_managed_candidate or args.prepare_cold_install or args.prepare_cold_reinstall or args.selected_id is None,
              "candidate_package_unexpected_selected_id")
-        need(args.apply_cold_install or args.apply_managed_candidate or args.rollback_managed_candidate or args.prepare_reboot_candidate or args.execute_reboot_candidate or args.approval_sha is None,
+        need(args.apply_cold_install or args.apply_cold_reinstall or args.apply_managed_candidate or args.rollback_managed_candidate or args.prepare_reboot_candidate or args.execute_reboot_candidate or args.approval_sha is None,
              "candidate_package_unexpected_approval")
         need(args.rollback_managed_candidate or args.prepare_reboot_candidate or args.execute_reboot_candidate or args.journal_sha is None,
              "candidate_package_unexpected_journal")
@@ -2293,15 +2897,51 @@ def main():
                  args.retired_history_sha, args.historical_identity_sha, args.maintenance_sha)) and
                  args.previous_manifest_sha != args.expected_manifest_sha and
                  args.maintenance_confirmation == MAINTENANCE_CONFIRM and args.retirement_exclusion == RETIRE_EXCLUSION and
-                 ((args.prepare_cold_install and args.confirm == COLD_PREPARE_CONFIRM and
-                   type(args.selected_id) is int and 201 <= args.selected_id <= 999) or
-                  (args.apply_cold_install and args.confirm == COLD_APPLY_CONFIRM and sha_value(args.approval_sha))),
+                 (((args.prepare_cold_install and args.confirm == COLD_PREPARE_CONFIRM) or
+                   (args.prepare_cold_reinstall and args.confirm == COLD_REINSTALL_PREPARE)) and
+                   type(args.selected_id) is int and 201 <= args.selected_id <= 999 or
+                  ((args.apply_cold_install and args.confirm == COLD_APPLY_CONFIRM) or
+                   (args.apply_cold_reinstall and args.confirm == COLD_REINSTALL_APPLY)) and sha_value(args.approval_sha)),
                  "candidate_cold_install_confirmation")
             with staging_parent(create=False) as (fd, check), history_parent() as (hfd, hcheck):
                 result = cold_install(fd,args.previous_manifest_sha,args.expected_manifest_sha,hfd,args.nonce,
                     args.retired_history_sha,args.historical_identity_sha,args.maintenance_sha,args.confirm,
                     args.maintenance_confirmation,args.retirement_exclusion,selected=args.selected_id,
-                    approval=args.approval_sha,parent_check=check,history_check=hcheck)
+                    approval=args.approval_sha,parent_check=check,history_check=hcheck,
+                    restoring=reinstalling,newer_history_sha=args.newer_history_sha)
+        elif args.rollback_interrupted_candidate:
+            need(args.maintenance_sha is None and all(sha_value(x) for x in (args.nonce,
+                 args.expected_manifest_sha,args.interrupted_review_sha)) and
+                 args.confirm == INTERRUPTED_ROLLBACK_CONFIRM and args.retirement_exclusion == RETIRE_EXCLUSION and
+                 args.maintenance_confirmation == MAINTENANCE_CONFIRM,
+                 "candidate_interrupted_rollback_confirmation")
+            with staging_parent(create=False) as (parent, check):
+                fcntl.flock(parent, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    check()
+                    fd = os.open(ROOT.name, DIR_FLAGS, dir_fd=parent)
+                    try:
+                        result = rollback_interrupted(fd,args.expected_manifest_sha,args.nonce,
+                            args.interrupted_review_sha,args.confirm,args.retirement_exclusion,args.maintenance_confirmation)
+                        check()
+                    finally:
+                        os.close(fd)
+                finally:
+                    fcntl.flock(parent, fcntl.LOCK_UN)
+        elif args.review_interrupted_candidate:
+            need(args.confirm is None and sha_value(args.nonce), "candidate_interrupted_review_scope")
+            with staging_parent(create=False) as (parent, check):
+                fcntl.flock(parent, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                try:
+                    check()
+                    fd = os.open(ROOT.name, DIR_FLAGS, dir_fd=parent)
+                    try:
+                        result = interrupted_review(fd, args.expected_manifest_sha, args.nonce)
+                        check()
+                    finally:
+                        os.close(fd)
+                finally:
+                    fcntl.flock(parent, fcntl.LOCK_UN)
         elif args.execute_reboot_candidate:
             need(os.geteuid() == os.getegid() == 0 and sys.flags.isolated and
                  sys.dont_write_bytecode and args.nonce is not None,
@@ -2389,18 +3029,23 @@ def main():
                  args.confirm == RETIRE_CONFIRM and args.retirement_exclusion == RETIRE_EXCLUSION,
                  "candidate_retirement_confirmation")
             with staging_parent(create=False) as (fd, check), history_parent() as (hfd, hcheck):
-                result = retire_terminal_history(fd, args.previous_manifest_sha, args.expected_manifest_sha,
+                active, target = ((args.expected_manifest_sha, args.previous_manifest_sha) if reverse_migration else
+                                  (args.previous_manifest_sha, args.expected_manifest_sha))
+                result = retire_terminal_history(fd, active, target,
                     hfd, args.nonce, args.migration_plan_sha, args.baseline_review_sha,
-                    args.confirm, args.retirement_exclusion, parent_check=check, history_check=hcheck)
+                    args.confirm, args.retirement_exclusion, parent_check=check, history_check=hcheck,
+                    reverse_origin_sha=args.retired_history_sha if reverse_migration else None)
         elif args.review_restored_baseline:
             need(args.confirm is None and args.nonce is not None and
                  sha_value(args.previous_manifest_sha) and sha_value(args.expected_manifest_sha) and
                  args.previous_manifest_sha != args.expected_manifest_sha and
                  sha_value(args.migration_plan_sha), "candidate_retirement_plan_required")
             with staging_parent(create=False) as (fd, check), history_parent() as (hfd, hcheck):
-                result = review_restored_baseline(fd, args.previous_manifest_sha,
-                    args.expected_manifest_sha, hfd, args.nonce, args.migration_plan_sha,
-                    parent_check=check, history_check=hcheck)
+                active, target = ((args.expected_manifest_sha, args.previous_manifest_sha) if reverse_migration else
+                                  (args.previous_manifest_sha, args.expected_manifest_sha))
+                result = review_restored_baseline(fd, active, target, hfd, args.nonce, args.migration_plan_sha,
+                    parent_check=check, history_check=hcheck,
+                    reverse_origin_sha=args.retired_history_sha if reverse_migration else None)
         elif args.archive_runtime_history:
             need(args.nonce is not None and sha_value(args.previous_manifest_sha) and
                  sha_value(args.expected_manifest_sha) and
@@ -2408,17 +3053,22 @@ def main():
                  sha_value(args.migration_plan_sha) and args.confirm == ARCHIVE_CONFIRM,
                  "candidate_archive_confirmation")
             with staging_parent(create=False) as (fd, check), history_parent() as (hfd, hcheck):
-                result = archive_terminal_history(fd, args.previous_manifest_sha,
-                    args.expected_manifest_sha, hfd, args.migration_plan_sha, args.confirm,
-                    parent_check=check, history_check=hcheck)
+                active, target = ((args.expected_manifest_sha, args.previous_manifest_sha) if reverse_migration else
+                                  (args.previous_manifest_sha, args.expected_manifest_sha))
+                result = archive_terminal_history(fd, active, target, hfd, args.migration_plan_sha, args.confirm,
+                    parent_check=check, history_check=hcheck,
+                    reverse_origin_sha=args.retired_history_sha if reverse_migration else None)
         elif args.review_runtime_migration:
             need(args.confirm is None and args.nonce is not None and
                  sha_value(args.previous_manifest_sha) and sha_value(args.expected_manifest_sha) and
                  args.previous_manifest_sha != args.expected_manifest_sha,
                  "candidate_migration_review_scope")
             with staging_parent(create=False) as (fd, check), history_parent() as (hfd, hcheck):
-                result = review_migration(fd, args.previous_manifest_sha, args.expected_manifest_sha,
-                                          hfd, parent_check=check, history_check=hcheck)
+                active, target = ((args.expected_manifest_sha, args.previous_manifest_sha) if reverse_migration else
+                                  (args.previous_manifest_sha, args.expected_manifest_sha))
+                result = review_migration(fd, active, target,
+                                          hfd, parent_check=check, history_check=hcheck,
+                    reverse_origin_sha=args.retired_history_sha if reverse_migration else None)
         elif reviewing:
             need(args.confirm is None and args.nonce is not None and
                  sha_value(args.previous_manifest_sha) and sha_value(args.expected_manifest_sha) and
