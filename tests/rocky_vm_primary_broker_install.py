@@ -145,9 +145,12 @@ def run_fixture(F, T, P, config, queue, baseline, snapshot, stopped):
     reboot = os.environ.get("LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE") == "true"
     F.need(not reboot or os.environ.get("LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE") != "true",
            "broker_acceptance_modes_conflict")
+    baseline_udev = None
     if reboot:
         import rocky_vm_primary_broker_reboot as reboot_fixture
         reboot_fixture.gate()
+        if os.environ.get(reboot_fixture.ROLLBACK_GATE) == "true":
+            baseline_udev = reboot_fixture.provision_baseline(F, C, exclusive)
         # Only in this disposable reboot test: keep the already stopped
         # Postfix from starting on the next boot. Do not mask or edit it.
         F.command("/usr/bin/systemctl", "disable", "postfix.service")
@@ -195,7 +198,7 @@ def run_fixture(F, T, P, config, queue, baseline, snapshot, stopped):
                         if reboot:
                             exclusive(None, None)
                             reboot_fixture.seal(F, C, A, journal, approved,
-                                restarted["InvocationID"], baseline, handles)
+                                restarted["InvocationID"], baseline, handles, baseline_udev)
                             # Caller must preserve provisioned identity, device
                             # and broker for the host-controlled real reboot.
                             return True
