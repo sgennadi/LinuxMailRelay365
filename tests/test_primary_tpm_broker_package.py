@@ -2514,5 +2514,103 @@ class CandidatePackageTests(unittest.TestCase):
                     self.assertEqual(V.main(),1)
 
 
+    def new_boot_target_fixture(self, completed=5, device_after=True):
+        value=self.interrupted_new_boot_receipt(completed=completed,device_after=device_after)
+        evidence=V.interrupted_new_boot_evidence(value,"5"*64,value["nonce"])
+        positions=[row["position"]=="after" for row in evidence["observations"]]
+        target={"target_device":dict(evidence["current_device"],
+                     gid=evidence["historical_device"]["gid"],mode=evidence["historical_device"]["mode"]),
+                "target_group_sha256":"6"*64,"normalized_udev_sha256":"7"*64,
+                "account_installed":positions[V.PLAN_STAGES.index("account")],
+                "rule_installed":positions[V.PLAN_STAGES.index("udev_rule")]}
+        return value,evidence,target,V.sha(V.canonical(evidence))
+
+    def test_new_boot_target_review_requires_contiguous_observed_prefix(self):
+        compile(V.NEW_BOOT_INTERRUPTED_PROBE,"<new-boot-target-probe>","exec")
+        index=V.PLAN_STAGES.index("device")
+        for count in range(len(V.PLAN_STAGES)+1):
+            value,evidence,target,approved=self.new_boot_target_fixture(count,count>index)
+            result=V.interrupted_target_receipt(evidence,target,approved,value["nonce"])
+            reviewed=result["evidence"]
+            self.assertEqual(result["target_review_sha256"],V.sha(V.canonical(reviewed)))
+            self.assertEqual(reviewed["reviewed_reverse_order"],list(reversed(V.PLAN_STAGES[:count])))
+            self.assertEqual(reviewed["historical_journal_sha256"],V.sha(V.canonical(value["journal"])))
+            self.assertEqual(reviewed["observation_sha256"],approved)
+            self.assertEqual(reviewed["target_device"]["inode"],21)
+            self.assertEqual(reviewed["target_device"]["gid"],0)
+            self.assertEqual(reviewed["target_device"]["mode"],0o600)
+            for flag in ("target_dac_reviewed","target_group_verified","udev_inventory_verified"):
+                self.assertIs(result[flag],True)
+            for flag in ("udev_rule_semantics_verified","future_device_dac_verified","journal_written",
+                         "changes_applied","rollback_supported","resume_supported","kernel_exclusion_proven",
+                         "physical_tpm_verified","automatic_retry","production_ready"):
+                self.assertIs(result[flag],False)
+        # Udev replay may leave a gap in the observed prefix. The new
+        # boot diagnostic can describe it, but target review must refuse.
+        for count,after in ((index-1,True),(index+2,False)):
+            value,evidence,target,approved=self.new_boot_target_fixture(count,after)
+            with self.assertRaisesRegex(ValueError,"target_nonprefix"):
+                V.interrupted_target_receipt(evidence,target,approved,value["nonce"])
+
+    def test_new_boot_target_review_rejects_stale_observation_and_wrong_target(self):
+        value,evidence,target,approved=self.new_boot_target_fixture()
+        def run(t=target,approval=approved,e=evidence):
+            return V.interrupted_target_receipt(e,t,approval,value["nonce"])
+        with self.assertRaisesRegex(ValueError,"target_review_changed"):
+            run(approval="0"*64)
+        with self.assertRaisesRegex(ValueError,"target_review_changed"):
+            run(e=dict(evidence,udev_inventory_sha256="0"*64))
+        for changes in ({"target_group_sha256":"bad"},{"normalized_udev_sha256":None},
+                        {"account_installed":1},{"extra":True}):
+            with self.assertRaisesRegex(ValueError,"target_schema"):
+                run(dict(target,**changes))
+        for key,replacement in (("inode",20),("gid",850),("mode",0o660),
+                                ("boot",value["previous_boot"])):
+            with self.assertRaisesRegex(ValueError,"target_device_changed"):
+                run(dict(target,target_device=dict(target["target_device"],**{key:replacement})))
+        for key in ("rule_installed","account_installed"):
+            with self.assertRaisesRegex(ValueError,"target_lifecycle"):
+                run(dict(target,**{key:not target[key]}))
+
+    def test_new_boot_target_review_wrapper_requests_native_target_evidence(self):
+        value,evidence,target,approved=self.new_boot_target_fixture()
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)/"candidate"
+            root.mkdir()
+            fd=os.open(root,V.DIR_FLAGS)
+            calls=[]
+            def runner(command,**kwargs):
+                self.assertEqual(command,["/usr/bin/python3","-I","-B","-c",V.NEW_BOOT_INTERRUPTED_PROBE])
+                self.assertEqual(kwargs["input"],V.canonical({"nonce":value["nonce"],"review_target":True}))
+                calls.append(command)
+                return SimpleNamespace(stdout=V.canonical(dict(value,target=target)))
+            try:
+                with patch.object(V,"ROOT",root), \
+                     patch.object(V,"verify",return_value={"manifest_sha256":"5"*64}) as verify:
+                    result=V.interrupted_new_boot_review(fd,"5"*64,value["nonce"],runner,approved=approved)
+                    self.assertEqual(result["state"],"candidate_interrupted_new_boot_target_reviewed")
+                    self.assertEqual(len(calls),1)
+                    self.assertEqual(verify.call_count,2)
+                    with self.assertRaisesRegex(ValueError,"target_missing"):
+                        V.interrupted_new_boot_review(fd,"5"*64,value["nonce"],
+                             lambda *a,**k:SimpleNamespace(stdout=V.canonical(value)),approved=approved)
+                    with self.assertRaisesRegex(ValueError,"target_review_changed"):
+                        V.interrupted_new_boot_review(fd,"5"*64,value["nonce"],runner,approved="0"*64)
+            finally:
+                os.close(fd)
+
+    def test_new_boot_target_review_cli_refuses_missing_review_and_mutation(self):
+        base=["verify","--expected-manifest-sha","a"*64,"--nonce","b"*64,
+              "--review-interrupted-new-boot-target"]
+        with patch.object(V,"staging_parent",side_effect=AssertionError), \
+             contextlib.redirect_stderr(io.StringIO()):
+            for extra in ([],["--interrupted-review-sha","bad"],
+                          ["--interrupted-review-sha","c"*64,"--confirm",V.INTERRUPTED_ROLLBACK_CONFIRM],
+                          ["--interrupted-review-sha","c"*64,"--maintenance-sha","d"*64],
+                          ["--interrupted-review-sha","c"*64,"--retirement-exclusion",V.RETIRE_EXCLUSION]):
+                with patch.object(sys,"argv",base+extra):
+                    self.assertEqual(V.main(),1)
+
+
 if __name__=="__main__":
     unittest.main()
