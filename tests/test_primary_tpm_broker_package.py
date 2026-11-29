@@ -2080,5 +2080,107 @@ class CandidatePackageTests(unittest.TestCase):
                     self.assertEqual(V.main(),1)
 
 
+    def interrupted_receipt(self,phase="install",completed=3,pending=True,after=False):
+        plan={"preview":"a"*64,"stages":[{"name":n,"before":"b"*64,"after":"c"*64}
+                                        for n in V.PLAN_STAGES]}
+        intent={"name":V.PLAN_STAGES[completed if phase=="install" else completed-1],
+                "direction":phase} if pending else None
+        cursor={"schema":1,"id":"d"*32,"plan":plan,"approval":V.sha(V.canonical(plan)),
+                "completed":completed,"pending":intent,"phase":phase,"revision":8}
+        observed=[{"name":n,"fingerprint":"c"*64 if i<completed else "b"*64}
+                  for i,n in enumerate(V.PLAN_STAGES)]
+        if intent:
+            observed[completed if phase=="install" else completed-1]["fingerprint"]=(
+                "c"*64 if after else "b"*64)
+        return {"schema":1,"nonce":"e"*64,"state":"interrupted_install_observed",
+                "journal":cursor,"maintenance":"f"*64,"identity":"1"*64,
+                "boot":"11111111-1111-4111-8111-111111111111",
+                "observations":observed,"changes_applied":False}
+
+    def test_interrupted_review_pending_before_or_after_both_directions(self):
+        compile(V.INTERRUPTED_PROBE,"<interrupted-probe>","exec")
+        for phase in ("install","rollback"):
+            for after in (False,True):
+                with self.subTest(phase=phase,after=after):
+                    value=self.interrupted_receipt(phase,3,True,after)
+                    result=V.interrupted_evidence(value,"2"*64,value["nonce"])
+                    count=(3+int(after)) if phase=="install" else (2+int(after))
+                    self.assertEqual(result["completed"],3)
+                    self.assertEqual(result["observed_installed"],count)
+                    self.assertEqual(result["pending_position"],"after" if after else "before")
+                    self.assertEqual(result["rollback_order"],list(reversed(V.PLAN_STAGES[:count])))
+                    self.assertEqual(result["journal_sha256"],V.sha(V.canonical(value["journal"])))
+        for completed in (0,3,len(V.PLAN_STAGES)):
+            value=self.interrupted_receipt("rollback",completed,False)
+            result=V.interrupted_evidence(value,"2"*64,value["nonce"])
+            self.assertIsNone(result["pending_position"])
+            self.assertEqual(result["observed_installed"],completed)
+
+    def test_interrupted_review_rejects_foreign_partial_and_nonpending_drift(self):
+        def validate(value):
+            return V.interrupted_evidence(value,"2"*64,"e"*64)
+        value=self.interrupted_receipt()
+        for index in (0,3,6):
+            bad=json.loads(json.dumps(value))
+            bad["observations"][index]["fingerprint"]="0"*64
+            with self.assertRaisesRegex(ValueError,"foreign_or_partial_stage"):
+                validate(bad)
+        bad=json.loads(json.dumps(value))
+        bad["observations"][0]["fingerprint"]="b"*64
+        with self.assertRaisesRegex(ValueError,"unexpected_stage"):
+            validate(bad)
+        bad=json.loads(json.dumps(value))
+        bad["journal"]["pending"]["name"]=V.PLAN_STAGES[-1]
+        with self.assertRaisesRegex(ValueError,"interrupted_pending"):
+            validate(bad)
+        for changes in ({"nonce":"0"*64},{"changes_applied":True},{"boot":"invalid"},
+                        {"identity":"wrong"}):
+            with self.assertRaises(ValueError):
+                validate(dict(value,**changes))
+        for phase in ("installed","rolled_back"):
+            bad=json.loads(json.dumps(value))
+            bad["journal"]["phase"]=phase
+            with self.assertRaisesRegex(ValueError,"interrupted_cursor"):
+                validate(bad)
+
+    def test_interrupted_review_verifies_package_and_nonce_bound_read_only_receipt(self):
+        with tempfile.TemporaryDirectory() as d:
+            root=Path(d)/"candidate"
+            root.mkdir()
+            fd=os.open(root,V.DIR_FLAGS)
+            value=self.interrupted_receipt("install",3,True,True)
+            calls=[]
+            def runner(command,**kwargs):
+                self.assertEqual(command,["/usr/bin/python3","-I","-B","-c",V.INTERRUPTED_PROBE])
+                self.assertEqual(kwargs["input"],V.canonical({"nonce":value["nonce"]}))
+                self.assertTrue(kwargs["check"])
+                calls.append(command)
+                return SimpleNamespace(stdout=V.canonical(value))
+            try:
+                with patch.object(V,"ROOT",root), \
+                     patch.object(V,"verify",return_value={"manifest_sha256":"2"*64}) as verify:
+                    result=V.interrupted_review(fd,"2"*64,value["nonce"],runner)
+                    self.assertEqual(len(calls),1)
+                    self.assertEqual(verify.call_count,2)
+                    self.assertTrue(result["native_stage_observations_verified"])
+                    self.assertEqual(result["review_sha256"],V.sha(V.canonical(result["evidence"])))
+                    for flag in ("journal_written","changes_applied","rollback_supported",
+                                 "resume_supported","kernel_exclusion_proven","automatic_retry","production_ready"):
+                        self.assertIs(result[flag],False)
+                    value["changes_applied"]=True
+                    with self.assertRaisesRegex(ValueError,"interrupted_receipt"):
+                        V.interrupted_review(fd,"2"*64,value["nonce"],runner)
+            finally:
+                os.close(fd)
+
+    def test_interrupted_review_cli_never_accepts_mutation_confirmation(self):
+        base=["verify","--expected-manifest-sha","a"*64,"--review-interrupted-candidate"]
+        with patch.object(V,"staging_parent",side_effect=AssertionError), \
+             contextlib.redirect_stderr(io.StringIO()):
+            for extra in ([],["--nonce","bad"],["--nonce","b"*64,"--confirm",V.ROLLBACK_CONFIRM]):
+                with patch.object(sys,"argv",base+extra):
+                    self.assertEqual(V.main(),1)
+
+
 if __name__=="__main__":
     unittest.main()
