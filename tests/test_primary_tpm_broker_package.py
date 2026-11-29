@@ -1282,7 +1282,7 @@ class CandidatePackageTests(unittest.TestCase):
             self.assertTrue(x.journal.is_dir())
 
     def test_restored_baseline_cli_rejects_missing_plan_or_write_confirmation(self):
-        base=["verify","--expected-manifest-sha","a"*64,"--nonce","b"*64",
+        base=["verify","--expected-manifest-sha","a"*64,"--nonce","b"*64,
               "--previous-manifest-sha","c"*64,"--review-restored-baseline"]
         with patch.object(V,"staging_parent",side_effect=AssertionError), \
              contextlib.redirect_stderr(io.StringIO()):
