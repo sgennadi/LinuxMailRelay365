@@ -2795,7 +2795,17 @@ with M.native_session(maintenance, M.CONFIRM, inspector, action="rollback") as a
             def mutate(stage, direction):
                 need(direction == "rollback" and remaining and stage == remaining[0],
                      "broker_interrupted_rollback_order_changed")
+                reviewed_stage = original["plan"]["stages"][T.STAGES.index(stage)]
+                need(coordinator.probe(stage) == reviewed_stage["after"],
+                     "broker_interrupted_rollback_review_changed")
                 coordinator.mutate(stage, direction)
+                need(coordinator.probe(stage) == reviewed_stage["before"],
+                     "broker_interrupted_rollback_stage_unverified")
+                # A previously pending rollback can complete its mutation
+                # while the durable cursor still equals the initial cursor.
+                # Advance only this observed fingerprint after verification;
+                # the transaction engine must still commit the exact intent.
+                initial[stage] = reviewed_stage["before"]
                 remaining.pop(0)
 
             execution = True
