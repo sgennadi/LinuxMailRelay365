@@ -2436,13 +2436,16 @@ if not (os.geteuid() == os.getegid() == 0 and sys.flags.isolated and sys.dont_wr
 root = Path("/opt/linuxmailrelay365/primary-tpm-broker-candidate")
 sys.path.insert(0, str(root))
 import m365_tpm_broker_installer as I
+import m365_tpm_broker_recovery_native as N
 C, T, M = I.C, I.T, I.M
 D, A = C.device, C.activation
 need = T.need
 raw = sys.stdin.buffer.read(4097)
 request = json.loads(raw.decode("ascii"), object_pairs_hook=T.unique)
 need(C.HERE == root and len(raw) <= 4096 and type(request) is dict and
-     set(request) == {"nonce"} and T.sha(request["nonce"]) and raw == T.canonical(request),
+     (set(request) == {"nonce"} or
+      (set(request) == {"nonce","review_target"} and request["review_target"] is True)) and
+     T.sha(request["nonce"]) and raw == T.canonical(request),
      "broker_interrupted_reboot_request")
 inspector = C.load_preview()
 
@@ -2531,23 +2534,49 @@ with C.files.open_trusted_directory(I.ROOT.parent) as parent:
                         observations.append({"name":name,"fingerprint":fingerprint})
                     # Capture the complete rule inventory but do not assert
                     # that the historical target DAC remains appropriate.
-                    inventory = I.M.N.V.udev_inventory()
+                    inventory = N.V.udev_inventory()
+                    target_review = None
+                    if request.get("review_target") is True:
+                        positions = [item["fingerprint"] == stage["after"] for item, stage in
+                                     zip(observations, state["plan"]["stages"])]
+                        count = sum(positions)
+                        need(positions == [index < count for index in range(len(T.STAGES))],
+                             "broker_interrupted_reboot_target_nonprefix")
+                        account_installed = positions[T.STAGES.index("account")]
+                        rule_installed = positions[T.STAGES.index("udev_rule")]
+                        if not positions[T.STAGES.index("activation")]:
+                            C.account.ensure_idle(a)
+                        rebased = D.validate(D.Spec(before,d.signer_uid,d.signer_gid))
+                        need(D.DeviceStage(rebased,forbidden).after == after,
+                             "broker_interrupted_reboot_target_device_changed")
+                        rule_bytes = C.files.reviewed_payloads(C.HERE,review["sources"])["udev_rule"][C.files.RULE]
+                        normalized_rule = N.normalized_udev(inventory,rule_bytes,{rule_installed})
+                        group = N.normalized_group(a,before,{account_installed})
+                        target_review = {"target_device":before._asdict(),
+                            "target_group_sha256":T.digest(group),"normalized_udev_sha256":normalized_rule,
+                            "account_installed":account_installed,"rule_installed":rule_installed}
                     need(D.observe_native() == actual and M.native_review(inspector) == maintenance,
                          "broker_interrupted_reboot_observation_changed")
                     guard()
-                    return {"maintenance":maintenance["digest"],"device":actual._asdict(),
-                            "udev":T.digest(inventory),"invocation":invocation,
-                            "observations":observations}
+                    result = {"maintenance":maintenance["digest"],"device":actual._asdict(),
+                              "udev":T.digest(inventory),"invocation":invocation,
+                              "observations":observations}
+                    if target_review is not None:
+                        result["target"] = target_review
+                    return result
                 first = sample()
                 need(sample() == first and coordinator.plan() == state["plan"],
                      "broker_interrupted_reboot_observation_changed")
             guard()
-            sys.stdout.buffer.write(T.canonical({
-                "schema":1,"nonce":request["nonce"],"state":"interrupted_new_boot_observed",
+            target = first.pop("target",None)
+            result = {"schema":1,"nonce":request["nonce"],"state":"interrupted_new_boot_observed",
                 "journal":state,"previous_boot":review["boot"],"current_boot":boot,
                 "historical_maintenance":historical_maintenance,"identity":review["identity"],
                 "device_spec":{"baseline":d.baseline._asdict(),"signer_uid":d.signer_uid,
-                               "signer_gid":d.signer_gid},"sample":first,"changes_applied":False}))
+                               "signer_gid":d.signer_gid},"sample":first,"changes_applied":False}
+            if target is not None:
+                result["target"] = target
+            sys.stdout.buffer.write(T.canonical(result))
     finally:
         os.close(fd)
 """
@@ -2654,16 +2683,20 @@ def interrupted_new_boot_evidence(value, expected, nonce):
     return evidence
 
 
-def interrupted_new_boot_review(fd, expected, nonce, runner=subprocess.run):
-    need(sha_value(nonce), "candidate_interrupted_new_boot_nonce")
+def interrupted_new_boot_review(fd, expected, nonce, runner=subprocess.run, *, approved=None):
+    need(sha_value(nonce) and (approved is None or sha_value(approved)),
+         "candidate_interrupted_new_boot_nonce")
     verified = verify(fd,expected)
     anchor = stamp(os.fstat(fd))
     def check():
         need(stamp(os.stat(str(ROOT),follow_symlinks=False)) == stamp(os.fstat(fd)) == anchor,
              "candidate_interrupted_new_boot_package_changed")
     check()
+    request = {"nonce":nonce}
+    if approved is not None:
+        request["review_target"] = True
     response = runner(["/usr/bin/python3","-I","-B","-c",NEW_BOOT_INTERRUPTED_PROBE],
-                      input=canonical({"nonce":nonce}),stdout=subprocess.PIPE,
+                      input=canonical(request),stdout=subprocess.PIPE,
                       stderr=subprocess.DEVNULL,timeout=300,check=True,cwd="/",
                       env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C"})
     check()
@@ -2673,12 +2706,65 @@ def interrupted_new_boot_review(fd, expected, nonce, runner=subprocess.run):
     need(type(raw) is bytes and 0 < len(raw) <= 16384,"candidate_interrupted_new_boot_receipt_size")
     value = json.loads(raw.decode("ascii"),object_pairs_hook=unique)
     need(raw == canonical(value),"candidate_interrupted_new_boot_noncanonical")
+    if approved is not None:
+        need(type(value) is dict and "target" in value,"candidate_interrupted_target_missing")
+        target = value["target"]
+        observed = {k:v for k,v in value.items() if k != "target"}
+        evidence = interrupted_new_boot_evidence(observed,expected,nonce)
+        return interrupted_target_receipt(evidence,target,approved,nonce)
     evidence = interrupted_new_boot_evidence(value,expected,nonce)
     return {"schema":1,"nonce":nonce,"state":"candidate_interrupted_new_boot_reviewed",
             "evidence":evidence,"review_sha256":sha(canonical(evidence)),
             "journal_written":False,"changes_applied":False,"rollback_supported":False,
             "resume_supported":False,"target_dac_verified":False,"kernel_exclusion_proven":False,
             "physical_tpm_verified":False,"automatic_retry":False,"production_ready":False}
+
+
+def interrupted_target_receipt(evidence, target, approved, nonce):
+    """Bind native target review to the exact earlier read-only observation.
+
+    Only an exact prefix of installed stages admits a conventional reverse
+    plan. Do not authorize an alternative order for non-prefix states.
+    """
+    need(sha_value(approved) and sha_value(nonce) and
+         sha(canonical(evidence)) == approved, "candidate_interrupted_target_review_changed")
+    need(type(target) is dict and set(target) == {"target_device","target_group_sha256",
+         "normalized_udev_sha256","account_installed","rule_installed"} and
+         all(sha_value(target[k]) for k in ("target_group_sha256","normalized_udev_sha256")) and
+         all(type(target[k]) is bool for k in ("account_installed","rule_installed")),
+         "candidate_interrupted_target_schema")
+    current, historical = evidence["current_device"], evidence["historical_device"]
+    expected = dict(current,gid=historical["gid"],mode=historical["mode"])
+    need(target["target_device"] == expected, "candidate_interrupted_target_device_changed")
+    positions = [row["position"] == "after" for row in evidence["observations"]]
+    count = sum(positions)
+    need(positions == [i < count for i in range(len(PLAN_STAGES))],
+         "candidate_interrupted_target_nonprefix")
+    need(target["account_installed"] == positions[PLAN_STAGES.index("account")] and
+         target["rule_installed"] == positions[PLAN_STAGES.index("udev_rule")],
+         "candidate_interrupted_target_lifecycle")
+    result = {"schema":1,"observation_sha256":approved,
+              "manifest_sha256":evidence["manifest_sha256"],
+              "historical_journal_sha256":evidence["journal_sha256"],
+              "historical_approval":evidence["approval"],
+              "identity_sha256":evidence["identity_sha256"],
+              "current_boot":evidence["boot"],
+              "current_maintenance_sha256":evidence["maintenance_sha256"],
+              "current_device":current,"target_device":expected,
+              "current_device_stage":evidence["current_device_stage"],
+              "target_group_sha256":target["target_group_sha256"],
+              "udev_inventory_sha256":evidence["udev_inventory_sha256"],
+              "normalized_udev_sha256":target["normalized_udev_sha256"],
+              "activation_invocation":evidence["activation_invocation"],
+              "observations":evidence["observations"],"observed_installed":count,
+              "reviewed_reverse_order":list(reversed(PLAN_STAGES[:count]))}
+    return {"schema":1,"nonce":nonce,"state":"candidate_interrupted_new_boot_target_reviewed",
+            "evidence":result,"target_review_sha256":sha(canonical(result)),
+            "target_dac_reviewed":True,"target_group_verified":True,"udev_inventory_verified":True,
+            "udev_rule_semantics_verified":False,"future_device_dac_verified":False,
+            "journal_written":False,"changes_applied":False,"rollback_supported":False,
+            "resume_supported":False,"kernel_exclusion_proven":False,"physical_tpm_verified":False,
+            "automatic_retry":False,"production_ready":False}
 
 
 INTERRUPTED_ROLLBACK_CONFIRM = "ROLLBACK_REVIEWED_INTERRUPTED_PRIMARY_TPM_BROKER"
@@ -3089,6 +3175,7 @@ def main():
     modes.add_argument("--inspect-installed-candidate", action="store_true")
     modes.add_argument("--review-interrupted-candidate", action="store_true")
     modes.add_argument("--review-interrupted-new-boot", action="store_true")
+    modes.add_argument("--review-interrupted-new-boot-target", action="store_true")
     modes.add_argument("--rollback-interrupted-candidate", action="store_true")
     parser.add_argument("--interrupted-review-sha")
     modes.add_argument("--review-reboot-candidate", action="store_true")
@@ -3127,7 +3214,7 @@ def main():
              "candidate_reverse_migration_scope")
         need(cold or cold_installing or reverse_migration or args.retired_history_sha is None, "candidate_cold_unexpected_history")
         need(args.activate_cold_package or args.restore_cold_package or args.cold_review_sha is None, "candidate_cold_unexpected_review")
-        need(args.rollback_interrupted_candidate or args.interrupted_review_sha is None,
+        need(args.rollback_interrupted_candidate or args.review_interrupted_new_boot_target or args.interrupted_review_sha is None,
              "candidate_interrupted_unexpected_review")
         need(args.retire_runtime_history or cold or cold_installing or args.rollback_interrupted_candidate or args.retirement_exclusion is None,
              "candidate_retirement_unexpected_exclusion")
@@ -3187,16 +3274,22 @@ def main():
                         os.close(fd)
                 finally:
                     fcntl.flock(parent, fcntl.LOCK_UN)
-        elif args.review_interrupted_candidate or args.review_interrupted_new_boot:
-            need(args.confirm is None and sha_value(args.nonce), "candidate_interrupted_review_scope")
+        elif args.review_interrupted_candidate or args.review_interrupted_new_boot or args.review_interrupted_new_boot_target:
+            need(args.confirm is None and sha_value(args.nonce) and
+                 (not args.review_interrupted_new_boot_target or sha_value(args.interrupted_review_sha)),
+                 "candidate_interrupted_review_scope")
             with staging_parent(create=False) as (parent, check):
                 fcntl.flock(parent, fcntl.LOCK_SH | fcntl.LOCK_NB)
                 try:
                     check()
                     fd = os.open(ROOT.name, DIR_FLAGS, dir_fd=parent)
                     try:
-                        method = interrupted_new_boot_review if args.review_interrupted_new_boot else interrupted_review
-                        result = method(fd, args.expected_manifest_sha, args.nonce)
+                        if args.review_interrupted_new_boot_target:
+                            result = interrupted_new_boot_review(fd,args.expected_manifest_sha,args.nonce,
+                                                                approved=args.interrupted_review_sha)
+                        else:
+                            method = interrupted_new_boot_review if args.review_interrupted_new_boot else interrupted_review
+                            result = method(fd,args.expected_manifest_sha,args.nonce)
                         check()
                     finally:
                         os.close(fd)
