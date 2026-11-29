@@ -527,17 +527,20 @@ def history_cursor(value, review_id):
     return value
 
 
-def history_snapshot(parent, manifest, owner, group):
+def history_snapshot(parent, manifest, owner, group, *, journal_name=None):
     """Fingerprint known historical artifacts under existing locks.
 
     No candidate import, system interpreter check, native stage probe,
     historical approval reuse or state migration is performed here.
     """
+    name = HISTORY_ROOT.name if journal_name is None else journal_name
+    need(type(name) is str and "/" not in name and name not in ("", ".", ".."),
+         "candidate_update_history_name")
     try:
-        os.stat(HISTORY_ROOT.name, dir_fd=parent, follow_symlinks=False)
+        os.stat(name, dir_fd=parent, follow_symlinks=False)
     except FileNotFoundError:
         return {"state": "absent", "digest": None, "source_bindings_match": None}
-    with history_locked(parent, HISTORY_ROOT.name, owner, group) as (fd, check):
+    with history_locked(parent, name, owner, group) as (fd, check):
         names = set(os.listdir(fd))
         base = {"transaction.lock", "review.json", "reviewed-policy.pp", "maintenance.json"}
         need(names in (base, base | {"transaction.json"},
@@ -845,7 +848,10 @@ def migration_plan(evidence):
             "changed_domains": groups, "required_steps": steps,
             "old_package_retention_required": True, "identity_retention_required": True,
             "in_place_upgrade_supported": False, "journal_migration_supported": False,
-            "archive_supported": False, "activation_supported": False,
+            "archive_supported": False,
+            "archive_copy_supported": path == "cold_migration_required" and
+                state in ("rolled_back", "recovery_complete") and history["source_bindings_match"] is True,
+            "activation_supported": False,
             "native_baseline_verified": False, "production_ready": False}
 
 
@@ -859,6 +865,164 @@ def review_migration(fd, previous, expected, history_fd, owner=0, group=0,
                 "plan": plan, "plan_sha256": sha(canonical(plan)),
                 "changes_applied": False, "automatic_retry": False,
                 "production_ready": False}
+
+
+ARCHIVE_PREFIX = HISTORY_ROOT.name + "-archive-"
+ARCHIVE_SCRATCH = "." + HISTORY_ROOT.name + "-archive-work-"
+ARCHIVE_CONFIRM = "COPY_TERMINAL_PRIMARY_TPM_BROKER_HISTORY"
+ARCHIVE_ROOT_FILES = {"review.json": 2*1024*1024, "reviewed-policy.pp": 4*1024*1024,
+                      "maintenance.json": 4096, "transaction.json": 32768}
+ARCHIVE_CHILD_FILES = {"proposal.json": 32768, "transaction.json": 32768}
+
+
+def archive_name(previous, history):
+    need(sha_value(previous) and sha_value(history), "candidate_archive_digest")
+    return ARCHIVE_PREFIX + previous + "-" + history
+
+
+def archive_read_files(parent, name, owner, group, completed_recovery):
+    """Copy only the fixed historical artifacts under existing shared locks."""
+    with history_locked(parent, name, owner, group) as (fd, check):
+        expected = set(ARCHIVE_ROOT_FILES) | {"transaction.lock"}
+        if completed_recovery:
+            expected.add("reboot-rollback")
+        need(set(os.listdir(fd)) == expected, "candidate_archive_scope")
+        result = {key: history_private(fd, key, owner, group, limit)
+                  for key, limit in ARCHIVE_ROOT_FILES.items()}
+        result["transaction.lock"] = b""
+        if completed_recovery:
+            with history_locked(fd, "reboot-rollback", owner, group) as (child, check_child):
+                need(set(os.listdir(child)) == set(ARCHIVE_CHILD_FILES) | {"transaction.lock"},
+                     "candidate_archive_scope")
+                for key, limit in ARCHIVE_CHILD_FILES.items():
+                    result["reboot-rollback/"+key] = history_private(child, key, owner, group, limit)
+                result["reboot-rollback/transaction.lock"] = b""
+                check_child()
+        check()
+        return result
+
+
+def archive_write_file(fd, name, content, owner, group):
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC
+    handle = os.open(name, flags, 0o600, dir_fd=fd)
+    with os.fdopen(handle, "wb") as stream:
+        os.fchown(stream.fileno(), owner, group)
+        os.fchmod(stream.fileno(), 0o600)
+        stream.write(content)
+        stream.flush()
+        os.fsync(stream.fileno())
+    if content:
+        need(history_private(fd, name, owner, group, len(content)) == content,
+             "candidate_archive_write_unverified")
+    else:
+        info = os.stat(name, dir_fd=fd, follow_symlinks=False)
+        need(name == "transaction.lock" and stat.S_ISREG(info.st_mode) and
+             info.st_uid == owner and info.st_gid == group and
+             stat.S_IMODE(info.st_mode) == 0o600 and info.st_nlink == 1 and info.st_size == 0,
+             "candidate_archive_lock_unverified")
+
+
+def archive_terminal_history(fd, previous, expected, history_fd, approved, confirmation,
+                             owner=0, group=0, parent_check=lambda: None,
+                             history_check=lambda: None):
+    """Durable private archive copy; never retire the live history or switch packages.
+
+    This is preservation of evidence, not native rollback/baseline proof.
+    Keep every source record unchanged. A separately reviewed retirement
+    operation will still be required before a fresh installation.
+    """
+    need(sha_value(approved) and confirmation == ARCHIVE_CONFIRM,
+         "candidate_archive_confirmation")
+    with update_pair(fd, previous, expected, history_fd, owner, group,
+                     parent_check, history_check, False, True) as (evidence, recheck):
+        plan = migration_plan(evidence)
+        need(sha(canonical(plan)) == approved, "candidate_archive_plan_changed")
+        history = plan["history"]
+        need(plan["archive_copy_supported"] is True and history["state"] in
+             ("rolled_back", "recovery_complete") and sha_value(history["digest"]),
+             "candidate_archive_terminal_history_required")
+        base = directory(history_fd, owner, group, exact=False)[:5]
+        need(base[3:5] == (owner, group), "candidate_archive_parent_owner")
+        target = archive_name(previous, history["digest"])
+        completed = history["state"] == "recovery_complete"
+        active = os.open(ROOT.name, DIR_FLAGS, dir_fd=fd)
+        try:
+            manifest = verified_manifest(active, previous, owner, group)
+            def check():
+                recheck()
+                need(directory(history_fd, owner, group, exact=False)[:5] == base and
+                     verified_manifest(active, previous, owner, group) == manifest,
+                     "candidate_archive_parent_changed")
+            check()
+            need(not any(name.startswith(ARCHIVE_SCRATCH) for name in os.listdir(history_fd)),
+                 "candidate_archive_interrupted_review_required")
+            source = archive_read_files(history_fd, HISTORY_ROOT.name, owner, group, completed)
+            check()
+
+            def verify_copy(name):
+                need(history_snapshot(history_fd, manifest, owner, group,
+                                      journal_name=name) == history and
+                     archive_read_files(history_fd, name, owner, group, completed) == source,
+                     "candidate_archive_copy_changed")
+
+            try:
+                os.stat(target, dir_fd=history_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                scratch = ARCHIVE_SCRATCH + uuid.uuid4().hex
+                os.mkdir(scratch, 0o700, dir_fd=history_fd)
+                os.fsync(history_fd)
+                work = os.open(scratch, DIR_FLAGS, dir_fd=history_fd)
+                child = None
+                try:
+                    os.fchown(work, owner, group)
+                    os.fchmod(work, 0o700)
+                    if completed:
+                        os.mkdir("reboot-rollback", 0o700, dir_fd=work)
+                        child = os.open("reboot-rollback", DIR_FLAGS, dir_fd=work)
+                        os.fchown(child, owner, group)
+                        os.fchmod(child, 0o700)
+                    for name, raw in sorted(source.items()):
+                        if "/" in name:
+                            archive_write_file(child, name.split("/")[1], raw, owner, group)
+                        else:
+                            archive_write_file(work, name, raw, owner, group)
+                    if child is not None:
+                        os.fsync(child)
+                    os.fsync(work)
+                    verify_copy(scratch)
+                    check()
+                    need(archive_read_files(history_fd, HISTORY_ROOT.name, owner, group,
+                                            completed) == source and
+                         stamp(os.stat(scratch, dir_fd=history_fd, follow_symlinks=False)) ==
+                         stamp(os.fstat(work)), "candidate_archive_source_changed")
+                    publish_no_replace(history_fd, scratch, target)
+                    os.fsync(history_fd)
+                    verify_copy(target)
+                    need(stamp(os.stat(target, dir_fd=history_fd, follow_symlinks=False)) ==
+                         stamp(os.fstat(work)), "candidate_archive_destination_changed")
+                finally:
+                    if child is not None:
+                        os.close(child)
+                    os.close(work)
+                written = True
+            else:
+                verify_copy(target)
+                written = False
+            check()
+            need(archive_read_files(history_fd, HISTORY_ROOT.name, owner, group, completed) == source,
+                 "candidate_archive_source_changed")
+            verify_copy(target)
+            check()
+            return {"schema": 1, "state": "candidate_history_archived" if written
+                    else "candidate_history_archive_already_present",
+                    "previous_manifest_sha256": previous, "manifest_sha256": expected,
+                    "plan_sha256": approved, "history": history, "archive": target,
+                    "archive_files_written": written, "source_history_unchanged": True,
+                    "source_history_retired": False, "active_package_changed": False,
+                    "services_changed": False, "native_baseline_verified": False,
+                    "automatic_retry": False, "production_ready": False}
+        finally:
+            os.close(active)
 
 
 SWITCH_CONFIRM = "SWITCH_EXPERIMENTAL_PRIMARY_TPM_BROKER_PACKAGE"
@@ -1263,6 +1427,8 @@ def main():
     modes.add_argument("--stage-update-candidate", action="store_true")
     modes.add_argument("--review-update-candidate", action="store_true")
     modes.add_argument("--review-runtime-migration", action="store_true")
+    modes.add_argument("--archive-runtime-history", action="store_true")
+    parser.add_argument("--migration-plan-sha")
     modes.add_argument("--switch-update-candidate", action="store_true")
     modes.add_argument("--review-restore-candidate", action="store_true")
     modes.add_argument("--restore-update-candidate", action="store_true")
@@ -1298,7 +1464,9 @@ def main():
         reverse = args.review_restore_candidate or args.restore_update_candidate
         need(switching or (args.update_review_sha is None and args.package_exclusion is None),
              "candidate_package_unexpected_switch_fields")
-        need(args.stage_update_candidate or reviewing or switching or args.review_runtime_migration or args.previous_manifest_sha is None,
+        need(args.archive_runtime_history or args.migration_plan_sha is None,
+             "candidate_archive_unexpected_plan")
+        need(args.stage_update_candidate or reviewing or switching or args.review_runtime_migration or args.archive_runtime_history or args.previous_manifest_sha is None,
              "candidate_package_unexpected_previous_digest")
         if not (args.prepare_managed_candidate or args.apply_managed_candidate or args.rollback_managed_candidate or args.prepare_reboot_candidate or args.execute_reboot_candidate):
             need(args.maintenance_sha is None and args.maintenance_confirmation is None,
@@ -1362,6 +1530,16 @@ def main():
                 result = switch_update(fd, args.previous_manifest_sha, args.expected_manifest_sha,
                     hfd, args.update_review_sha, args.confirm, args.package_exclusion,
                     parent_check=check, history_check=hcheck, reverse=reverse)
+        elif args.archive_runtime_history:
+            need(args.nonce is not None and sha_value(args.previous_manifest_sha) and
+                 sha_value(args.expected_manifest_sha) and
+                 args.previous_manifest_sha != args.expected_manifest_sha and
+                 sha_value(args.migration_plan_sha) and args.confirm == ARCHIVE_CONFIRM,
+                 "candidate_archive_confirmation")
+            with staging_parent(create=False) as (fd, check), history_parent() as (hfd, hcheck):
+                result = archive_terminal_history(fd, args.previous_manifest_sha,
+                    args.expected_manifest_sha, hfd, args.migration_plan_sha, args.confirm,
+                    parent_check=check, history_check=hcheck)
         elif args.review_runtime_migration:
             need(args.confirm is None and args.nonce is not None and
                  sha_value(args.previous_manifest_sha) and sha_value(args.expected_manifest_sha) and
