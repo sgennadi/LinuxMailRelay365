@@ -630,58 +630,175 @@ def history_parent():
             os.close(handle)
 
 
-def review_update(fd, previous, expected, history_fd, owner=0, group=0,
-                  parent_check=lambda: None, history_check=lambda: None):
-    """Read-only compatibility review; intentionally no activation token."""
-    need(sha_value(previous) and sha_value(expected) and previous != expected,
-         "candidate_update_previous_digest_required")
+@contextmanager
+def hold_update_history(parent, owner, group):
+    """Hold existing journal locks across a package-only exchange.
+
+    An absent journal cannot be locked without creating it. The operator
+    must exclude all other managers, especially older clients which do
+    not share the package-parent lock. Never create a journal here.
+    """
+    try:
+        os.stat(HISTORY_ROOT.name, dir_fd=parent, follow_symlinks=False)
+    except FileNotFoundError:
+        def check():
+            try:
+                os.stat(HISTORY_ROOT.name, dir_fd=parent, follow_symlinks=False)
+            except FileNotFoundError:
+                return
+            raise ValueError("candidate_update_history_appeared")
+        check()
+        yield check
+        check()
+        return
+    with history_locked(parent, HISTORY_ROOT.name, owner, group) as (fd, original_check):
+        if "reboot-rollback" in os.listdir(fd):
+            with history_locked(fd, "reboot-rollback", owner, group) as (_, child_check):
+                def check():
+                    original_check()
+                    child_check()
+                yield check
+                check()
+        else:
+            yield original_check
+            original_check()
+
+
+def update_slot(previous, expected, reverse):
+    need(sha_value(previous) and sha_value(expected) and previous != expected and
+         type(reverse) is bool, "candidate_update_previous_digest_required")
+    # After activation the original pending name is the exchange slot
+    # containing the prior package. Reverse swaps the exact same pair.
+    return UPDATE_PREFIX + (previous if reverse else expected)
+
+
+@contextmanager
+def update_pair(fd, previous, expected, history_fd, owner, group,
+                parent_check, history_check, reverse, exclusive):
+    target = update_slot(previous, expected, reverse)
     anchor = directory(fd, owner, group)
-    fcntl.flock(fd, fcntl.LOCK_SH | fcntl.LOCK_NB)
+    fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
     try:
         need(not any(n.startswith(STAGE_PREFIX) for n in os.listdir(fd)),
              "candidate_stage_interrupted_review_required")
-        target = UPDATE_PREFIX + expected
         active = os.open(ROOT.name, DIR_FLAGS, dir_fd=fd)
         try:
             pending = os.open(target, DIR_FLAGS, dir_fd=fd)
             try:
                 active_stamp, pending_stamp = stamp(os.fstat(active)), stamp(os.fstat(pending))
+                need(active_stamp[:2] != pending_stamp[:2],
+                     "candidate_update_package_alias")
+                with hold_update_history(history_fd, owner, group) as held:
+                    def check(swapped=False):
+                        parent_check()
+                        history_check()
+                        held()
+                        a, p = (pending, active) if swapped else (active, pending)
+                        parent = directory(fd, owner, group)
+                        need((parent[:5] == anchor[:5] if swapped else parent == anchor) and
+                             stamp(os.stat(ROOT.name, dir_fd=fd, follow_symlinks=False)) ==
+                             stamp(os.fstat(a)) and
+                             stamp(os.stat(target, dir_fd=fd, follow_symlinks=False)) ==
+                             stamp(os.fstat(p)) and
+                             (stamp(os.fstat(active))[:7] == active_stamp[:7] and
+                              stamp(os.fstat(pending))[:7] == pending_stamp[:7] if swapped else
+                              stamp(os.fstat(active)) == active_stamp and
+                              stamp(os.fstat(pending)) == pending_stamp),
+                             "candidate_update_package_changed")
 
-                def check():
-                    parent_check()
-                    history_check()
-                    need(directory(fd, owner, group) == anchor and
-                         stamp(os.fstat(active)) == stamp(os.stat(ROOT.name, dir_fd=fd,
-                         follow_symlinks=False)) == active_stamp and
-                         stamp(os.fstat(pending)) == stamp(os.stat(target, dir_fd=fd,
-                         follow_symlinks=False)) == pending_stamp,
-                         "candidate_update_package_changed")
+                    check()
+                    old = verified_manifest(active, previous, owner, group)
+                    new = verified_manifest(pending, expected, owner, group)
+                    changed = sorted(name for name in FILES if old["files"][name] != new["files"][name])
+                    history = history_snapshot(history_fd, old, owner, group)
+                    compatible = (bool(changed) and set(changed) <= UPDATE_SAFE_FILES and
+                                  history["source_bindings_match"] is not False)
 
-                check()
-                old = verified_manifest(active, previous, owner, group)
-                new = verified_manifest(pending, expected, owner, group)
-                changed = sorted(name for name in FILES if old["files"][name] != new["files"][name])
-                history = history_snapshot(history_fd, old, owner, group)
-                compatible = bool(changed) and set(changed) <= UPDATE_SAFE_FILES and history["source_bindings_match"] is not False
-                need(verified_manifest(active, previous, owner, group) == old and
-                     verified_manifest(pending, expected, owner, group) == new and
-                     history_snapshot(history_fd, old, owner, group) == history,
-                     "candidate_update_review_changed")
-                check()
-                evidence = {"schema": 1, "previous_manifest_sha256": previous,
-                            "manifest_sha256": expected, "changed_files": changed,
-                            "history": history, "verifier_only_compatible": compatible}
-                return {"schema": 1, "state": "candidate_update_compatibility_reviewed",
-                        "evidence": evidence, "review_sha256": sha(canonical(evidence)),
-                        "activation_supported": False, "native_host_verified": False,
-                        "publisher_verified": False, "changes_applied": False,
-                        "production_ready": False}
+                    def recheck(swapped=False):
+                        check(swapped)
+                        need(verified_manifest(active, previous, owner, group) == old and
+                             verified_manifest(pending, expected, owner, group) == new and
+                             history_snapshot(history_fd, old, owner, group) == history,
+                             "candidate_update_review_changed")
+                        check(swapped)
+
+                    recheck()
+                    evidence = {"schema": 1, "previous_manifest_sha256": previous,
+                                "manifest_sha256": expected, "changed_files": changed,
+                                "history": history, "verifier_only_compatible": compatible,
+                                "direction": "reverse" if reverse else "forward",
+                                "exchange_slot": target}
+                    yield evidence, recheck
             finally:
                 os.close(pending)
         finally:
             os.close(active)
     finally:
         fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+def review_update(fd, previous, expected, history_fd, owner=0, group=0,
+                  parent_check=lambda: None, history_check=lambda: None, *, reverse=False):
+    """Read-only compatibility review; not an execution authorization."""
+    with update_pair(fd, previous, expected, history_fd, owner, group,
+                     parent_check, history_check, reverse, False) as (evidence, recheck):
+        recheck()
+        return {"schema": 1, "state": "candidate_update_compatibility_reviewed",
+                "evidence": evidence, "review_sha256": sha(canonical(evidence)),
+                "activation_supported": False, "native_host_verified": False,
+                "publisher_verified": False, "changes_applied": False,
+                "production_ready": False}
+
+
+SWITCH_CONFIRM = "SWITCH_EXPERIMENTAL_PRIMARY_TPM_BROKER_PACKAGE"
+SWITCH_BACK_CONFIRM = "RESTORE_EXPERIMENTAL_PRIMARY_TPM_BROKER_PACKAGE"
+PACKAGE_EXCLUSION = "EXCLUDE_ALL_PRIMARY_TPM_BROKER_PACKAGE_MANAGERS"
+
+
+def exchange(fd, left, right):
+    """Single kernel exchange. No multi-rename or destructive fallback."""
+    fn = getattr(ctypes.CDLL(None, use_errno=True), "renameat2", None)
+    need(fn is not None, "candidate_update_exchange_unavailable")
+    fn.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_int,
+                   ctypes.c_char_p, ctypes.c_uint]
+    fn.restype = ctypes.c_int
+    if fn(fd, os.fsencode(left), fd, os.fsencode(right), 2) != 0:
+        raise OSError(ctypes.get_errno(), "candidate_update_exchange_refused")
+
+
+def switch_update(fd, previous, expected, history_fd, approved, confirmation,
+                  exclusion, owner=0, group=0, parent_check=lambda: None,
+                  history_check=lambda: None, *, reverse=False):
+    """Candidate package-only switch. Never modify or restart the installed broker.
+
+    All executable managed transaction/runtime assets must be identical.
+    The external operator must ensure no old or new manager is executing,
+    including clients that predate the cooperative package-parent lock.
+    Unknown outcomes require a fresh read-only review; never auto-retry.
+    """
+    need(type(reverse) is bool and sha_value(approved) and
+         confirmation == (SWITCH_BACK_CONFIRM if reverse else SWITCH_CONFIRM) and
+         exclusion == PACKAGE_EXCLUSION, "candidate_update_switch_confirmation")
+    with update_pair(fd, previous, expected, history_fd, owner, group,
+                     parent_check, history_check, reverse, True) as (evidence, recheck):
+        need(evidence["verifier_only_compatible"] is True and
+             sha(canonical(evidence)) == approved, "candidate_update_switch_review_changed")
+        # Do not switch while an install or recovery is awaiting Apply.
+        # Even if source bytes match, preserve the original approval context.
+        need(evidence["history"]["state"] in ("absent", "installed", "rolled_back", "recovery_complete"),
+             "candidate_update_switch_history_not_terminal")
+        recheck()
+        exchange(fd, ROOT.name, evidence["exchange_slot"])
+        os.fsync(fd)
+        recheck(True)
+        return {"schema": 1, "state": "candidate_package_restored" if reverse else "candidate_package_switched",
+                "previous_manifest_sha256": previous, "manifest_sha256": expected,
+                "review_sha256": approved, "exchange_slot": evidence["exchange_slot"],
+                "history": evidence["history"], "active_package_changed": True,
+                "previous_package_retained": True, "journals_changed": False,
+                "services_changed": False, "installer_executed": False,
+                "native_host_verified": False, "kernel_exclusion_proven": False,
+                "automatic_retry": False, "production_ready": False}
 
 
 def invoke_verified(fd, expected, nonce, mode, request, timeout, runner):
@@ -1034,6 +1151,11 @@ def main():
     modes.add_argument("--stage-embedded-candidate", action="store_true")
     modes.add_argument("--stage-update-candidate", action="store_true")
     modes.add_argument("--review-update-candidate", action="store_true")
+    modes.add_argument("--switch-update-candidate", action="store_true")
+    modes.add_argument("--review-restore-candidate", action="store_true")
+    modes.add_argument("--restore-update-candidate", action="store_true")
+    parser.add_argument("--update-review-sha")
+    parser.add_argument("--package-exclusion")
     parser.add_argument("--previous-manifest-sha")
     modes.add_argument("--review-managed-candidate", action="store_true")
     modes.add_argument("--inspect-prepared-candidate", action="store_true")
@@ -1059,7 +1181,12 @@ def main():
     try:
         need(args.nonce is None or re.fullmatch(r"[a-f0-9]{64}",args.nonce),
              "candidate_package_nonce")
-        need(args.stage_update_candidate or args.review_update_candidate or args.previous_manifest_sha is None,
+        switching = args.switch_update_candidate or args.restore_update_candidate
+        reviewing = args.review_update_candidate or args.review_restore_candidate
+        reverse = args.review_restore_candidate or args.restore_update_candidate
+        need(switching or (args.update_review_sha is None and args.package_exclusion is None),
+             "candidate_package_unexpected_switch_fields")
+        need(args.stage_update_candidate or reviewing or switching or args.previous_manifest_sha is None,
              "candidate_package_unexpected_previous_digest")
         if not (args.prepare_managed_candidate or args.apply_managed_candidate or args.rollback_managed_candidate or args.prepare_reboot_candidate or args.execute_reboot_candidate):
             need(args.maintenance_sha is None and args.maintenance_confirmation is None,
@@ -1112,14 +1239,25 @@ def main():
             with trusted_root() as fd:
                 result = prepare_managed(fd,args.expected_manifest_sha,args.nonce,
                     args.maintenance_sha,args.selected_id,args.confirm,args.maintenance_confirmation)
-        elif args.review_update_candidate:
+        elif switching:
+            need(args.nonce is not None and sha_value(args.previous_manifest_sha) and
+                 sha_value(args.expected_manifest_sha) and args.previous_manifest_sha != args.expected_manifest_sha and
+                 sha_value(args.update_review_sha) and
+                 args.confirm == (SWITCH_BACK_CONFIRM if reverse else SWITCH_CONFIRM) and
+                 args.package_exclusion == PACKAGE_EXCLUSION,
+                 "candidate_update_switch_confirmation")
+            with staging_parent(create=False) as (fd, check), history_parent() as (hfd, hcheck):
+                result = switch_update(fd, args.previous_manifest_sha, args.expected_manifest_sha,
+                    hfd, args.update_review_sha, args.confirm, args.package_exclusion,
+                    parent_check=check, history_check=hcheck, reverse=reverse)
+        elif reviewing:
             need(args.confirm is None and args.nonce is not None and
                  sha_value(args.previous_manifest_sha) and sha_value(args.expected_manifest_sha) and
                  args.previous_manifest_sha != args.expected_manifest_sha,
                  "candidate_update_review_scope")
             with staging_parent(create=False) as (fd, check), history_parent() as (hfd, hcheck):
                 result = review_update(fd, args.previous_manifest_sha, args.expected_manifest_sha,
-                                       hfd, parent_check=check, history_check=hcheck)
+                                       hfd, parent_check=check, history_check=hcheck, reverse=reverse)
         elif args.stage_embedded_candidate or args.stage_update_candidate:
             need(args.confirm == (UPDATE_CONFIRM if args.stage_update_candidate else STAGE_CONFIRM)
                  and args.nonce is not None and
