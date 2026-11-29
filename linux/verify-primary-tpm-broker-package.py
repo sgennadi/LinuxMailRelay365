@@ -2252,6 +2252,177 @@ def cold_install(fd, previous, expected, history_fd, nonce, history_sha, identit
         return result
 
 
+# Same-boot read-only inspection can use an independently verified older
+# package too. Never run a newer coordinator against historical evidence.
+INTERRUPTED_PROBE = r"""
+import json
+import os
+from pathlib import Path
+import sys
+
+if not (os.geteuid() == os.getegid() == 0 and sys.flags.isolated and sys.dont_write_bytecode):
+    raise ValueError("broker_interrupted_root_required")
+root = Path("/opt/linuxmailrelay365/primary-tpm-broker-candidate")
+sys.path.insert(0, str(root))
+import m365_tpm_broker_installer as I
+C, T, M = I.C, I.T, I.M
+need = T.need
+raw = sys.stdin.buffer.read(4097)
+request = json.loads(raw.decode("ascii"), object_pairs_hook=T.unique)
+need(C.HERE == root and len(raw) <= 4096 and type(request) is dict and
+     set(request) == {"nonce"} and T.sha(request["nonce"]) and raw == T.canonical(request),
+     "broker_interrupted_request")
+inspector = C.load_preview()
+with C.files.open_trusted_directory(I.ROOT.parent) as parent:
+    fd = os.open(I.ROOT.name, C.files.DIR_FLAGS, dir_fd=parent)
+    try:
+        anchor = C.files.directory_id(fd, 0, 0, 0o700)
+        def check_path():
+            current = os.stat(I.ROOT.name, dir_fd=parent, follow_symlinks=False)
+            need(C.files.directory_id(fd, 0, 0, 0o700) == anchor and
+                 (current.st_dev, current.st_ino) == anchor[:2],
+                 "broker_interrupted_journal_changed")
+        # Existing original journal, shared lock, no recovery child. The
+        # reader's artifact set rejects incomplete preparation and scratch.
+        with I.read_prepared(fd, check_path, installed=True) as record:
+            state = record.read()
+            need(state["phase"] in ("install", "rollback"),
+                 "broker_interrupted_not_in_progress")
+            review, pp = C.read_review(record)
+            bound = C.files.read_regular(fd, I.BINDING, 0, 0, 0o600, I.MAX_BINDING)
+            binding = json.loads(bound.decode("ascii"), object_pairs_hook=T.unique)
+            approval, maintenance = state["approval"], binding["maintenance"]
+            need(bound == I.binding_bytes(record, maintenance, approval) and
+                 review["id"] == state["id"] and state["plan"]["preview"] == T.digest(review),
+                 "broker_interrupted_review_binding")
+
+            def guard(stage=None, direction=None):
+                need((stage, direction) == (None, None), "broker_interrupted_read_only")
+                record.check()
+                I.verify_binding(record, bound)
+                need(record.read() == state and C.read_review(record) == (review, pp) and
+                     inspector.platform() == review["boot"] and
+                     C.identity.read_primary_snapshot().approval_digest() == review["identity"],
+                     "broker_interrupted_history_boot_or_identity_changed")
+                inspector.postfix_evidence()
+                record.check()
+
+            def maintenance_check():
+                sampled = M.native_review(inspector)
+                need(sampled["digest"] == maintenance and
+                     sampled["digest"] == T.digest(sampled["evidence"]) and
+                     sampled["kernel_exclusion_proven"] is False and
+                     sampled["operator_exclusion_required"] is True,
+                     "broker_interrupted_maintenance_changed")
+
+            guard()
+            maintenance_check()
+            with C.native_coordinator(review, pp, guard, inspector) as coordinator:
+                need(coordinator.plan() == state["plan"], "broker_interrupted_plan_changed")
+                def sample():
+                    result = []
+                    for index, item in enumerate(state["plan"]["stages"]):
+                        coordinator.global_guard()
+                        actual = T.observe(item, coordinator.probe)
+                        if state["pending"] is None or item["name"] != state["pending"]["name"]:
+                            need(actual == item["after" if index < state["completed"] else "before"],
+                                 "broker_interrupted_unexpected_stage")
+                        result.append({"name":item["name"],"fingerprint":actual})
+                    coordinator.global_guard()
+                    return result
+                first = sample()
+                need(sample() == first and coordinator.plan() == state["plan"],
+                     "broker_interrupted_observation_changed")
+            maintenance_check()
+            guard()
+            sys.stdout.buffer.write(T.canonical({
+                "schema":1,"nonce":request["nonce"],"state":"interrupted_install_observed",
+                "journal":state,"maintenance":maintenance,"identity":review["identity"],
+                "boot":review["boot"],"observations":first,"changes_applied":False}))
+    finally:
+        os.close(fd)
+"""
+
+
+def interrupted_evidence(value, expected, nonce):
+    """Independently validate every stage and derive rollback-only intent."""
+    need(sha_value(expected) and sha_value(nonce) and type(value) is dict and
+         set(value) == {"schema","nonce","state","journal","maintenance","identity",
+                        "boot","observations","changes_applied"} and
+         type(value["schema"]) is int and value["schema"] == 1 and value["nonce"] == nonce and
+         value["state"] == "interrupted_install_observed" and value["changes_applied"] is False and
+         all(sha_value(value[k]) for k in ("maintenance","identity")) and
+         type(value["boot"]) is str and str(uuid.UUID(value["boot"])) == value["boot"],
+         "candidate_interrupted_receipt")
+    cursor = value["journal"]
+    need(type(cursor) is dict and type(cursor.get("id")) is str and
+         re.fullmatch(r"[a-f0-9]{32}",cursor["id"]) and cursor.get("phase") in ("install","rollback") and
+         "pending" in cursor, "candidate_interrupted_cursor")
+    # Reuse exact plan/revision validation, then check the outstanding
+    # intention separately. Never silently treat an incomplete cursor as final.
+    history_cursor(dict(cursor, pending=None), cursor["id"])
+    pending = cursor["pending"]
+    count, phase = cursor["completed"], cursor["phase"]
+    if pending is not None:
+        need(type(pending) is dict and
+             ((phase == "install" and count < len(PLAN_STAGES) and
+               pending == {"name":PLAN_STAGES[count],"direction":"install"}) or
+              (phase == "rollback" and count > 0 and
+               pending == {"name":PLAN_STAGES[count-1],"direction":"rollback"})),
+             "candidate_interrupted_pending")
+    observed = value["observations"]
+    need(type(observed) is list and len(observed) == len(PLAN_STAGES),
+         "candidate_interrupted_observations")
+    states = []
+    for index, (item, stage) in enumerate(zip(observed,cursor["plan"]["stages"])):
+        need(type(item) is dict and set(item) == {"name","fingerprint"} and
+             item["name"] == stage["name"] and item["fingerprint"] in (stage["before"],stage["after"]),
+             "candidate_interrupted_foreign_or_partial_stage")
+        position = "after" if item["fingerprint"] == stage["after"] else "before"
+        if pending is None or item["name"] != pending["name"]:
+            need(position == ("after" if index < count else "before"),
+                 "candidate_interrupted_unexpected_stage")
+        states.append({"name":item["name"],"position":position,"fingerprint":item["fingerprint"]})
+    effective = [item["name"] for item in states if item["position"] == "after"]
+    pending_position = next((item["position"] for item in states
+                            if pending is not None and item["name"] == pending["name"]), None)
+    return {"schema":1,"manifest_sha256":expected,"journal_sha256":sha(canonical(cursor)),
+            "approval":cursor["approval"],"review_sha256":cursor["plan"]["preview"],
+            "identity_sha256":value["identity"],"maintenance_sha256":value["maintenance"],
+            "boot":value["boot"],"transaction_id":cursor["id"],"phase":phase,
+            "revision":cursor["revision"],"completed":count,"pending":pending,
+            "pending_position":pending_position,"observations":states,
+            "observed_installed":len(effective),"rollback_order":list(reversed(effective))}
+
+
+def interrupted_review(fd, expected, nonce, runner=subprocess.run):
+    """Read-only report, not execution permission. No automatic resume."""
+    need(sha_value(nonce), "candidate_interrupted_nonce")
+    verified = verify(fd, expected)
+    anchor = stamp(os.fstat(fd))
+    def check():
+        need(stamp(os.stat(str(ROOT), follow_symlinks=False)) ==
+             stamp(os.fstat(fd)) == anchor, "candidate_interrupted_package_changed")
+    check()
+    response = runner(["/usr/bin/python3","-I","-B","-c",INTERRUPTED_PROBE],
+                      input=canonical({"nonce":nonce}), stdout=subprocess.PIPE,
+                      stderr=subprocess.DEVNULL, timeout=300, check=True, cwd="/",
+                      env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C"})
+    check()
+    need(verify(fd, expected) == verified, "candidate_interrupted_package_changed")
+    check()
+    raw = response.stdout
+    need(type(raw) is bytes and 0 < len(raw) <= 8192, "candidate_interrupted_receipt_size")
+    value = json.loads(raw.decode("ascii"), object_pairs_hook=unique)
+    need(raw == canonical(value), "candidate_interrupted_receipt_noncanonical")
+    evidence = interrupted_evidence(value, expected, nonce)
+    return {"schema":1,"nonce":nonce,"state":"candidate_interrupted_install_reviewed",
+            "evidence":evidence,"review_sha256":sha(canonical(evidence)),
+            "native_stage_observations_verified":True,"journal_written":False,
+            "changes_applied":False,"rollback_supported":False,"resume_supported":False,
+            "kernel_exclusion_proven":False,"automatic_retry":False,"production_ready":False}
+
+
 def installed_review(fd, expected, nonce, runner=subprocess.run):
     return prepared_review(fd, expected, nonce, runner, installed=True)
 
@@ -2449,6 +2620,7 @@ def main():
     modes.add_argument("--prepare-managed-candidate", action="store_true")
     modes.add_argument("--apply-managed-candidate", action="store_true")
     modes.add_argument("--inspect-installed-candidate", action="store_true")
+    modes.add_argument("--review-interrupted-candidate", action="store_true")
     modes.add_argument("--review-reboot-candidate", action="store_true")
     modes.add_argument("--prepare-reboot-candidate", action="store_true")
     modes.add_argument("--execute-reboot-candidate", action="store_true")
@@ -2524,6 +2696,20 @@ def main():
                     args.maintenance_confirmation,args.retirement_exclusion,selected=args.selected_id,
                     approval=args.approval_sha,parent_check=check,history_check=hcheck,
                     restoring=reinstalling,newer_history_sha=args.newer_history_sha)
+        elif args.review_interrupted_candidate:
+            need(args.confirm is None and sha_value(args.nonce), "candidate_interrupted_review_scope")
+            with staging_parent(create=False) as (parent, check):
+                fcntl.flock(parent, fcntl.LOCK_SH | fcntl.LOCK_NB)
+                try:
+                    check()
+                    fd = os.open(ROOT.name, DIR_FLAGS, dir_fd=parent)
+                    try:
+                        result = interrupted_review(fd, args.expected_manifest_sha, args.nonce)
+                        check()
+                    finally:
+                        os.close(fd)
+                finally:
+                    fcntl.flock(parent, fcntl.LOCK_UN)
         elif args.execute_reboot_candidate:
             need(os.geteuid() == os.getegid() == 0 and sys.flags.isolated and
                  sys.dont_write_bytecode and args.nonce is not None,
