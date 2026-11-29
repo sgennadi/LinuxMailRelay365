@@ -461,6 +461,7 @@ BROKER_REBOOT
                 done
                 if test "${LMR365_KVM_TPM_BROKER_REBOOT_ROLLBACK_ACCEPTANCE:-false}" = true; then
                     for expected in \
+                        'LMR365_BROKER_REBOOT_ROLLBACK_SEALED=third_boot_audit' \
                         'LMR365_BROKER_REBOOT_ROLLBACK_PLAN=separate_current_boot_approval' \
                         'LMR365_BROKER_REBOOT_ROLLBACK=all_seven_native_stages' \
                         'LMR365_BROKER_REBOOT_ROLLBACK_BASELINE=verified_current_boot' \
@@ -468,6 +469,34 @@ BROKER_REBOOT
                         'LMR365_BROKER_REBOOT_ROLLBACK_REPEAT=no_mutation' \
                         'LMR365_BROKER_REBOOT_FUTURE_DAC_TESTED=no'; do
                         grep -Fxq "$expected" "$work/tpm-broker-reboot"
+                    done
+                fi
+                if test "${LMR365_KVM_TPM_BROKER_REBOOT_ROLLBACK_ACCEPTANCE:-false}" = true; then
+                    # Verify persistence after another genuine reboot; no
+                    # device permission repair or broker start is allowed.
+                    rollback_boot="$(ssh "${ssh_opts[@]}" ci@127.0.0.1 'cat /proc/sys/kernel/random/boot_id')"
+                    test "$rollback_boot" = "$new_boot"
+                    ssh "${ssh_opts[@]}" ci@127.0.0.1 'sudo systemctl reboot' >/dev/null 2>&1 || true
+                    rebooted=no
+                    for i in $(seq 1 100); do
+                        final_boot="$(ssh "${ssh_opts[@]}" ci@127.0.0.1 'cat /proc/sys/kernel/random/boot_id' 2>/dev/null || true)"
+                        if [[ "$final_boot" =~ ^[0-9a-f-]{36}$ ]] && test "$final_boot" != "$rollback_boot" && test "$final_boot" != "$old_boot"; then
+                            rebooted=yes
+                            break
+                        fi
+                        sudo kill -0 "$(sudo cat "$work/vm.pid")"
+                        sleep 5
+                    done
+                    test "$rebooted" = yes || { echo LMR365_BROKER_THIRD_BOOT_TIMEOUT; exit 1; }
+                    ssh "${ssh_opts[@]}" ci@127.0.0.1 \
+                        'state=$(sudo timeout 180 systemctl is-system-running --wait || true); case "$state" in running|degraded) ;; *) exit 1;; esac; sudo env GITHUB_ACTIONS=true LMR365_KVM_TPM_BROKER_INSTALL_ACCEPTANCE=true LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE=true timeout 300 python3 -I -B /usr/local/libexec/lmr365-kvm-vtpm/rocky_vm_primary_broker_reboot.py --verify-restored' | tee "$work/tpm-broker-third-boot"
+                    for expected in \
+                        'LMR365_BROKER_THIRD_BOOT=distinct_boot' \
+                        'LMR365_BROKER_THIRD_BOOT_BASELINE=broker_absent_postfix_unchanged' \
+                        'LMR365_BROKER_THIRD_BOOT_DAC=baseline_preserved' \
+                        'LMR365_BROKER_THIRD_BOOT_HISTORY=unchanged' \
+                        'LMR365_BROKER_THIRD_BOOT_PHYSICAL_TPM_TESTED=no'; do
+                        grep -Fxq "$expected" "$work/tpm-broker-third-boot"
                     done
                 fi
                 echo LMR365_BROKER_REBOOT_GUEST=discard_after_acceptance
