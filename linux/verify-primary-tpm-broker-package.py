@@ -3527,7 +3527,7 @@ def execute_prepared_interrupted_recovery(fd, expected, history_fd, package_pare
 def progress_interrupted_recovery(fd, expected, history_fd, package_parent_fd, nonce,
                                   proposal_sha=None,journal_sha=None,approved=None,confirmation=None,
                                   maintenance_confirmation=None,exclusion=None,
-                                  parent_check=lambda: None,history_check=lambda: None,runner=subprocess.run):
+                                  parent_check=lambda: None,history_check=lambda: None,runner=subprocess.run,owner=0,group=0):
     """Caller holds exclusive package lock; review is read-only, resume is distinct."""
     resuming = confirmation == INTERRUPTED_PROGRESS_RESUME
     need(all(sha_value(x) for x in (expected,nonce)) and
@@ -3538,20 +3538,20 @@ def progress_interrupted_recovery(fd, expected, history_fd, package_parent_fd, n
          "candidate_interrupted_progress_confirmation")
     parent_check()
     history_check()
-    manifest = verified_manifest(fd,expected,0,0)
+    manifest = verified_manifest(fd,expected,owner,group)
     package_stamp = stamp(os.fstat(fd))
 
     def check_package():
         parent_check()
         history_check()
         need(stamp(os.fstat(fd)) == stamp(os.stat(ROOT.name,dir_fd=package_parent_fd,follow_symlinks=False)) ==
-             package_stamp and verified_manifest(fd,expected,0,0) == manifest,
+             package_stamp and verified_manifest(fd,expected,owner,group) == manifest,
              "candidate_interrupted_progress_package_changed")
 
     def snapshot():
         check_package()
-        with history_locked(history_fd,HISTORY_ROOT.name,0,0) as (_,original_check):
-            source = archive_read_files(history_fd,HISTORY_ROOT.name,0,0,False)
+        with history_locked(history_fd,HISTORY_ROOT.name,owner,group) as (_,original_check):
+            source = archive_read_files(history_fd,HISTORY_ROOT.name,owner,group,False)
             historical = json.loads(source["transaction.json"].decode("ascii"),object_pairs_hook=unique)
             need(type(historical) is dict and type(historical.get("id")) is str and
                  re.fullmatch(r"[a-f0-9]{32}",historical["id"]),
@@ -3559,11 +3559,11 @@ def progress_interrupted_recovery(fd, expected, history_fd, package_parent_fd, n
             name = INTERRUPTED_RECOVERY_PREFIX + historical["id"]
             need(interrupted_recovery_entries(history_fd) == {name},
                  "candidate_interrupted_progress_competing_evidence")
-            with history_locked(history_fd,name,0,0) as (child,child_check):
+            with history_locked(history_fd,name,owner,group) as (child,child_check):
                 need(set(os.listdir(child)) == {"transaction.lock","proposal.json","transaction.json"},
                      "candidate_interrupted_progress_artifacts")
-                saved,saved_sha = history_json(child,"proposal.json",0,0)
-                state,state_sha = history_json(child,"transaction.json",0,0)
+                saved,saved_sha = history_json(child,"proposal.json",owner,group)
+                state,state_sha = history_json(child,"transaction.json",owner,group)
                 initial = interrupted_progress_bundle(source,manifest,expected,saved,state)
                 child_check()
                 original_check()
