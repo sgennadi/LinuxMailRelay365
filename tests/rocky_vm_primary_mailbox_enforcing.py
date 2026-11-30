@@ -9,11 +9,15 @@ Synthetic auth is an explicit
 test dependency, never part of the manager's production CLI.
 """
 import importlib.util
+import json
 import os
+import pwd
 from pathlib import Path
 import stat
 import subprocess
 import sys
+import time
+import uuid
 
 HERE=Path(__file__).resolve().parent
 MARKER=Path("/run/lmr365-disposable-primary-mailbox-vm")
@@ -78,6 +82,117 @@ def prepare_fixture_labels(C,config,queue,parent):
     O.P.empty_queue(queue)
     need(C.native_selinux_mode()=="enforcing","fixture_enforcement_changed")
     print("LMR365_PRIMARY_VM_FIXTURE_POLICY=exact_context_baseline",flush=True)
+
+
+def observe_as_recipient(D,request,config,queue,parent):
+    # The real product scanner permanently drops privileges. Isolate that
+    # operation in a child inheriting the already-held fixture workflow locks.
+    readfd,writefd=os.pipe()
+    pid=os.fork()
+    if pid==0:
+        os.close(readfd)
+        try:
+            report=D.local_operation("local-mailbox",request,config,queue,parent,None,None)
+            account=pwd.getpwuid(os.getuid())
+            need(account.pw_name==request["recipient"].split("@")[0] and
+                 os.getresuid()==(account.pw_uid,)*3 and os.getresgid()==(account.pw_gid,)*3 and
+                 not os.getgroups(),"fixture_scanner_not_recipient")
+            data=json.dumps(report,separators=(",",":")).encode("ascii")
+            need(len(data)<=4096 and os.write(writefd,data)==len(data),"fixture_observation_receipt")
+        except BaseException:
+            os._exit(2)
+        os._exit(0)
+    os.close(writefd)
+    try:
+        with os.fdopen(readfd,"rb") as stream:
+            data=stream.read(4097)
+    finally:
+        _,status=os.waitpid(pid,0)
+    need(status==0 and 0<len(data)<=4096,"native_local_mailbox_observation_failed")
+    return json.loads(data)
+
+
+def verify_local_delivery(D,config,queue,parent,revision):
+    # Only the boot-bound disposable fixture calls this. No production or
+    # externally routable recipient; native local policy must match first.
+    user="lmr365localprobe"
+    try:
+        pwd.getpwnam(user)
+    except KeyError:
+        pass
+    else:
+        raise RuntimeError("existing_local_fixture_account")
+    host=command("/usr/sbin/postconf","-h","-x","myhostname").decode("ascii").strip()
+    need(D.P.DNS.fullmatch(host),"fixture_local_hostname_unsupported")
+    request={"run_id":uuid.uuid4().hex,"recipient":user+"@"+host,
+             "backup_sha256":revision}
+    need(not D.P.ROOT.exists() and not Path("/home",user).exists() and
+         not Path("/var/spool/mail",user).exists() and
+         not Path("/var/mail",user).exists(),"existing_local_fixture_state")
+    need(command("/usr/sbin/postqueue","-j").strip()==b"" and
+         command("/usr/sbin/postconf","-h","inet_interfaces").strip()==b"loopback-only",
+         "local_fixture_queue_or_listener")
+    command("/usr/sbin/useradd","-m","-U","-s","/bin/bash",user)
+    account=D.P.local_account(user)
+    need(account["home"]=="/home/"+user,"fixture_home_mismatch")
+    # Product functions must prove the reviewed native local route; OAuth
+    # identity must never be needed for this path.
+    from unittest.mock import patch
+    with patch.object(D.A,"installed_snapshot",side_effect=AssertionError("no OAuth for local mail")), \
+         patch.object(D.C,"enforcing_pem_snapshot",side_effect=AssertionError("no PEM for local mail")):
+        review=D.local_operation("local-preview",request,config,queue,parent,None,None)
+        sha=review["plan_sha256"]
+        need(review["status"]=="local_review_ready" and D.X.sha(sha) and
+             review["recipient"]==request["recipient"] and not review["mail_sent"] and
+             not review["mailbox_verified"],"native_local_review_failed")
+        try:
+            D.local_operation("local-submit",request,config,queue,parent,sha,"wrong")
+        except ValueError:
+            pass
+        else:
+            raise RuntimeError("local_wrong_approval_accepted")
+        need(not D.P.ROOT.exists(),"local_wrong_approval_created_ledger")
+        submission=D.local_operation("local-submit",request,config,queue,parent,sha,D.LOCAL_CONFIRM)
+        need(submission["status"]=="local_submission_recorded" and
+             submission["submission"]=="local_submission_accepted" and
+             not submission["mailbox_verified"] and not submission["automatic_retry"],
+             "native_local_submission_failed")
+        # Poll observation only; never resubmit or flush a queue.
+        deadline=time.monotonic()+45
+        while True:
+            trace=D.trace_local_migration(request)
+            outcome=trace["outcome"]
+            if outcome.get("transport")=="local_agent_accepted" and outcome.get("queue")=="not_observed":
+                break
+            need(time.monotonic()<deadline and outcome.get("transport") not in ("deferred","bounced"),
+                 "native_local_trace_unverified")
+            time.sleep(1)
+        need(D.P.QID.fullmatch(outcome.get("queue_id","")) and
+             outcome.get("dsn","").startswith("2.") and not trace["mailbox_verified"] and
+             not trace["automatic_retry"],"native_local_trace_invalid")
+        observation=observe_as_recipient(D,request,config,queue,parent)
+        need(observation["status"]=="local_mailbox_observation" and
+             observation["observation"]=="message_observed" and observation["mailbox_verified"] and
+             not observation["mailbox_modified"] and not observation["content_exported"] and
+             not observation["mail_sent"] and not observation["automatic_retry"] and
+             observation["request_sha256"]==D.P.digest(D.P.canonical(request)),
+             "native_recipient_mailbox_not_verified")
+        ledger=D.P.ledger_file(request).read_bytes()
+        try:
+            D.local_operation("local-submit",request,config,queue,parent,sha,D.LOCAL_CONFIRM)
+        except FileExistsError:
+            pass
+        else:
+            raise RuntimeError("local_duplicate_run_not_refused")
+        need(D.P.ledger_file(request).read_bytes()==ledger and
+             command("/usr/sbin/postqueue","-j").strip()==b"" and
+             D.C.native_selinux_mode()=="enforcing","native_local_repeat_changed_state")
+    # Only the freshly created disposable recipient is removed. The run
+    # ledger is retained for acceptance evidence. No production mail touched.
+    command("/usr/sbin/userdel","-r",user)
+    print("LMR365_PRIMARY_VM_LOCAL_MAIL=product_native_recipient_observed",flush=True)
+    print("LMR365_PRIMARY_VM_LOCAL_QUEUE=correlated_and_empty",flush=True)
+    print("LMR365_PRIMARY_VM_LOCAL_DUPLICATE=refused_without_resubmit",flush=True)
 
 
 def main():
@@ -224,6 +339,9 @@ def main():
              not Path("/var/lib/linuxmailrelay365-postfix-probes").exists(),
              "native_running_preview_changed_baseline")
         print("LMR365_PRIMARY_VM_RUNNING_PROBE=product_preview_v2_no_mail",flush=True)
+        verify_local_delivery(D,config,queue,parent,revision)
+        need(X.snapshot(config,0,policy)==after and X.load_backup(parent,revision,0,policy)==(info,files) and
+             command("/usr/sbin/postqueue","-j").strip()==b"","native_local_probe_changed_route")
         # Fixture-only stop after a fully verified successful start. The
         # product itself never stops/restores an uncertain running candidate.
         command("/usr/bin/systemctl","stop","postfix.service")
