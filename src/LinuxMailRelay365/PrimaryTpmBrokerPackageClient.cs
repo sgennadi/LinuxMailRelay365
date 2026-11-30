@@ -1311,6 +1311,36 @@ internal static class PrimaryTpmBrokerPackageClient
             var approved=ParseInterruptedPreparedReview(preparedRaw,nextNonce,reviewCheck,saved);
             if(!approved.SameReview(saved) || approved.ReviewSha is null ||
                 approved.ReviewSha==reviewed.TargetSha)return false;
+            var discoveryCheck=BuildInterruptedDiscovery(nextNonce,reviewed);
+            if(!discoveryCheck.Script.Contains(" --discover-interrupted-recovery <<'",StringComparison.Ordinal))return false;
+            var absent=new SortedDictionary<string,object?>(StringComparer.Ordinal){
+                ["schema"]=1,["nonce"]=nextNonce,["state"]="candidate_interrupted_recovery_absent",
+                ["manifest_sha256"]=check.ManifestSha,["original_journal_sha256"]=evidence["journal_sha256"],
+                ["journal_written"]=false,["changes_applied"]=false,["rollback_supported"]=false,
+                ["automatic_retry"]=false,["production_ready"]=false};
+            if(ParseInterruptedDiscovery(JsonSerializer.Serialize(absent),nextNonce,discoveryCheck,reviewed) is not null)
+                return false;
+            var rediscovered=ParseInterruptedDiscovery(preparedRaw,nextNonce,discoveryCheck,reviewed);
+            if(rediscovered is null || !rediscovered.SameReview(approved) || rediscovered.ReviewSha!=approved.ReviewSha)
+                return false;
+            foreach(var changed in new (string Key,object? Value)[]{
+                ("original_journal_sha256",new string('0',64)),("nonce",nonce),
+                ("journal_written",true),("rollback_supported",true),
+                ("state","candidate_interrupted_recovery_progressed")})
+            {
+                var bad=new SortedDictionary<string,object?>(absent,StringComparer.Ordinal){[changed.Key]=changed.Value};
+                try{ParseInterruptedDiscovery(JsonSerializer.Serialize(bad),nextNonce,discoveryCheck,reviewed);return false;}
+                catch(InvalidDataException){}
+            }
+            foreach(var changed in new (string Key,object? Value)[]{
+                ("recovery_directory",directory+"/foreign"),("original_journal_sha256",new string('0',64)),
+                ("proposal_sha256",journal),("recovery_journal_sha256",evidence["journal_sha256"]),
+                ("current_boot",previous),("observation_sha256",new string('0',64))})
+            {
+                var bad=new SortedDictionary<string,object?>(preparedEvidence,StringComparer.Ordinal){[changed.Key]=changed.Value};
+                try{ParseInterruptedDiscovery(PreparedReview(bad),nextNonce,discoveryCheck,reviewed);return false;}
+                catch(InvalidDataException){}
+            }
             foreach(var changed in new (string Key,object? Value)[]{
                 ("proposal_sha256",new string('0',64)),("recovery_journal_sha256",new string('0',64)),
                 ("current_boot",previous),("maintenance_sha256",new string('0',64)),
