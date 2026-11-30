@@ -41,7 +41,7 @@ internal sealed partial class MainForm
             Dock=DockStyle.Top,Multiline=true,ReadOnly=true,ScrollBars=ScrollBars.Vertical,Height=82,
             Text="Host: "+endpoint.Username+"@"+endpoint.Host+":"+endpoint.Port+Environment.NewLine+
                 "Changes the common outbound transport to one M365 sender. From and envelope sender are rewritten. "+
-                "Local routes and existing SMTP listeners must be preserved. Ordinary route: active PEM or managed TPM2 identity. Experimental Enforcing offline transaction: PEM only; no service start or ACL support. "+
+                "Local routes and existing SMTP listeners must be preserved. Ordinary route: active PEM or managed TPM2 identity. Experimental Enforcing transaction: PEM only; explicit controlled Start; no ACL support. "+
                 "Start with Test SMTP AUTH (no mail): Postfix can remain running. Offline operations require stopped Postfix and empty queues."
         };
         var inputs=new TableLayoutPanel { Dock=DockStyle.Top,AutoSize=true,ColumnCount=2,RowCount=3 };
@@ -60,7 +60,7 @@ internal sealed partial class MainForm
         var maintenance=new CheckBox { AutoSize=true,Dock=DockStyle.Top,Text=
             "Postfix is stopped; queues are empty; I prevent concurrent mail, starts, edits and runtime updates." };
         var enforcingMode=new CheckBox { AutoSize=true,Dock=DockStyle.Top,ForeColor=Color.DarkOrange,Text=
-            "Experimental SELinux Enforcing offline transaction (PEM only; disposable lab; no Start)" };
+            "Experimental SELinux Enforcing transaction (PEM only; disposable lab)" };
         void WrapMaintenance()
         {
             maintenance.MaximumSize=new Size(Math.Max(180,dialog.ClientSize.Width-36),0);
@@ -123,7 +123,7 @@ internal sealed partial class MainForm
             restore.Enabled=inspect.Enabled && inspectedSha==recovery.Text.Trim() &&
                 inspectedPhase is "after" or "pipe_only";
             verifyApplied.Enabled=inspect.Enabled && inspectedSha==recovery.Text.Trim() &&
-                inspectedPhase=="after" && target && !enforcingMode.Checked;
+                inspectedPhase=="after" && target;
             start.Enabled=verifyApplied.Enabled && verifiedApplied is not null &&
                 verifiedApplied.Sha==recovery.Text.Trim() && verifiedIdentity==identity &&
                 PrimaryMailboxOfflineClient.IsSha(verifiedApplied.RuntimeSha);
@@ -338,7 +338,7 @@ internal sealed partial class MainForm
                 report.Text="Applied offline; Postfix remains stopped."+Environment.NewLine+
                     "Recovery: /var/lib/linuxmailrelay365-primary-mailbox-recovery/"+plan.Sha+
                     Environment.NewLine+"Inspect backup to verify the exact current pair. "+
-                    (labeled?"Do not start the Enforcing candidate. Inspect and Restore the lab configuration; Start and delivery acceptance remain blocked.":
+                    (labeled?"Inspect and separately reverify the Enforcing candidate before controlled Start. The running-route delivery probe is not yet enabled for this mode.":
                         "Native postfix check and service start are separate administrator tasks; delivery remains unverified.");
                 status.Text="Applied offline. Inspect backup before any further action.";
                 status.ForeColor=Color.SeaGreen;
@@ -369,18 +369,20 @@ internal sealed partial class MainForm
         {
             if(!verifyApplied.Enabled || inspectedSha is not { } sha || inspectedPhase!="after" ||
                 recovery.Text.Trim()!=sha || !TryTarget(out var identity)) return;
+            bool labeled=enforcingMode.Checked;
             ClearVerified();Update();
-            if(!ConfirmDestructive("Reverify applied primary mailbox",
+            if(!ConfirmDestructive(labeled?"Reverify applied Enforcing PEM route":"Reverify applied primary mailbox",
                 TargetDescription(identity)+Environment.NewLine+"Recovery SHA-256: "+sha+Environment.NewLine+
                 "Recheck the exact applied configuration and original installed runtime, with fresh SMTP AUTH. "+
                 "No service start, configuration change or message submission.",
-                PrimaryMailboxOfflineClient.Auth,dialog)) return;
+                labeled?PrimaryMailboxOfflineClient.EnforcingVerify:PrimaryMailboxOfflineClient.Auth,dialog)) return;
             await RunAsync("Rechecking applied configuration and SMTP AUTH...",async () =>
             {
                 if(inspectedSha!=sha || inspectedPhase!="after" || recovery.Text.Trim()!=sha ||
                     !TryTarget(out var current) || current!=identity)
                     throw new InvalidOperationException("Verification context changed.");
-                var result=await LinuxAsync("verify-applied",identity,sha,PrimaryMailboxOfflineClient.Auth);
+                var result=labeled?await LinuxAsync("enforcing-verify",identity,sha,PrimaryMailboxOfflineClient.EnforcingVerify):
+                    await LinuxAsync("verify-applied",identity,sha,PrimaryMailboxOfflineClient.Auth);
                 verifiedApplied=result;verifiedIdentity=identity;
                 report.Text=TargetDescription(identity)+Environment.NewLine+"Recovery SHA-256: "+sha+
                     Environment.NewLine+"Runtime SHA-256: "+result.RuntimeSha+
@@ -395,14 +397,15 @@ internal sealed partial class MainForm
             if(!start.Enabled || verifiedApplied is not { } evidence || !TryTarget(out var identity) ||
                 verifiedIdentity!=identity || inspectedPhase!="after" || inspectedSha!=evidence.Sha ||
                 recovery.Text.Trim()!=evidence.Sha) return;
-            if(!ConfirmDestructive("Check and start primary Postfix",
+            bool labeled=enforcingMode.Checked;
+            if(!ConfirmDestructive(labeled?"Check and start Enforcing PEM route (lab only)":"Check and start primary Postfix",
                 TargetDescription(identity)+Environment.NewLine+"Recovery SHA-256: "+evidence.Sha+Environment.NewLine+
                 "Keep all external and local submissions blocked. This repeats fresh SMTP AUTH and "+
                 "runs native postfix check (may repair metadata), then starts postfix.service. "+
                 "Existing listeners may become active. Queue activity and delivery are not verified. "+
                 "A timeout may leave the service running; no automatic stop or rollback will be attempted. "+
                 "Use only on a controlled test host until acceptance is complete.",
-                PrimaryMailboxOfflineClient.Start,dialog)) return;
+                labeled?PrimaryMailboxOfflineClient.EnforcingStart:PrimaryMailboxOfflineClient.Start,dialog)) return;
             await RunAsync("Rechecking the reviewed route, native Postfix check and controlled startup...",async () =>
             {
                 if(verifiedApplied!=evidence || verifiedIdentity!=identity || !TryTarget(out var current) ||
@@ -415,7 +418,8 @@ internal sealed partial class MainForm
                 ClearReview();ClearInspection();Update();
                 WriteLine("Primary mailbox controlled Start requested. Recovery SHA-256: "+evidence.Sha+
                     ". Service and queue state must be checked after any uncertainty.");
-                var result=await LinuxAsync("start",identity,evidence.Sha,PrimaryMailboxOfflineClient.Start,PrimaryMailboxOfflineClient.Auth);
+                var result=labeled?await LinuxAsync("enforcing-start",identity,evidence.Sha,PrimaryMailboxOfflineClient.EnforcingStart,PrimaryMailboxOfflineClient.Auth):
+                    await LinuxAsync("start",identity,evidence.Sha,PrimaryMailboxOfflineClient.Start,PrimaryMailboxOfflineClient.Auth);
                 if(result.RuntimeSha!=evidence.RuntimeSha)
                     throw new InvalidDataException("Startup runtime receipt differs from the verified runtime.");
                 report.Text=TargetDescription(identity)+Environment.NewLine+"Recovery SHA-256: "+result.Sha+

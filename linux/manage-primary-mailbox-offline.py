@@ -5,7 +5,7 @@ Only a default single Postfix instance is supported. Exclusive maintenance,
 initially stopped Postfix and empty queues are mandatory. Only the explicit
 start operation controls the service; no automatic stop, rollback after
 start, or message submission. Separate experimental Enforcing PEM-only
-offline Apply/Restore requires explicit v2 policy evidence; no Enforcing Start.
+offline Apply/Restore and separately approved Start require explicit v2 policy evidence.
 """
 import argparse
 import importlib.util
@@ -36,6 +36,8 @@ ENFORCING_REVIEW="REVIEW_PRIMARY_MAILBOX_ENFORCING_WITHOUT_APPLY"
 ENFORCING_PLAN="REVIEW_STOPPED_ENFORCING_PEM_ROUTE"
 ENFORCING_APPLY="APPLY_STOPPED_ENFORCING_PEM_ROUTE"
 ENFORCING_RESTORE="RESTORE_STOPPED_ENFORCING_ROUTE"
+ENFORCING_VERIFY="VERIFY_STOPPED_ENFORCING_PEM_ROUTE"
+ENFORCING_START="START_REVIEWED_ENFORCING_PEM_ROUTE"
 SCOPE={"config_directory":O.P.CONFIG,"queue_directory":O.P.QUEUE,
        "multi_instance_enable":"no","multi_instance_directories":"",
        "mail_owner":"postfix"}
@@ -97,8 +99,8 @@ def native_selinux_label(path,kind,command=O.P.system_command):
 def native_selinux_offline(config,queue,parent):
     """Native stopped-host adapter for Enforcing review and disposable acceptance.
 
-    Only the separate explicitly approved Enforcing offline transaction uses
-    this adapter for writes. Ordinary Apply, Restore and Start remain unchanged.
+    Only the separate explicitly approved Enforcing workflow uses this adapter.
+    Ordinary Apply, Restore and Start remain unchanged.
     Both existing workflow locks and exclusive maintenance are the caller's
     responsibility. No service control, policy edit or automatic relabel.
     """
@@ -327,8 +329,9 @@ def enforcing_pem_snapshot(mailbox,tenant,client):
     return state
 
 
-def enforcing_pem_runtime(tenant,client,confirmation):
-    return A.RuntimeGuard(tenant,client,confirmation,snapshot=enforcing_pem_snapshot)
+def enforcing_pem_runtime(tenant,client,confirmation,expected_sha=None):
+    return A.RuntimeGuard(tenant,client,confirmation,snapshot=enforcing_pem_snapshot,
+                          expected_sha=expected_sha)
 
 
 def enforcing_plan_host(config,queue,parent,mailbox,tenant,client,confirmation):
@@ -372,7 +375,88 @@ def enforcing_restore_host(config,queue,parent,revision,confirmation):
     return X.restore(config,parent,revision,0,X.RESTORE,guard,read_native,selinux=policy)
 
 
+def enforcing_applied_evidence(config,queue,parent,revision,mailbox,tenant,client,auth_confirmation):
+    X.need(X.sha(revision) and auth_confirmation==A.CONFIRM,"explicit_enforcing_applied_auth_required")
+    policy,guard=native_selinux_offline(config,queue,parent)
+    guard()
+    info,files=X.load_backup(parent,revision,0,policy)
+    X.need(info["version"]==2 and info["mailbox"]==mailbox,"backup_mailbox_or_policy_mismatch")
+    X.verify(config,0,info,files,"after",guard,read_native,selinux=policy)
+    runtime=enforcing_pem_runtime(tenant,client,auth_confirmation,expected_sha=info["runtime_sha256"])
+    X.need(runtime(mailbox)==info["runtime_sha256"],"applied_runtime_changed")
+    X.verify(config,0,info,files,"after",guard,read_native,selinux=policy)
+    X.need(runtime(mailbox)==info["runtime_sha256"],"applied_runtime_changed")
+    guard()
+    X.need(X.load_backup(parent,revision,0,policy)==(info,files) and
+           X.phase(config,0,info,files,policy)=="after","enforcing_applied_evidence_changed")
+    return policy,guard,info,files,runtime
+
+
+def enforcing_verify_host(config,queue,parent,revision,mailbox,tenant,client,confirmation):
+    X.need(confirmation==ENFORCING_VERIFY,"explicit_enforcing_verify_required")
+    _,_,info,_,_=enforcing_applied_evidence(config,queue,parent,revision,mailbox,tenant,client,A.CONFIRM)
+    return info["runtime_sha256"]
+
+
+def enforcing_running_guard(config,queue,parent,policy,identity):
+    def observe():
+        O.same_directory(config,O.P.CONFIG)
+        O.same_directory(queue,O.P.QUEUE)
+        O.same_directory(parent,RECOVERY_PARENT)
+        O.M.check_directory(config,0)
+        O.M.check_directory(parent,0)
+        X.need(native_selinux_mode()=="enforcing" and O.mail_identity()==identity and
+               policy.evidence()==policy.initial,"enforcing_running_context_changed")
+        verify_scope(config,policy)
+        running_status()
+        X.need(native_selinux_mode()=="enforcing" and O.mail_identity()==identity and
+               policy.evidence()==policy.initial,"enforcing_running_context_changed")
+    return observe
+
+
+def enforcing_start_host(config,queue,parent,revision,mailbox,tenant,client,
+                         confirmation,auth_confirmation,mark_check,mark_start,
+                         checker=native_postfix,starter=native_start):
+    """No rollback, stop, queue flush or submission after a start attempt."""
+    X.need(confirmation==ENFORCING_START and auth_confirmation==A.CONFIRM and X.sha(revision),
+           "explicit_enforcing_start_required")
+    identity=O.mail_identity()
+    policy,guard,info,files,runtime=enforcing_applied_evidence(
+        config,queue,parent,revision,mailbox,tenant,client,auth_confirmation)
+    mark_check()
+    checker("check")
+    X.verify(config,0,info,files,"after",guard,read_native,selinux=policy)
+    X.need(runtime(mailbox)==info["runtime_sha256"],"applied_runtime_changed")
+    X.verify(config,0,info,files,"after",guard,read_native,selinux=policy)
+    guard()
+    X.need(O.mail_identity()==identity and X.load_backup(parent,revision,0,policy)==(info,files) and
+           X.phase(config,0,info,files,policy)=="after","enforcing_evidence_changed_before_start")
+    guard()
+    mark_start()
+    starter()
+    running=enforcing_running_guard(config,queue,parent,policy,identity)
+    X.verify(config,0,info,files,"after",running,read_native,selinux=policy)
+    X.need(A.digest(enforcing_pem_snapshot(mailbox,tenant,client))==info["runtime_sha256"],
+           "runtime_changed_after_start")
+    X.need(X.load_backup(parent,revision,0,policy)==(info,files),"backup_changed_after_start")
+    running()
+    X.need(X.phase(config,0,info,files,policy)=="after","configuration_changed_after_start")
+    return info["runtime_sha256"]
+
+
 def parse_request(args):
+    if args.enforcing_verify is not None or args.enforcing_start is not None:
+        starting=args.enforcing_start is not None
+        revision=args.enforcing_start if starting else args.enforcing_verify
+        A.need(args.maintenance_confirmation==O.MAINTENANCE and args.nonce is None and
+               X.sha(revision) and args.expected_sha256 is None and
+               args.confirm==(ENFORCING_START if starting else ENFORCING_VERIFY) and
+               args.auth_confirmation==(A.CONFIRM if starting else None),
+               "invalid_enforcing_start_or_verify_request")
+        A.exact_guid(args.tenant_id)
+        A.exact_guid(args.client_id)
+        X.R.parse(X.R.encode({"mailbox":args.mailbox,"nonce":"0"*64}))
+        return
     if args.enforcing_plan or args.enforcing_apply or args.enforcing_inspect is not None or args.enforcing_restore is not None:
         A.need(args.maintenance_confirmation==O.MAINTENANCE and args.nonce is None,
                "explicit_exclusive_maintenance_required")
@@ -475,6 +559,8 @@ def main(argv=None):
     modes.add_argument("--enforcing-apply",action="store_true")
     modes.add_argument("--enforcing-inspect",metavar="BACKUP_SHA256")
     modes.add_argument("--enforcing-restore",metavar="BACKUP_SHA256")
+    modes.add_argument("--enforcing-verify",metavar="BACKUP_SHA256")
+    modes.add_argument("--enforcing-start",metavar="BACKUP_SHA256")
     modes.add_argument("--review",action="store_true")
     modes.add_argument("--apply",action="store_true")
     modes.add_argument("--restore",metavar="BACKUP_SHA256")
@@ -523,7 +609,29 @@ def main(argv=None):
         for path in (RECOVERY_PARENT,O.P.CONFIG,O.P.QUEUE):
             fds.append(O.P.open_directory(path,strict=path!=O.P.QUEUE))
         parent,config,queue=fds[-3:]
-        if args.enforcing_plan:
+        if args.enforcing_start is not None:
+            runtime=enforcing_start_host(config,queue,parent,args.enforcing_start,args.mailbox,
+                                         args.tenant_id,args.client_id,args.confirm,args.auth_confirmation,
+                                         mark_check,mark_start)
+            start_verified=True
+            print("PRIMARY_MAILBOX_OFFLINE_STATUS=started_running_observed")
+            print("PRIMARY_MAILBOX_OFFLINE_BACKUP_SHA256="+args.enforcing_start)
+            print("PRIMARY_MAILBOX_OFFLINE_RUNTIME_SHA256="+runtime)
+            print("PRIMARY_MAILBOX_OFFLINE_PHASE=after")
+            print("PRIMARY_MAILBOX_OFFLINE_SMTP_AUTH=observed")
+            print("PRIMARY_MAILBOX_OFFLINE_POSTFIX_CHANGED=no")
+            print("PRIMARY_MAILBOX_OFFLINE_SELINUX=enforcing")
+        elif args.enforcing_verify is not None:
+            runtime=enforcing_verify_host(config,queue,parent,args.enforcing_verify,args.mailbox,
+                                          args.tenant_id,args.client_id,args.confirm)
+            print("PRIMARY_MAILBOX_OFFLINE_STATUS=applied_runtime_reverified_not_started")
+            print("PRIMARY_MAILBOX_OFFLINE_BACKUP_SHA256="+args.enforcing_verify)
+            print("PRIMARY_MAILBOX_OFFLINE_RUNTIME_SHA256="+runtime)
+            print("PRIMARY_MAILBOX_OFFLINE_PHASE=after")
+            print("PRIMARY_MAILBOX_OFFLINE_SMTP_AUTH=observed")
+            print("PRIMARY_MAILBOX_OFFLINE_POSTFIX_CHANGED=no")
+            print("PRIMARY_MAILBOX_OFFLINE_SELINUX=enforcing")
+        elif args.enforcing_plan:
             revision,runtime=enforcing_plan_host(config,queue,parent,args.mailbox,args.tenant_id,
                                                   args.client_id,args.confirm)
             print("PRIMARY_MAILBOX_OFFLINE_STATUS=reviewed_experimental")
@@ -644,8 +752,9 @@ def main(argv=None):
         # Native check may repair metadata. Once start is attempted, external
         # mail/queue activity cannot be ruled out even on timeout or failure.
         print("PRIMARY_MAILBOX_OFFLINE_QUEUE_MODIFIED="+("not_verified" if check_attempted or start_attempted else "no"))
-    if attempted or args.start is not None:
-        recovery=(args.start if args.start is not None else args.expected_sha256
+    if attempted or args.start is not None or args.enforcing_start is not None:
+        recovery=(args.enforcing_start if args.enforcing_start is not None else args.start
+                  if args.start is not None else args.expected_sha256
                   if args.apply or args.enforcing_apply else args.enforcing_restore
                   if args.enforcing_restore is not None else args.restore)
         if X.sha(recovery):

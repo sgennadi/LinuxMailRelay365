@@ -13,6 +13,8 @@ internal static class PrimaryMailboxOfflineClient
     internal const string EnforcingPlan = "REVIEW_STOPPED_ENFORCING_PEM_ROUTE";
     internal const string EnforcingApply = "APPLY_STOPPED_ENFORCING_PEM_ROUTE";
     internal const string EnforcingRestore = "RESTORE_STOPPED_ENFORCING_ROUTE";
+    internal const string EnforcingVerify = "VERIFY_STOPPED_ENFORCING_PEM_ROUTE";
+    internal const string EnforcingStart = "START_REVIEWED_ENFORCING_PEM_ROUTE";
     internal const string Apply = "APPLY_STOPPED_PRIMARY_MAILBOX_ROUTE";
     internal const string Restore = "RESTORE_STOPPED_PRIMARY_MAILBOX_ROUTE";
     internal const string Start = "START_REVIEWED_PRIMARY_MAILBOX_ROUTE";
@@ -26,7 +28,7 @@ internal static class PrimaryMailboxOfflineClient
     {
         if (maintenance != Maintenance) throw new ArgumentException("Exclusive maintenance approval required.");
         string args;
-        if(action is "enforcing-plan" or "enforcing-apply" or "enforcing-inspect" or "enforcing-restore")
+        if(action is "enforcing-plan" or "enforcing-apply" or "enforcing-inspect" or "enforcing-restore" or "enforcing-verify" or "enforcing-start")
         {
             // Exact explicit mode; validate through the existing allowlisted
             // argument builder, then change only the fixed option and approval.
@@ -34,6 +36,8 @@ internal static class PrimaryMailboxOfflineClient
                 "enforcing-plan"=>("review",EnforcingPlan,Auth),
                 "enforcing-apply"=>("apply",EnforcingApply,Apply),
                 "enforcing-inspect"=>("inspect-backup",null,null),
+                "enforcing-verify"=>("verify-applied",EnforcingVerify,Auth),
+                "enforcing-start"=>("start",EnforcingStart,Start),
                 _=>("restore",EnforcingRestore,Restore)
             };
             if(confirmation!=required)throw new ArgumentException("Explicit Enforcing operation approval required.");
@@ -156,13 +160,14 @@ internal static class PrimaryMailboxOfflineClient
                 throw new InvalidDataException("Invalid or duplicate offline receipt field.");
         }
         string? Read(string key) => fields.GetValueOrDefault(key);
-        bool labeled=action is "enforcing-plan" or "enforcing-apply" or "enforcing-inspect" or "enforcing-restore";
+        bool labeled=action is "enforcing-plan" or "enforcing-apply" or "enforcing-inspect" or "enforcing-restore" or "enforcing-verify" or "enforcing-start";
         if(labeled)
         {
             if(Read("SELINUX")!="enforcing")throw new InvalidDataException("Missing Enforcing policy evidence.");
             fields.Remove("SELINUX");
             action=action switch {
-                "enforcing-plan"=>"review","enforcing-apply"=>"apply","enforcing-inspect"=>"inspect-backup",_=>"restore"
+                "enforcing-plan"=>"review","enforcing-apply"=>"apply","enforcing-inspect"=>"inspect-backup",
+                "enforcing-verify"=>"verify-applied","enforcing-start"=>"start",_=>"restore"
             };
         }
         bool review=action=="review", inspect=action=="inspect-backup", verify=action=="verify-applied", start=action=="start";
@@ -322,6 +327,16 @@ internal static class PrimaryMailboxOfflineClient
         try{Parse(enforcing,"enforcing-plan",null);return false;}catch(InvalidDataException){}
         try{Arguments("enforcing-apply",Maintenance,mail,tenant,app,a,Apply,Auth);return false;}catch(ArgumentException){}
         try{Arguments("enforcing-restore",Maintenance,null,null,null,a,Restore,null);return false;}catch(ArgumentException){}
+        if(Parse(verify+label,"enforcing-verify",a)!=new PrimaryMailboxOfflineReceipt(a,b,"after") ||
+            Parse(start+label,"enforcing-start",a)!=new PrimaryMailboxOfflineReceipt(a,b,"after") ||
+            !Arguments("enforcing-verify",Maintenance,mail,tenant,app,a,EnforcingVerify,null).StartsWith("--enforcing-verify="+a,StringComparison.Ordinal) ||
+            !Arguments("enforcing-start",Maintenance,mail,tenant,app,a,EnforcingStart,Auth).Contains("--confirm="+EnforcingStart,StringComparison.Ordinal))
+            return false;
+        try{Parse(start,"enforcing-start",a);return false;}catch(InvalidDataException){}
+        try{Parse(verify+label,"enforcing-start",a);return false;}catch(InvalidDataException){}
+        try{Parse(start+Row("SELINUX","permissive"),"enforcing-start",a);return false;}catch(InvalidDataException){}
+        try{Arguments("enforcing-start",Maintenance,mail,tenant,app,a,Start,Auth);return false;}catch(ArgumentException){}
+        try{Arguments("enforcing-start",Maintenance,mail,tenant,app,a,EnforcingStart,null);return false;}catch(ArgumentException){}
         string args=Arguments("apply",Maintenance,mail,tenant,app,a,Apply,Auth);
         if (!args.Contains("--expected-sha256="+a,StringComparison.Ordinal) ||
             !args.Contains("--auth-confirmation="+Auth,StringComparison.Ordinal) ||

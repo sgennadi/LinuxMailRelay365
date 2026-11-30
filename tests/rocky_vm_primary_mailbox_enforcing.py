@@ -137,9 +137,11 @@ def main():
         def fixture_identity(mailbox):
             need(mailbox==MAIL,"unexpected_fixture_mailbox")
             return ("mailbox_matches","b"*64,"c"*64)
+        fixture_state={"version":1,"fixture":"synthetic_no_cloud"}
+        fixture_runtime=C.A.digest(fixture_state)
         def fixture_auth(mailbox):
             need(mailbox==MAIL,"unexpected_fixture_mailbox")
-            return "a"*64
+            return fixture_runtime
         def fresh():
             return X.review(config,0,MAIL,guard,fixture_auth,
                             identity_reader=fixture_identity,selinux=policy)
@@ -181,7 +183,26 @@ def main():
              "native_private_recovery_not_verified")
         print("LMR365_PRIMARY_VM_APPLY=verified_native_labels",flush=True)
         print("LMR365_PRIMARY_VM_BACKUP=verified_native_private_labels",flush=True)
-        # No service is started while the OAuth fixture route is installed.
+        # Real native startup of the exact applied candidate. Cloud identity
+        # and SMTP AUTH remain synthetic; no message is submitted in this phase.
+        events=[]
+        with patch.object(C,"enforcing_pem_runtime",return_value=fixture_auth), \
+             patch.object(C,"enforcing_pem_snapshot",return_value=fixture_state):
+            need(C.enforcing_verify_host(config,queue,parent,revision,MAIL,tenant,client,C.ENFORCING_VERIFY)==
+                 fixture_runtime,"native_enforcing_verify_failed")
+            need(C.enforcing_start_host(config,queue,parent,revision,MAIL,tenant,client,
+                    C.ENFORCING_START,C.A.CONFIRM,lambda:events.append("check"),
+                    lambda:events.append("start"))==fixture_runtime and events==["check","start"],
+                 "native_enforcing_start_failed")
+        need(command("/usr/bin/systemctl","is-active","postfix.service").strip()==b"active" and
+             command("/usr/sbin/postqueue","-j").strip()==b"" and
+             Path("/sys/fs/selinux/enforce").read_text().strip()=="1" and
+             X.snapshot(config,0,policy)==after,"native_running_candidate_unverified")
+        print("LMR365_PRIMARY_VM_ENFORCING_START=product_native_check_and_running",flush=True)
+        # Fixture-only stop after a fully verified successful start. The
+        # product itself never stops/restores an uncertain running candidate.
+        command("/usr/bin/systemctl","stop","postfix.service")
+        guard()
         need(C.enforcing_restore_host(config,queue,parent,revision,C.ENFORCING_RESTORE)==revision,
              "native_offline_restore_failed")
         need(X.snapshot(config,0,policy)==baseline and C.read_native()==native,
