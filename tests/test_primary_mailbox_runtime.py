@@ -427,7 +427,7 @@ class NativePrimarySelinuxAdapterTests(unittest.TestCase):
         runtime=Mock(return_value=info["runtime_sha256"])
         events=[]
         with patch.object(CLI.O,"mail_identity",return_value=(12,12)), \
-             patch.object(CLI,"enforcing_applied_evidence",return_value=(policy,guard,info,files)) as evidence, \
+             patch.object(CLI,"enforcing_applied_evidence",return_value=(policy,guard,info,files,runtime)) as evidence, \
              patch.object(CLI.X,"verify") as verify, \
              patch.object(CLI.X,"load_backup",return_value=(info,files)), \
              patch.object(CLI.X,"phase",return_value="after"), \
@@ -446,8 +446,8 @@ class NativePrimarySelinuxAdapterTests(unittest.TestCase):
             self.assertEqual(run(checker,starter),info["runtime_sha256"])
             self.assertEqual(events,["mark_check","check","mark_start","start"])
             running_factory.assert_called_once_with(7,8,9,policy,(12,12))
-            self.assertTrue(all(c.kwargs=={"selinux":policy} for c in verify.call_args_list))
-            self.assertEqual(verify.call_args_list[-1].args[5],running)
+            self.assertTrue(all(c[1]=={"selinux":policy} for c in verify.call_args_list))
+            self.assertEqual(verify.call_args_list[-1][0][5],running)
             events.clear()
             starter.reset_mock()
             checker.side_effect=CLI.X.Refused("failed check")

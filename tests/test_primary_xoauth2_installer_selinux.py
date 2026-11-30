@@ -139,6 +139,13 @@ class VtpmProviderReceiptTests(unittest.TestCase):
 
 
 class PrimaryVmReceiptTests(unittest.TestCase):
+    def test_native_start_adapter_is_transferred_and_installed(self):
+        source=(ROOT/"tests/rocky_vm_boot_enforcing.sh").read_text()
+        block=source.split('if test "${LMR365_KVM_PRIMARY_MAILBOX_ACCEPTANCE:-false}" = "true"; then',1)[1].split("# BEGIN PRIMARY_VM_RECEIPT_CHECK",1)[0]
+        self.assertIn("linux/smtp-tls-postfix.py",block)
+        self.assertIn("/home/ci/smtp-tls-postfix.py",block)
+        self.assertIn("sudo restorecon -R /usr/local/libexec/lmr365-kvm-primary-mailbox",block)
+
     def test_every_required_marker_is_checked_by_actual_bash(self):
         source=(ROOT/"tests/rocky_vm_boot_enforcing.sh").read_text()
         self.assertEqual(source.count("LMR365_GUEST_EXTERNAL_MAIL_DELIVERY_TESTED=no"),1)
