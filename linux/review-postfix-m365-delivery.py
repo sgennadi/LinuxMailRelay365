@@ -893,7 +893,10 @@ def trace_local(req):
 MAILBOX_BYTE_LIMIT=32*1024*1024
 MAILBOX_HEADER_LIMIT=64*1024
 MAILBOX_FILE_LIMIT=2048
-MBOX_SEPARATOR=re.compile(rb"From [^\s]+ (?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}(?: [A-Za-z0-9+-]{1,8})? [0-9]{4}\r?\n")
+# Postfix versions differ in whether the UNIX From_ envelope sender and
+# asctime timestamp are separated by one or two spaces. Keep the exact
+# date shape and newline requirement; do not accept arbitrary From lines.
+MBOX_SEPARATOR=re.compile(rb"From [^\s]+ {1,2}(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) +[0-9]{1,2} [0-9]{2}:[0-9]{2}:[0-9]{2}(?: [A-Za-z0-9+-]{1,8})? [0-9]{4}\r?\n")
 
 
 class MailboxIncomplete(ValueError):

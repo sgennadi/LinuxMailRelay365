@@ -111,6 +111,18 @@ def mailbox_fixture_trace(product):
             elif isinstance(error,OSError):
                 detail="errno="+str(error.errno)
             entry={"function":name,"line":frame.f_lineno,"detail":detail}
+            # If the native mbox format is still unsupported, report only
+            # structural predicates and spacing, not the sender or date.
+            if name=="scan_mbox_stream" and detail=="unsupported mbox format":
+                line=frame.f_locals.get("line")
+                if isinstance(line,bytes):
+                    match=__import__("re").fullmatch(
+                        rb"From [^\s]+( +)(.*)\r?\n",line)
+                    entry["separator_shape"]={"from_prefix":line.startswith(b"From "),
+                        "length":len(line),"newline":line.endswith(b"\n"),
+                        "sender_date_spaces":len(match.group(1)) if match else None,
+                        "weekday":bool(match and match.group(2)[:3] in
+                            (b"Mon",b"Tue",b"Wed",b"Thu",b"Fri",b"Sat",b"Sun"))}
             for key in ("st","before"):
                 value=frame.f_locals.get(key)
                 if isinstance(value,os.stat_result):
