@@ -3176,6 +3176,99 @@ INTERRUPTED_RECOVERY_EXECUTE = "EXECUTE_REVIEWED_INTERRUPTED_NEW_BOOT_RECOVERY"
 # This fixed program runs only from an independently verified active package.
 # The parent holds and passes its exclusive package-parent open description.
 # It must release its shared journal readers before invoking this program.
+INTERRUPTED_PROGRESS_REVIEW = "REVIEW_INTERRUPTED_RECOVERY_PROGRESS"
+INTERRUPTED_PROGRESS_RESUME = "RESUME_REVIEWED_INTERRUPTED_RECOVERY_SAME_BOOT"
+
+
+def interrupted_progress_bundle(source, manifest, expected, saved, cursor):
+    """Rebuild the initial bundle from retained evidence, not a fresh live review."""
+    need(type(saved) is dict and set(saved) == {"proposal","digest"} and
+         type(saved["proposal"]) is dict and saved["digest"] == sha(canonical(saved["proposal"])),
+         "candidate_interrupted_progress_proposal")
+    proposal = saved["proposal"]
+    binding = proposal["binding"]
+    # This only verifies the immutable stored proposal against historical artifacts.
+    # Fresh native fingerprints and maintenance evidence are mandatory separately.
+    historical_target = {"state":"candidate_interrupted_new_boot_target_reviewed",
+        "target_review_sha256":binding["target_review_sha256"],"evidence":proposal["target"],
+        "target_dac_reviewed":True,"target_group_verified":True,"udev_inventory_verified":True,
+        "changes_applied":False,"journal_written":False,"rollback_supported":False,"production_ready":False}
+    rebuilt, initial = interrupted_recovery_bundle(source,manifest,expected,
+        binding["observation_sha256"],binding["target_review_sha256"],historical_target)
+    need(rebuilt == saved and type(cursor) is dict,"candidate_interrupted_progress_binding")
+    history_cursor(dict(cursor,pending=None),initial["id"])
+    count, pending, phase = cursor["completed"],cursor["pending"],cursor["phase"]
+    need(phase in ("rollback","rolled_back") and 0 <= count <= initial["completed"] and
+         (pending is None or (phase == "rollback" and count > 0 and
+             pending == {"name":PLAN_STAGES[count-1],"direction":"rollback"})) and
+         (phase != "rolled_back" or (count == 0 and pending is None)) and
+         cursor["revision"] > 0 and
+         cursor["revision"] == 2*(initial["completed"]-count)+int(pending is not None)+int(phase=="rolled_back") and
+         cursor == dict(initial,completed=count,pending=pending,phase=phase,revision=cursor["revision"]),
+         "candidate_interrupted_progress_cursor")
+    return initial
+
+
+def interrupted_progress_receipt(value, expected, nonce, name, saved, state, initial):
+    """Independently validate all native positions and the progress approval digest."""
+    need(type(value) is dict and set(value) == {"schema","nonce","result","journal"} and
+         type(value["schema"]) is int and value["schema"] == 1 and value["nonce"] == nonce and
+         value["journal"] == state,"candidate_interrupted_progress_receipt")
+    result = value["result"]
+    flags = {"journal_written","changes_applied","automatic_retry","production_ready",
+             "physical_tpm_verified","cloud_delivery_verified"}
+    need(type(result) is dict and set(result) == {"schema","nonce","state","evidence",
+         "review_sha256","resume_supported"} | flags and
+         type(result["schema"]) is int and result["schema"] == 1 and result["nonce"] == nonce and
+         result["state"] == "interrupted_recovery_progress_reviewed" and
+         result["resume_supported"] is (state["phase"] == "rollback") and
+         all(result[k] is False for k in flags),
+         "candidate_interrupted_progress_receipt")
+    evidence = result["evidence"]
+    rows = evidence["observations"]
+    need(type(rows) is list and len(rows) == len(PLAN_STAGES),
+         "candidate_interrupted_progress_observations")
+    pending, count = state["pending"],state["completed"]
+    for i,(row,step) in enumerate(zip(rows,initial["plan"]["stages"])):
+        need(type(row) is dict and set(row) == {"name","position","fingerprint"} and
+             row["name"] == step["name"] and row["position"] in ("before","after") and
+             row["fingerprint"] == step[row["position"]] and
+             ((pending is not None and pending["name"] == step["name"]) or
+              row["position"] == ("after" if i < count else "before")),
+             "candidate_interrupted_progress_observation")
+    remaining = [row["name"] for row in reversed(rows) if row["position"] == "after"]
+    reconstructed = dict(interrupted_prepared_evidence(expected,name,saved,initial),
+        initial_recovery_journal_sha256=sha(canonical(initial)),
+        recovery_journal_sha256=sha(canonical(state)),phase=state["phase"],revision=state["revision"],
+        completed=count,pending=pending,pending_position=None if pending is None else rows[count-1]["position"],
+        observations=rows,remaining_mutations=remaining)
+    need(evidence == reconstructed and result["review_sha256"] == sha(canonical(reconstructed)),
+         "candidate_interrupted_progress_review_changed")
+    return result
+
+
+def interrupted_resume_receipt(value, nonce, saved, state, initial, review):
+    need(type(value) is dict and set(value) == {"schema","nonce","result","journal"} and
+         type(value["schema"]) is int and value["schema"] == 1 and value["nonce"] == nonce,
+         "candidate_interrupted_resume_receipt")
+    result, final = value["result"],value["journal"]
+    flags = {"automatic_retry","production_ready","future_device_dac_verified",
+             "physical_tpm_verified","cloud_delivery_verified"}
+    need(type(result) is dict and set(result) == {"state","review_sha256","proposal_sha256",
+         "previous_journal_sha256","journal_sha256","restored_order","original_journal_unchanged"} | flags and
+         result["state"] == "interrupted_recovery_resumed_verified_current_boot" and
+         result["review_sha256"] == review["review_sha256"] and
+         result["proposal_sha256"] == saved["digest"] and
+         result["previous_journal_sha256"] == sha(canonical(state)) and
+         result["restored_order"] == review["evidence"]["remaining_mutations"] and
+         result["original_journal_unchanged"] is True and all(result[k] is False for k in flags),
+         "candidate_interrupted_resume_receipt")
+    need(final == dict(initial,phase="rolled_back",completed=0,revision=2*initial["completed"]+1) and
+         result["journal_sha256"] == sha(canonical(final)),
+         "candidate_interrupted_resume_final")
+    return final
+
+
 INTERRUPTED_RECOVERY_NATIVE_EXECUTE = NEW_BOOT_INTERRUPTED_NATIVE + r"""
 from contextlib import contextmanager
 import fcntl
@@ -3186,10 +3279,13 @@ request = json.loads(raw.decode("ascii"), object_pairs_hook=T.unique)
 need(C.HERE == root and len(raw) <= 8192 and raw == T.canonical(request) and
      type(request) is dict and set(request) == {"manifest","nonce","proposal","journal","review",
          "confirmation","maintenance_confirmation","exclusion","package_parent_fd"} and
-     all(T.sha(request[k]) for k in ("manifest","nonce","proposal","journal","review")) and
-     request["confirmation"] == "EXECUTE_REVIEWED_INTERRUPTED_NEW_BOOT_RECOVERY" and
-     request["maintenance_confirmation"] == M.CONFIRM and
-     request["exclusion"] == "EXCLUDE_ALL_PRIMARY_TPM_BROKER_MANAGERS_AND_CONSUMERS" and
+     all(T.sha(request[k]) for k in ("manifest","nonce","proposal","journal")) and
+     ((request["confirmation"] == "REVIEW_INTERRUPTED_RECOVERY_PROGRESS" and
+       request["review"] is None and request["maintenance_confirmation"] is None and request["exclusion"] is None) or
+      (request["confirmation"] in ("EXECUTE_REVIEWED_INTERRUPTED_NEW_BOOT_RECOVERY",
+                                   "RESUME_REVIEWED_INTERRUPTED_RECOVERY_SAME_BOOT") and
+       T.sha(request["review"]) and request["maintenance_confirmation"] == M.CONFIRM and
+       request["exclusion"] == "EXCLUDE_ALL_PRIMARY_TPM_BROKER_MANAGERS_AND_CONSUMERS")) and
      type(request["package_parent_fd"]) is int and request["package_parent_fd"] >= 3,
      "broker_interrupted_native_execute_request")
 inherited = request["package_parent_fd"]
@@ -3265,9 +3361,16 @@ with V.staging_parent(create=False) as (package_parent, package_parent_check), \
                 need(saved.get("digest") == request["proposal"] == T.digest(saved["proposal"]) and
                      initial_sha == request["journal"] and child.read() == initial,
                      "broker_interrupted_native_execute_digest")
-                V.history_cursor(initial, historical["id"])
-                need(initial["phase"] == "rollback" and initial["revision"] == 0 and
-                     initial["pending"] is None, "broker_interrupted_native_execute_initial")
+                reviewing = request["confirmation"] == V.INTERRUPTED_PROGRESS_REVIEW
+                resuming = request["confirmation"] == V.INTERRUPTED_PROGRESS_RESUME
+                if reviewing or resuming:
+                    V.interrupted_progress_bundle(source,manifest,request["manifest"],saved,initial)
+                    need(not resuming or initial["phase"] == "rollback",
+                         "broker_interrupted_progress_resume_cursor")
+                else:
+                    V.history_cursor(initial, historical["id"])
+                    need(initial["phase"] == "rollback" and initial["revision"] == 0 and
+                         initial["pending"] is None, "broker_interrupted_native_execute_initial")
 
                 def anchors():
                     check_package()
@@ -3310,12 +3413,20 @@ with V.staging_parent(create=False) as (package_parent, package_parent_check), \
                         request["nonce"])
 
                 anchors()
-                result = N.execute_interrupted_native(original, recovery, request["nonce"], request["review"],
-                    request["confirmation"], request["maintenance_confirmation"], request["exclusion"],
-                    anchors, fresh_review, inspector=inspector)
+                if reviewing:
+                    result = N.review_interrupted_native_progress(original,recovery,request["nonce"],
+                        anchors,inspector=inspector)
+                elif resuming:
+                    result = N.resume_interrupted_native(original,recovery,request["nonce"],request["review"],
+                        request["confirmation"],request["maintenance_confirmation"],request["exclusion"],
+                        anchors,inspector=inspector)
+                else:
+                    result = N.execute_interrupted_native(original, recovery, request["nonce"], request["review"],
+                        request["confirmation"], request["maintenance_confirmation"], request["exclusion"],
+                        anchors, fresh_review, inspector=inspector)
                 anchors()
                 final = recovery.read()[1]
-                need(result["journal_sha256"] == T.digest(final),
+                need((final == initial if reviewing else result["journal_sha256"] == T.digest(final)),
                      "broker_interrupted_native_execute_final")
                 sys.stdout.buffer.write(T.canonical({"schema":1,"nonce":request["nonce"],
                                                       "result":result,"journal":final}))
@@ -3411,6 +3522,93 @@ def execute_prepared_interrupted_recovery(fd, expected, history_fd, package_pare
             "state":"candidate_interrupted_new_boot_recovery_executed",
             "execution":value["result"],"journal_written":True,
             "changes_applied":bool(evidence["completed"]),"production_ready":False}
+
+
+def progress_interrupted_recovery(fd, expected, history_fd, package_parent_fd, nonce,
+                                  proposal_sha=None,journal_sha=None,approved=None,confirmation=None,
+                                  maintenance_confirmation=None,exclusion=None,
+                                  parent_check=lambda: None,history_check=lambda: None,runner=subprocess.run):
+    """Caller holds exclusive package lock; review is read-only, resume is distinct."""
+    resuming = confirmation == INTERRUPTED_PROGRESS_RESUME
+    need(all(sha_value(x) for x in (expected,nonce)) and
+         ((resuming and all(sha_value(x) for x in (proposal_sha,journal_sha,approved)) and
+           maintenance_confirmation == MAINTENANCE_CONFIRM and exclusion == RETIRE_EXCLUSION) or
+          (not resuming and all(x is None for x in (proposal_sha,journal_sha,approved,confirmation,
+                                                   maintenance_confirmation,exclusion)))),
+         "candidate_interrupted_progress_confirmation")
+    parent_check()
+    history_check()
+    manifest = verified_manifest(fd,expected,0,0)
+    package_stamp = stamp(os.fstat(fd))
+
+    def check_package():
+        parent_check()
+        history_check()
+        need(stamp(os.fstat(fd)) == stamp(os.stat(ROOT.name,dir_fd=package_parent_fd,follow_symlinks=False)) ==
+             package_stamp and verified_manifest(fd,expected,0,0) == manifest,
+             "candidate_interrupted_progress_package_changed")
+
+    def snapshot():
+        check_package()
+        with history_locked(history_fd,HISTORY_ROOT.name,0,0) as (_,original_check):
+            source = archive_read_files(history_fd,HISTORY_ROOT.name,0,0,False)
+            historical = json.loads(source["transaction.json"].decode("ascii"),object_pairs_hook=unique)
+            need(type(historical) is dict and type(historical.get("id")) is str and
+                 re.fullmatch(r"[a-f0-9]{32}",historical["id"]),
+                 "candidate_interrupted_progress_original")
+            name = INTERRUPTED_RECOVERY_PREFIX + historical["id"]
+            need(interrupted_recovery_entries(history_fd) == {name},
+                 "candidate_interrupted_progress_competing_evidence")
+            with history_locked(history_fd,name,0,0) as (child,child_check):
+                need(set(os.listdir(child)) == {"transaction.lock","proposal.json","transaction.json"},
+                     "candidate_interrupted_progress_artifacts")
+                saved,saved_sha = history_json(child,"proposal.json",0,0)
+                state,state_sha = history_json(child,"transaction.json",0,0)
+                initial = interrupted_progress_bundle(source,manifest,expected,saved,state)
+                child_check()
+                original_check()
+                need(interrupted_recovery_entries(history_fd) == {name},
+                     "candidate_interrupted_progress_competing_evidence")
+            check_package()
+            return source,name,saved,saved_sha,state,state_sha,initial
+
+    before = snapshot()
+    source,name,saved,saved_sha,state,state_sha,initial = before
+    need(not resuming or (state["phase"] == "rollback" and proposal_sha == saved["digest"] and
+         journal_sha == state_sha),"candidate_interrupted_progress_approval_changed")
+
+    def invoke(mode, review=None):
+        request = {"manifest":expected,"nonce":nonce,"proposal":saved["digest"],"journal":state_sha,
+                   "review":review,"confirmation":mode,"package_parent_fd":package_parent_fd,
+                   "maintenance_confirmation":maintenance_confirmation if review is not None else None,
+                   "exclusion":exclusion if review is not None else None}
+        check_package()
+        response = runner(["/usr/bin/python3","-I","-B","-c",INTERRUPTED_RECOVERY_NATIVE_EXECUTE],
+                          input=canonical(request),stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                          timeout=900,check=True,cwd="/",pass_fds=(package_parent_fd,),
+                          env={"PATH":"/usr/sbin:/usr/bin:/sbin:/bin","LC_ALL":"C"})
+        check_package()
+        raw = response.stdout
+        need(type(raw) is bytes and 0 < len(raw) <= 32768,"candidate_interrupted_progress_receipt_size")
+        value = json.loads(raw.decode("ascii"),object_pairs_hook=unique)
+        need(raw == canonical(value),"candidate_interrupted_progress_noncanonical")
+        return value
+
+    review = interrupted_progress_receipt(invoke(INTERRUPTED_PROGRESS_REVIEW),
+        expected,nonce,name,saved,state,initial)
+    need(snapshot() == before,"candidate_interrupted_progress_changed")
+    if not resuming:
+        return review
+    need(review["resume_supported"] is True and review["review_sha256"] == approved,
+         "candidate_interrupted_progress_review_changed")
+    value = invoke(INTERRUPTED_PROGRESS_RESUME,approved)
+    final = interrupted_resume_receipt(value,nonce,saved,state,initial,review)
+    need(snapshot() == (source,name,saved,saved_sha,final,sha(canonical(final)),initial),
+         "candidate_interrupted_resume_final_changed")
+    return {"schema":1,"nonce":nonce,"manifest_sha256":expected,
+            "state":"candidate_interrupted_recovery_resumed","execution":value["result"],
+            "journal_written":True,"changes_applied":bool(review["evidence"]["remaining_mutations"]),
+            "production_ready":False}
 
 
 INTERRUPTED_ROLLBACK_CONFIRM = "ROLLBACK_REVIEWED_INTERRUPTED_PRIMARY_TPM_BROKER"
@@ -3826,6 +4024,9 @@ def main():
     modes.add_argument("--review-prepared-interrupted-recovery", action="store_true")
     modes.add_argument("--discover-interrupted-recovery", action="store_true")
     modes.add_argument("--execute-prepared-interrupted-recovery", action="store_true")
+    modes.add_argument("--review-interrupted-recovery-progress", action="store_true")
+    modes.add_argument("--resume-interrupted-recovery", action="store_true")
+    parser.add_argument("--interrupted-progress-review-sha")
     parser.add_argument("--interrupted-prepared-review-sha")
     parser.add_argument("--interrupted-proposal-sha")
     parser.add_argument("--interrupted-journal-sha")
@@ -3868,16 +4069,18 @@ def main():
              "candidate_reverse_migration_scope")
         need(cold or cold_installing or reverse_migration or args.retired_history_sha is None, "candidate_cold_unexpected_history")
         need(args.activate_cold_package or args.restore_cold_package or args.cold_review_sha is None, "candidate_cold_unexpected_review")
+        need(args.resume_interrupted_recovery or args.interrupted_progress_review_sha is None,
+             "candidate_interrupted_unexpected_progress_review")
         need(args.execute_prepared_interrupted_recovery or args.interrupted_prepared_review_sha is None,
              "candidate_interrupted_unexpected_execution_review")
-        need(args.review_prepared_interrupted_recovery or args.execute_prepared_interrupted_recovery or
+        need(args.review_prepared_interrupted_recovery or args.execute_prepared_interrupted_recovery or args.resume_interrupted_recovery or
              (args.interrupted_proposal_sha is None and args.interrupted_journal_sha is None),
              "candidate_interrupted_unexpected_prepared_fields")
         need(args.prepare_interrupted_new_boot_recovery or args.interrupted_target_review_sha is None,
              "candidate_interrupted_unexpected_target_review")
         need(args.rollback_interrupted_candidate or args.review_interrupted_new_boot_target or args.prepare_interrupted_new_boot_recovery or args.interrupted_review_sha is None,
              "candidate_interrupted_unexpected_review")
-        need(args.retire_runtime_history or cold or cold_installing or args.rollback_interrupted_candidate or args.prepare_interrupted_new_boot_recovery or args.execute_prepared_interrupted_recovery or args.retirement_exclusion is None,
+        need(args.retire_runtime_history or cold or cold_installing or args.rollback_interrupted_candidate or args.prepare_interrupted_new_boot_recovery or args.execute_prepared_interrupted_recovery or args.resume_interrupted_recovery or args.retirement_exclusion is None,
              "candidate_retirement_unexpected_exclusion")
         need(args.retire_runtime_history or cold or args.baseline_review_sha is None,
              "candidate_retirement_unexpected_fields")
@@ -3885,7 +4088,7 @@ def main():
              "candidate_archive_unexpected_plan")
         need(args.stage_update_candidate or reviewing or switching or args.review_runtime_migration or args.archive_runtime_history or args.review_restored_baseline or args.retire_runtime_history or cold or cold_installing or args.previous_manifest_sha is None,
              "candidate_package_unexpected_previous_digest")
-        if not (args.execute_prepared_interrupted_recovery or args.rollback_interrupted_candidate or cold_installing or args.prepare_managed_candidate or args.apply_managed_candidate or args.rollback_managed_candidate or args.prepare_reboot_candidate or args.execute_reboot_candidate):
+        if not (args.resume_interrupted_recovery or args.execute_prepared_interrupted_recovery or args.rollback_interrupted_candidate or cold_installing or args.prepare_managed_candidate or args.apply_managed_candidate or args.rollback_managed_candidate or args.prepare_reboot_candidate or args.execute_reboot_candidate):
             need(args.maintenance_sha is None and args.maintenance_confirmation is None,
                  "candidate_package_unexpected_maintenance_fields")
         need(args.prepare_managed_candidate or args.prepare_cold_install or args.prepare_cold_reinstall or args.selected_id is None,
@@ -3916,6 +4119,28 @@ def main():
                     args.maintenance_confirmation,args.retirement_exclusion,selected=args.selected_id,
                     approval=args.approval_sha,parent_check=check,history_check=hcheck,
                     restoring=reinstalling,newer_history_sha=args.newer_history_sha)
+        elif args.review_interrupted_recovery_progress or args.resume_interrupted_recovery:
+            need(args.maintenance_sha is None and all(sha_value(x) for x in (args.nonce,args.expected_manifest_sha)) and
+                 ((args.resume_interrupted_recovery and all(sha_value(x) for x in
+                      (args.interrupted_proposal_sha,args.interrupted_journal_sha,args.interrupted_progress_review_sha)) and
+                   args.confirm == INTERRUPTED_PROGRESS_RESUME and args.maintenance_confirmation == MAINTENANCE_CONFIRM and
+                   args.retirement_exclusion == RETIRE_EXCLUSION) or
+                  (args.review_interrupted_recovery_progress and args.confirm is None)),
+                 "candidate_interrupted_progress_confirmation")
+            with staging_parent(create=False) as (parent,check), history_parent() as (hfd,hcheck):
+                fcntl.flock(parent,fcntl.LOCK_EX | fcntl.LOCK_NB)
+                try:
+                    check()
+                    fd = os.open(ROOT.name,DIR_FLAGS,dir_fd=parent)
+                    try:
+                        result = progress_interrupted_recovery(fd,args.expected_manifest_sha,hfd,parent,args.nonce,
+                            args.interrupted_proposal_sha,args.interrupted_journal_sha,args.interrupted_progress_review_sha,
+                            args.confirm,args.maintenance_confirmation,args.retirement_exclusion,
+                            parent_check=check,history_check=hcheck)
+                    finally:
+                        os.close(fd)
+                finally:
+                    fcntl.flock(parent,fcntl.LOCK_UN)
         elif args.execute_prepared_interrupted_recovery:
             need(args.maintenance_sha is None and all(sha_value(x) for x in (args.nonce,args.expected_manifest_sha,
                  args.interrupted_proposal_sha,args.interrupted_journal_sha,args.interrupted_prepared_review_sha)) and
