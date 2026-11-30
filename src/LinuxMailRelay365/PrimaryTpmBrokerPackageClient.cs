@@ -1344,6 +1344,83 @@ internal static class PrimaryTpmBrokerPackageClient
     }
 
 
+
+    private static bool InterruptedProgressSelfTest()
+    {
+        string nonce=new('a',64),boot="22222222-2222-4222-8222-222222222222";
+        var check=BuildInterruptedProgressReview(nonce);
+        if(!check.Script.Contains(" --review-interrupted-recovery-progress <<'",StringComparison.Ordinal))return false;
+        foreach(int initial in Enumerable.Range(0,PlanStages.Length+1))
+        foreach(int count in Enumerable.Range(0,initial+1))
+        foreach(string pendingPosition in new[]{"none","before","after"})
+        foreach(bool terminal in new[]{false,true})
+        {
+            bool pending=pendingPosition!="none";
+            if(pending && count==0 || terminal && (pending || count!=0))continue;
+            int revision=2*(initial-count)+(pending?1:0)+(terminal?1:0);
+            if(revision==0)continue;
+            string[] positions=PlanStages.Select((_,index)=>pending && index==count-1?
+                pendingPosition:index<count?"after":"before").ToArray();
+            var rows=PlanStages.Select((name,index)=>new SortedDictionary<string,object?>(StringComparer.Ordinal){
+                ["name"]=name,["position"]=positions[index],["fingerprint"]=new string(positions[index]=="after"?'b':'c',64)}).ToArray();
+            string[] remaining=PlanStages.Where((_,index)=>positions[index]=="after").Reverse().ToArray();
+            var evidence=new SortedDictionary<string,object?>(StringComparer.Ordinal){
+                ["schema"]=1,["manifest_sha256"]=check.ManifestSha,["original_journal_sha256"]=new string('1',64),
+                ["proposal_sha256"]=new string('2',64),["proposal_file_sha256"]=new string('3',64),
+                ["recovery_journal_sha256"]=new string('4',64),["initial_recovery_journal_sha256"]=new string('5',64),
+                ["plan_sha256"]=new string('6',64),["observation_sha256"]=new string('7',64),
+                ["target_review_sha256"]=new string('8',64),["identity_sha256"]=new string('9',64),
+                ["maintenance_sha256"]=new string('a',64),["recovery_directory"]=InterruptedDirectoryPrefix+new string('b',32),
+                ["current_boot"]=boot,["completed"]=count,["rollback_order"]=PlanStages.Take(initial).Reverse().ToArray(),
+                ["phase"]=terminal?"rolled_back":"rollback",["revision"]=revision,
+                ["pending"]=pending?new SortedDictionary<string,object?>(StringComparer.Ordinal){
+                    ["name"]=PlanStages[count-1],["direction"]="rollback"}:null,
+                ["pending_position"]=pending?pendingPosition:null,["observations"]=rows,["remaining_mutations"]=remaining};
+            string Review(SortedDictionary<string,object?> e)=>JsonSerializer.Serialize(new{
+                schema=1,nonce,state="interrupted_recovery_progress_reviewed",evidence=e,
+                review_sha256=Sha(JsonSerializer.SerializeToUtf8Bytes(e)),resume_supported=!terminal,
+                journal_written=false,changes_applied=false,automatic_retry=false,production_ready=false,
+                physical_tpm_verified=false,cloud_delivery_verified=false});
+            string raw=Review(evidence);
+            var reviewed=ParseInterruptedProgressReview(raw,nonce,check);
+            if(reviewed.CanResume==terminal || reviewed.Revision!=revision || !reviewed.Remaining.SequenceEqual(remaining))return false;
+            foreach(var changed in new (string Key,object? Value)[]{
+                ("revision",revision+1),("remaining_mutations",new[]{"foreign"}),
+                ("initial_recovery_journal_sha256",reviewed.JournalSha),("current_boot","invalid")})
+            {
+                var bad=new SortedDictionary<string,object?>(evidence,StringComparer.Ordinal){[changed.Key]=changed.Value};
+                try{ParseInterruptedProgressReview(Review(bad),nonce,check);return false;}catch(InvalidDataException){}
+            }
+            if(terminal)
+            {
+                try{BuildInterruptedResume(nonce,reviewed);return false;}catch(InvalidDataException){}
+                continue;
+            }
+            var resume=BuildInterruptedResume(nonce,reviewed);
+            if(!resume.Script.Contains(" --resume-interrupted-recovery --interrupted-proposal-sha="+reviewed.ProposalSha+
+                " --interrupted-journal-sha="+reviewed.JournalSha+" --interrupted-progress-review-sha="+reviewed.ReviewSha,StringComparison.Ordinal))
+                return false;
+            var execution=new SortedDictionary<string,object?>(StringComparer.Ordinal){
+                ["state"]="interrupted_recovery_resumed_verified_current_boot",["review_sha256"]=reviewed.ReviewSha,
+                ["proposal_sha256"]=reviewed.ProposalSha,["previous_journal_sha256"]=reviewed.JournalSha,
+                ["journal_sha256"]=new string('d',64),["restored_order"]=remaining,["original_journal_unchanged"]=true,
+                ["automatic_retry"]=false,["production_ready"]=false,["future_device_dac_verified"]=false,
+                ["physical_tpm_verified"]=false,["cloud_delivery_verified"]=false};
+            string Receipt(SortedDictionary<string,object?> e)=>JsonSerializer.Serialize(new{
+                schema=1,nonce,manifest_sha256=check.ManifestSha,state="candidate_interrupted_recovery_resumed",
+                execution=e,journal_written=true,changes_applied=remaining.Length>0,production_ready=false});
+            if(ParseInterruptedResume(Receipt(execution),nonce,resume,reviewed)!=new string('d',64))return false;
+            foreach(var changed in new (string Key,object? Value)[]{
+                ("review_sha256",new string('0',64)),("previous_journal_sha256",new string('0',64)),
+                ("journal_sha256",reviewed.JournalSha),("restored_order",new[]{"foreign"}),("automatic_retry",true)})
+            {
+                var bad=new SortedDictionary<string,object?>(execution,StringComparer.Ordinal){[changed.Key]=changed.Value};
+                try{ParseInterruptedResume(Receipt(bad),nonce,resume,reviewed);return false;}catch(InvalidDataException){}
+            }
+        }
+        return true;
+    }
+
     private static bool InterruptedReviewSelfTest()
     {
         string nonce=new('a',64), nextNonce=new('b',64);
@@ -1561,7 +1638,7 @@ internal static class PrimaryTpmBrokerPackageClient
 
     internal static bool SelfTest()
     {
-        if(!InterruptedReviewSelfTest())return false;
+        if(!InterruptedReviewSelfTest() || !InterruptedProgressSelfTest())return false;
         var fixture=new SortedDictionary<string,byte[]>(StringComparer.Ordinal){{"a.py",new byte[]{97,98,99}}};
         string canonical=Encoding.ASCII.GetString(Manifest(fixture));
         if(canonical!="{\"files\":{\"a.py\":{\"bytes\":3,\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"}},\"kind\":\"primary-tpm-broker-experimental\",\"schema\":1}")
