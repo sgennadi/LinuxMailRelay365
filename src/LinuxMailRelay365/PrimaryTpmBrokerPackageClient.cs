@@ -882,9 +882,58 @@ internal static class PrimaryTpmBrokerPackageClient
     private static void ValidateInterruptedPrepared(PrimaryTpmBrokerInterruptedPrepared saved,bool execute)
     {
         ValidateInterruptedTarget(saved.Target,saved.Target.Observation.Manifest);
-        Need(new[]{saved.ProposalSha,saved.JournalSha,saved.PlanSha}.All(PrimaryMailboxOfflineClient.IsSha) &&
+        using var observation=PrimaryMailboxDeliveryClient.Document(saved.Target.Observation.EvidenceJson);
+        var old=observation.RootElement;
+        Need(saved.Directory==InterruptedDirectoryPrefix+PrimaryMailboxDeliveryClient.Read(old,"transaction_id") &&
+             new[]{saved.ProposalSha,saved.JournalSha,saved.PlanSha}.All(PrimaryMailboxOfflineClient.IsSha) &&
+             new[]{saved.ProposalSha,saved.JournalSha,saved.PlanSha,
+                 PrimaryMailboxDeliveryClient.Read(old,"journal_sha256")}.Distinct(StringComparer.Ordinal).Count()==4 &&
              (execute?saved.ReviewSha is { } review && PrimaryMailboxOfflineClient.IsSha(review):
                  saved.ReviewSha is null || PrimaryMailboxOfflineClient.IsSha(saved.ReviewSha)));
+    }
+
+
+    internal static PrimaryTpmBrokerPackageCheck BuildInterruptedDiscovery(string nonce,PrimaryTpmBrokerInterruptedTarget target)
+    {
+        ValidateInterruptedTarget(target,target.Observation.Manifest);
+        return InterruptedCommand(nonce,target.Observation.Manifest," --discover-interrupted-recovery");
+    }
+
+    // Null is returned only for an exact, verified absence receipt. Any
+    // malformed, conflicting or progressed sibling is an error, never absence.
+    internal static PrimaryTpmBrokerInterruptedPrepared? ParseInterruptedDiscovery(string raw,string nonce,
+        PrimaryTpmBrokerPackageCheck expected,PrimaryTpmBrokerInterruptedTarget target)
+    {
+        ValidateInterruptedTarget(target,expected.ManifestSha);
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        string state=PrimaryMailboxDeliveryClient.Read(root,"state");
+        if(state=="candidate_interrupted_recovery_absent")
+        {
+            string[] flags=["journal_written","changes_applied","rollback_supported","automatic_retry","production_ready"];
+            PrimaryMailboxDeliveryClient.Exact(root,["schema","nonce","state","manifest_sha256",
+                "original_journal_sha256",..flags]);
+            InterruptedFlags(root,[],flags);
+            InterruptedHashes(root,"manifest_sha256","original_journal_sha256");
+            using var observation=PrimaryMailboxDeliveryClient.Document(target.Observation.EvidenceJson);
+            Need(root.GetProperty("schema").GetInt32()==1 && PrimaryMailboxOfflineClient.IsSha(nonce) &&
+                 PrimaryMailboxDeliveryClient.Read(root,"nonce")==nonce &&
+                 PrimaryMailboxDeliveryClient.Read(root,"manifest_sha256")==expected.ManifestSha &&
+                 PrimaryMailboxDeliveryClient.Read(root,"original_journal_sha256")==
+                    PrimaryMailboxDeliveryClient.Read(observation.RootElement,"journal_sha256"));
+            return null;
+        }
+        Need(state=="candidate_interrupted_new_boot_recovery_reviewed");
+        var e=root.GetProperty("evidence");
+        var found=new PrimaryTpmBrokerInterruptedPrepared(target,
+            PrimaryMailboxDeliveryClient.Read(e,"recovery_directory"),
+            PrimaryMailboxDeliveryClient.Read(e,"proposal_sha256"),
+            PrimaryMailboxDeliveryClient.Read(e,"recovery_journal_sha256"),
+            PrimaryMailboxDeliveryClient.Read(e,"plan_sha256"),null,"");
+        // Same strict validation as reviewing a journal from this session.
+        var verified=ParseInterruptedPreparedReview(raw,nonce,expected,found);
+        return verified with {Report="Existing recovery journal found. No new journal was created."+
+            Environment.NewLine+Environment.NewLine+verified.Report};
     }
 
     internal static PrimaryTpmBrokerPackageCheck BuildInterruptedPreparedReview(string nonce,PrimaryTpmBrokerInterruptedPrepared saved)
