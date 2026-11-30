@@ -146,6 +146,16 @@ class PrimaryVmReceiptTests(unittest.TestCase):
         self.assertIn("/home/ci/smtp-tls-postfix.py",block)
         self.assertIn("sudo restorecon -R /usr/local/libexec/lmr365-kvm-primary-mailbox",block)
 
+    def test_local_mailbox_failure_diagnostics_do_not_replace_observation(self):
+        source=(ROOT/"tests/rocky_vm_primary_mailbox_enforcing.py").read_text()
+        self.assertIn('report=D.local_operation("local-mailbox",request,config,queue,parent,None,None)',source)
+        self.assertIn('observation["observation"]=="message_observed" and observation["mailbox_verified"]',source)
+        self.assertIn("LMR365_PRIMARY_VM_LOCAL_SCANNER_DIAGNOSTIC=",source)
+        self.assertIn("LMR365_PRIMARY_VM_LOCAL_STORAGE_DIAGNOSTIC=",source)
+        self.assertIn("parsed.get_all(key)==[expected[key]]",source)
+        self.assertNotIn("parsed.as_string(",source)
+        self.assertNotIn("traceback.print_exc(",source)
+
     def test_every_required_marker_is_checked_by_actual_bash(self):
         source=(ROOT/"tests/rocky_vm_boot_enforcing.sh").read_text()
         self.assertEqual(source.count("LMR365_GUEST_EXTERNAL_MAIL_DELIVERY_TESTED=no"),1)

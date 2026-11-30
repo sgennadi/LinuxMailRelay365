@@ -84,6 +84,80 @@ def prepare_fixture_labels(C,config,queue,parent):
     print("LMR365_PRIMARY_VM_FIXTURE_POLICY=exact_context_baseline",flush=True)
 
 
+def mailbox_fixture_trace(product):
+    """Capture only allowlisted scanner events, never message/header values."""
+    events=[]
+    names={"scan_mailbox","scan_maildir","open_mail_directory","safe_directory",
+           "inspect_mail_file","scan_mbox_stream","scan_headers","bounded_line",
+           "exact_test_headers"}
+    reasons={"scan limit","line or scan limit","incomplete headers","unsupported mbox format",
+             "unsafe mailbox directory","unsupported mailbox path","unsafe mailbox file",
+             "mailbox changed during read","maildir file limit","maildir changed",
+             "maildir replaced","home changed","unsupported mailbox kind",
+             "unsupported spool path","spool changed"}
+    def add(entry):
+        if len(events)<40 and entry not in events:
+            events.append(entry)
+    def trace(frame,event,arg):
+        name=frame.f_code.co_name
+        if frame.f_code.co_filename!=product.__file__ or name not in names:
+            return None
+        if event=="exception":
+            _,error,_=arg
+            detail="other"
+            if isinstance(error,product.MailboxIncomplete):
+                reason=str(error)
+                detail=reason if reason in reasons else "mailbox incomplete"
+            elif isinstance(error,OSError):
+                detail="errno="+str(error.errno)
+            entry={"function":name,"line":frame.f_lineno,"detail":detail}
+            for key in ("st","before"):
+                value=frame.f_locals.get(key)
+                if isinstance(value,os.stat_result):
+                    entry["mode"]=oct(stat.S_IMODE(value.st_mode))
+                    entry["uid"]=value.st_uid
+                    entry["gid"]=value.st_gid
+                    entry["links"]=value.st_nlink
+                    break
+            add(entry)
+        elif event=="return" and name=="exact_test_headers" and arg is False:
+            parsed=frame.f_locals.get("message")
+            expected=frame.f_locals.get("expected")
+            entry={"function":name,"matched":False}
+            if parsed is not None:
+                entry["parser_defects"]=len(parsed.defects)
+                if isinstance(expected,dict):
+                    entry["header_match"]={key:parsed.get_all(key)==[expected[key]]
+                        for key in ("Message-ID","Subject","To","From","Auto-Submitted")
+                        if key in expected}
+            add(entry)
+        return trace
+    return trace,events
+
+
+def mailbox_fixture_metadata(user,home):
+    # Fresh disposable account only. No message bytes, names of other users,
+    # credential paths, full config or arbitrary exception text are logged.
+    rows={}
+    for name,path in (("spool_alias",Path("/var/mail")),
+                      ("spool_directory",Path("/var/spool/mail")),
+                      ("spool_file",Path("/var/spool/mail",user)),
+                      ("home",Path(home)),
+                      ("maildir",Path(home,"Maildir"))):
+        try:
+            value=path.lstat()
+            rows[name]={"mode":oct(stat.S_IMODE(value.st_mode)),
+                        "uid":value.st_uid,"gid":value.st_gid,"links":value.st_nlink,
+                        "type":"directory" if stat.S_ISDIR(value.st_mode) else
+                               "file" if stat.S_ISREG(value.st_mode) else
+                               "symlink" if stat.S_ISLNK(value.st_mode) else "other"}
+            if name=="spool_file" and stat.S_ISREG(value.st_mode):
+                rows[name]["bytes"]=value.st_size
+        except OSError as error:
+            rows[name]={"errno":error.errno}
+    return rows
+
+
 def observe_as_recipient(D,request,config,queue,parent):
     # The real product scanner permanently drops privileges. Isolate that
     # operation in a child inheriting the already-held fixture workflow locks.
@@ -92,7 +166,21 @@ def observe_as_recipient(D,request,config,queue,parent):
     if pid==0:
         os.close(readfd)
         try:
-            report=D.local_operation("local-mailbox",request,config,queue,parent,None,None)
+            tracer,events=mailbox_fixture_trace(D.P)
+            sys.settrace(tracer)
+            try:
+                report=D.local_operation("local-mailbox",request,config,queue,parent,None,None)
+            finally:
+                sys.settrace(None)
+            if report.get("observation")!="message_observed":
+                # Print only the existing fixed result fields plus safe
+                # scanner event categories. Keep the original failure gate.
+                detail={"observation":report.get("observation"),
+                        "mailbox_kind":report.get("mailbox_kind"),
+                        "mailbox_verified":report.get("mailbox_verified"),
+                        "events":events}
+                output="LMR365_PRIMARY_VM_LOCAL_SCANNER_DIAGNOSTIC="+json.dumps(detail,separators=(",",":"))+"\n"
+                os.write(1,output.encode("ascii"))
             account=pwd.getpwuid(os.getuid())
             need(account.pw_name==request["recipient"].split("@")[0] and
                  os.getresuid()==(account.pw_uid,)*3 and os.getresgid()==(account.pw_gid,)*3 and
@@ -171,6 +259,9 @@ def verify_local_delivery(D,config,queue,parent,revision):
              outcome.get("dsn","").startswith("2.") and not trace["mailbox_verified"] and
              not trace["automatic_retry"],"native_local_trace_invalid")
         observation=observe_as_recipient(D,request,config,queue,parent)
+        if observation.get("observation")!="message_observed":
+            print("LMR365_PRIMARY_VM_LOCAL_STORAGE_DIAGNOSTIC="+
+                  json.dumps(mailbox_fixture_metadata(user,account["home"]),separators=(",",":")),flush=True)
         need(observation["status"]=="local_mailbox_observation" and
              observation["observation"]=="message_observed" and observation["mailbox_verified"] and
              not observation["mailbox_modified"] and not observation["content_exported"] and
