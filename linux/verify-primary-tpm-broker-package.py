@@ -3082,6 +3082,81 @@ def review_prepared_interrupted_recovery(fd, expected, history_fd, nonce, propos
         return interrupted_prepared_receipt(evidence,nonce)
 
 
+def discover_interrupted_recovery(fd, expected, history_fd, nonce, owner=0, group=0,
+                                  parent_check=lambda: None, history_check=lambda: None,
+                                  probe=interrupted_new_boot_review):
+    """Discover only an absent or independently verified untouched sibling.
+
+    Caller holds the shared package-parent lock. No digest supplied by a
+    previous GUI session is needed, and no journal or lock file is created.
+    Discovery is not an execution confirmation; all native checks and the
+    exact explicit execute approval are still required later.
+    """
+    need(sha_value(expected) and sha_value(nonce),
+         "candidate_interrupted_discovery_required")
+    parent_check()
+    history_check()
+    manifest = verified_manifest(fd,expected,owner,group)
+    package_stamp = stamp(os.fstat(fd))
+    parent_anchor = directory(history_fd,owner,group,exact=False)[:5]
+    with history_locked(history_fd,HISTORY_ROOT.name,owner,group) as (_,original_check):
+        source = archive_read_files(history_fd,HISTORY_ROOT.name,owner,group,False)
+        original = json.loads(source["transaction.json"].decode("ascii"),object_pairs_hook=unique)
+        need(type(original) is dict and type(original.get("id")) is str and
+             re.fullmatch(r"[a-f0-9]{32}",original["id"]) and
+             original.get("phase") in ("install","rollback") and
+             canonical(original) == source["transaction.json"],
+             "candidate_interrupted_discovery_original")
+        history_cursor(dict(original,pending=None),original["id"])
+        name = INTERRUPTED_RECOVERY_PREFIX + original["id"]
+        entries = interrupted_recovery_entries(history_fd)
+        need(entries in (set(),{name}), "candidate_interrupted_discovery_competing_evidence")
+
+        def check():
+            parent_check()
+            history_check()
+            original_check()
+            need(directory(history_fd,owner,group,exact=False)[:5] == parent_anchor and
+                 stamp(os.fstat(fd)) == package_stamp and
+                 verified_manifest(fd,expected,owner,group) == manifest and
+                 archive_read_files(history_fd,HISTORY_ROOT.name,owner,group,False) == source and
+                 interrupted_recovery_entries(history_fd) == entries,
+                 "candidate_interrupted_discovery_changed")
+
+        check()
+        if not entries:
+            check()
+            return {"schema":1,"nonce":nonce,"state":"candidate_interrupted_recovery_absent",
+                    "manifest_sha256":expected,"original_journal_sha256":sha(source["transaction.json"]),
+                    "journal_written":False,"changes_applied":False,"rollback_supported":False,
+                    "automatic_retry":False,"production_ready":False}
+
+        with history_locked(history_fd,name,owner,group) as (child,child_check):
+            need(set(os.listdir(child)) == {"transaction.lock","proposal.json","transaction.json"},
+                 "candidate_interrupted_discovery_artifacts")
+            saved, saved_sha = history_json(child,"proposal.json",owner,group)
+            cursor, cursor_sha = history_json(child,"transaction.json",owner,group)
+            need(set(saved) == {"proposal","digest"} and type(saved["proposal"]) is dict and
+                 sha_value(saved["digest"]) and saved["digest"] == sha(canonical(saved["proposal"])) and
+                 cursor.get("phase") == "rollback" and cursor.get("revision") == 0 and
+                 cursor.get("pending") is None,
+                 "candidate_interrupted_discovery_untouched_required")
+            # Reuse the full existing validator; shared readers do not conflict.
+            result = review_prepared_interrupted_recovery(fd,expected,history_fd,nonce,
+                saved["digest"],cursor_sha,owner,group,parent_check=parent_check,
+                history_check=history_check,probe=probe)
+            child_check()
+            check()
+            need(history_json(child,"proposal.json",owner,group) == (saved,saved_sha) and
+                 history_json(child,"transaction.json",owner,group) == (cursor,cursor_sha) and
+                 result["evidence"]["proposal_file_sha256"] == saved_sha and
+                 result["evidence"]["recovery_directory"] == name,
+                 "candidate_interrupted_discovery_changed")
+            child_check()
+            check()
+            return result
+
+
 def interrupted_recovery_entries(history_fd):
     """Include every recovery-prefixed entry, even malformed names or symlinks."""
     return {n for n in os.listdir(history_fd)
@@ -3749,6 +3824,7 @@ def main():
     modes.add_argument("--review-interrupted-new-boot-target", action="store_true")
     modes.add_argument("--prepare-interrupted-new-boot-recovery", action="store_true")
     modes.add_argument("--review-prepared-interrupted-recovery", action="store_true")
+    modes.add_argument("--discover-interrupted-recovery", action="store_true")
     modes.add_argument("--execute-prepared-interrupted-recovery", action="store_true")
     parser.add_argument("--interrupted-prepared-review-sha")
     parser.add_argument("--interrupted-proposal-sha")
@@ -3855,6 +3931,25 @@ def main():
                             args.interrupted_proposal_sha,args.interrupted_journal_sha,args.interrupted_prepared_review_sha,
                             args.confirm,args.maintenance_confirmation,args.retirement_exclusion,
                             parent_check=check,history_check=hcheck)
+                    finally:
+                        os.close(fd)
+                finally:
+                    fcntl.flock(parent,fcntl.LOCK_UN)
+        elif args.discover_interrupted_recovery:
+            need(args.confirm is None and all(sha_value(x) for x in (args.nonce,args.expected_manifest_sha)),
+                 "candidate_interrupted_discovery_required")
+            with staging_parent(create=False) as (parent,check), history_parent() as (hfd,hcheck):
+                fcntl.flock(parent,fcntl.LOCK_SH | fcntl.LOCK_NB)
+                try:
+                    check()
+                    fd = os.open(ROOT.name,DIR_FLAGS,dir_fd=parent)
+                    try:
+                        def package_check():
+                            check()
+                            need(stamp(os.stat(ROOT.name,dir_fd=parent,follow_symlinks=False)) == stamp(os.fstat(fd)),
+                                 "candidate_interrupted_recovery_package_changed")
+                        result = discover_interrupted_recovery(fd,args.expected_manifest_sha,hfd,args.nonce,
+                            parent_check=package_check,history_check=hcheck)
                     finally:
                         os.close(fd)
                 finally:
