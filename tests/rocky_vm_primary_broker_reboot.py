@@ -19,6 +19,14 @@ PROOF = "fixture-reboot.json"
 GATE = "LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE"
 MANAGED = "LMR365_KVM_TPM_BROKER_MANAGED_INSTALL_ACCEPTANCE"
 MANAGED_PROOF = "fixture-managed.json"
+INTERRUPTED = "LMR365_KVM_TPM_BROKER_INTERRUPTED_RECOVERY_ACCEPTANCE"
+
+
+def interrupted_mode():
+    value = os.environ.get(INTERRUPTED, "false")
+    if value not in ("true", "false") or (value == "true" and not managed_mode()):
+        raise RuntimeError("broker_interrupted_fixture_mode")
+    return value == "true"
 
 
 def managed_mode():
@@ -73,7 +81,9 @@ def seal(F, C, A, journal, approved, invocation, baseline, handles, proof_fd=Non
     journal.check()
     state = journal.read()
     review, pp = C.read_review(journal)
-    F.need(state["phase"] == "installed" and state["approval"] == approved and
+    F.need(state["phase"] == ("install" if interrupted_mode() else "installed") and
+           (not interrupted_mode() or state["revision"] == 2*len(C.tx.STAGES)) and
+           state["approval"] == approved and
            state["completed"] == len(C.tx.STAGES) and state["pending"] is None and
            review["boot"] == F.BOOT.read_text().strip() and
            A.active(A.show(A.command, A.KEYS)), "broker_reboot_install_not_verified")
@@ -92,7 +102,7 @@ def seal(F, C, A, journal, approved, invocation, baseline, handles, proof_fd=Non
     os.fsync(destination)
     F.need(C.files.read_regular(destination, PROOF, 0, 0, 0o600, 8192) == data,
            "broker_reboot_proof_write_unverified")
-    print("LMR365_BROKER_REBOOT_PREPARED=installed_durable_journal", flush=True)
+    print("LMR365_BROKER_REBOOT_PREPARED="+("interrupted_durable_journal" if interrupted_mode() else "installed_durable_journal"), flush=True)
 
 
 def verify():
@@ -120,7 +130,9 @@ def verify():
             state = journal.read()
             boot = B.boot_id(F.BOOT.read_text().strip())
             F.need(boot != B.boot_id(proof["boot"]) and review["boot"] == proof["boot"] and
-                   state is not None and state["phase"] == "installed" and
+                   state is not None and state["phase"] == ("install" if interrupted_mode() else "installed") and
+                   state["completed"] == len(C.tx.STAGES) and state["pending"] is None and
+                   (not interrupted_mode() or state["revision"] == 2*len(C.tx.STAGES)) and
                    state["approval"] == proof["approval"] and
                    C.tx.digest(state) == proof["journal"] and C.tx.digest(review) == proof["review"] and
                    C.policy.sha_bytes(pp) == proof["policy"],
@@ -152,17 +164,37 @@ def verify():
                            B.invocation_id(status["InvocationID"]) !=
                            B.invocation_id(proof["invocation"]),
                            "broker_reboot_autostart_unverified")
-                    result = B.native_assess(journal, proof["approval"], exclusive)
-                    evidence = result["evidence"]
-                    F.need(result["digest"] == C.tx.digest(evidence) and
-                           evidence["current_boot"] == boot and
-                           evidence["observed"]["invocation"] == status["InvocationID"] and
-                           evidence["rollback_supported"] is False and
-                           evidence["apply_supported"] is False and
-                           C.tx.digest(journal.read()) == proof["journal"] and
-                           C.read_review(journal) == (review, pp) and
-                           sorted(V.T.read_capabilities()) == proof["handles"],
-                           "broker_reboot_native_review_unverified")
+                    if interrupted_mode():
+                        # The original terminal marker is deliberately missing.
+                        # The separate verifier performs full new-boot review
+                        # after this exclusive historical lock is released.
+                        a,p,d,activation = C.decode_review(review)
+                        def forbidden(*args, **kwargs):
+                            raise RuntimeError("broker_interrupted_fixture_read_only")
+                        F.need(A.ActivationStage(activation,forbidden).state() and
+                               A.show(A.command,A.KEYS) == status,
+                               "broker_interrupted_fixture_autostart")
+                        actual = C.device.observe_native()
+                        F.need(actual.boot == boot and actual.sysfs == d.baseline.sysfs and
+                               actual.label == d.baseline.label and actual.uid == d.baseline.uid and
+                               actual.gid == d.signer_gid and actual.mode == 0o660 and
+                               C.tx.digest(journal.read()) == proof["journal"] and
+                               C.read_review(journal) == (review,pp) and
+                               sorted(V.T.read_capabilities()) == proof["handles"],
+                               "broker_interrupted_fixture_new_boot_device")
+                        print("LMR365_BROKER_INTERRUPTED_REBOOT=original_cursor_unchanged",flush=True)
+                    else:
+                        result = B.native_assess(journal, proof["approval"], exclusive)
+                        evidence = result["evidence"]
+                        F.need(result["digest"] == C.tx.digest(evidence) and
+                               evidence["current_boot"] == boot and
+                               evidence["observed"]["invocation"] == status["InvocationID"] and
+                               evidence["rollback_supported"] is False and
+                               evidence["apply_supported"] is False and
+                               C.tx.digest(journal.read()) == proof["journal"] and
+                               C.read_review(journal) == (review, pp) and
+                               sorted(V.T.read_capabilities()) == proof["handles"],
+                               "broker_reboot_native_review_unverified")
                     exclusive(None, None)
                     print("LMR365_BROKER_REBOOT_BOOT=changed", flush=True)
                     print("LMR365_BROKER_REBOOT_AUTOSTART=current_boot_ps256", flush=True)

@@ -82,7 +82,7 @@ class NativeBrokerInstallContractTests(unittest.TestCase):
         fixture = (ROOT / "tests/rocky_vm_primary_broker_recovery.py").read_text()
         install = (ROOT / "tests/rocky_vm_primary_broker_install.py").read_text()
         self.assertIn("LMR365_KVM_TPM_BROKER_RECOVERY_ACCEPTANCE: " +
-                      "${{ github.ref_name == 'feature/primary-tpm-broker-reboot-native-acceptance' || github.ref_name == 'feature/primary-tpm-broker-recovery-prepared-review' }}", workflow)
+                      "${{ github.ref_name == 'feature/primary-tpm-broker-reboot-native-acceptance' || github.ref_name == 'feature/primary-tpm-broker-recovery-prepared-review' || inputs.interrupted-tpm-recovery-acceptance }}", workflow)
         self.assertIn('test "$third_boot" != "$second_boot"', shell)
         self.assertIn('test "$third_boot" != "$old_boot"', shell)
         self.assertIn('recovery_fixture.baseline_rule(F, C, D, before_device)', install)
@@ -142,13 +142,13 @@ class NativeBrokerInstallContractTests(unittest.TestCase):
         install = (ROOT / "tests/rocky_vm_primary_broker_install.py").read_text()
         boot = (ROOT / "tests/rocky_vm_primary_broker_reboot.py").read_text()
         self.assertIn("LMR365_KVM_TPM_BROKER_MANAGED_INSTALL_ACCEPTANCE: " +
-                      "${{ github.ref_name == 'feature/primary-tpm-broker-recovery-prepared-review' }}",
+                      "${{ github.ref_name == 'feature/primary-tpm-broker-recovery-prepared-review' || inputs.interrupted-tpm-recovery-acceptance }}",
                       workflow)
         self.assertIn("Boot.prepare_directory()", install)
         self.assertIn("proof_fd=proof_fd", install)
         self.assertIn("return I.ROOT", boot)
         self.assertIn("C.files.open_trusted_directory(Boot.journal_root())", recovery)
-        managed = recovery.split("def run_managed():", 1)[1].split("def verify_third():", 1)[0]
+        managed = recovery.split("def run_managed():", 1)[1].split("def package_verifier():", 1)[0]
         for name in ("reboot_review", "recovery_prepare", "recovery_prepared_review", "recovery_execute"):
             self.assertIn("P." + name + "(", managed)
         self.assertIn("P.verify(package_fd, expected)", managed)
@@ -161,10 +161,59 @@ class NativeBrokerInstallContractTests(unittest.TestCase):
             full = "LMR365_BROKER_MANAGED_" + marker
             self.assertIn(full, managed)
             self.assertIn("'" + full + "'", shell)
-        self.assertIn("LMR365_BROKER_MANAGED_REBOOT=installed_fixed_package", install)
+        self.assertIn('print("LMR365_BROKER_MANAGED_REBOOT="+("interrupted_fixed_package" if interrupted else "installed_fixed_package")', install)
         self.assertIn("'LMR365_BROKER_MANAGED_REBOOT=installed_fixed_package'", shell)
         self.assertIn('test "$third_boot" != "$second_boot"', shell)
         self.assertIn('test "$third_boot" != "$old_boot"', shell)
+
+
+    def test_interrupted_recovery_requires_same_commit_vm_and_real_process_exits(self):
+        workflow = (ROOT / ".github/workflows/rocky-enforcing-vm.yml").read_text()
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        shell = (ROOT / "tests/rocky_vm_boot_enforcing.sh").read_text()
+        install = (ROOT / "tests/rocky_vm_primary_broker_install.py").read_text()
+        boot = (ROOT / "tests/rocky_vm_primary_broker_reboot.py").read_text()
+        recovery = (ROOT / "tests/rocky_vm_primary_broker_recovery.py").read_text()
+        branch = "feature/primary-tpm-broker-interrupted-recovery-executor"
+        caller = ci.split("  primary-tpm-broker-interrupted-recovery-vm:",1)[1].split("\n  rc19-queue-enforcing-vm:",1)[0]
+        self.assertIn("github.ref == 'refs/heads/"+branch+"'", caller)
+        self.assertIn("github.event.pull_request.head.ref == '"+branch+"'", caller)
+        self.assertIn("uses: ./.github/workflows/rocky-enforcing-vm.yml", caller)
+        self.assertIn("interrupted-tpm-recovery-acceptance: true", caller)
+        self.assertNotIn("continue-on-error", caller)
+        definition = workflow.split("  workflow_call:",1)[1].split("\npermissions:",1)[0]
+        self.assertIn("interrupted-tpm-recovery-acceptance:", definition)
+        self.assertIn("type: boolean", definition)
+        self.assertIn("default: false", definition)
+        job = workflow.split("  kvm-native-tpm-broker-reboot:",1)[1].split("  kvm-native-tpm-broker-managed-install:",1)[0]
+        self.assertIn("|| inputs.interrupted-tpm-recovery-acceptance", job)
+        self.assertIn("LMR365_KVM_TPM_BROKER_INTERRUPTED_RECOVERY_ACCEPTANCE: ${{ inputs.interrupted-tpm-recovery-acceptance }}", job)
+        self.assertIn("LMR365_KVM_TPM_BROKER_RECOVERY_ACCEPTANCE:", job)
+        self.assertIn("LMR365_KVM_TPM_BROKER_MANAGED_INSTALL_ACCEPTANCE:", job)
+        self.assertIn("run: bash tests/rocky_vm_boot_enforcing.sh", job)
+        self.assertNotIn("continue-on-error", job)
+        for marker, source in (
+            ("INSTALL=exit_before_terminal_marker", install),
+            ("REBOOT=original_cursor_unchanged", boot),
+            ("RECOVERY=exit_after_native_inverse", recovery),
+            ("PENDING=already_restored", recovery),
+            ("RESUME=remaining_six_native_stages", recovery)):
+            full = "LMR365_BROKER_INTERRUPTED_"+marker
+            self.assertIn(full, source)
+            self.assertIn("'"+full+"'", shell)
+        self.assertIn("os._exit(71)", install)
+        self.assertIn("os._exit(72)", recovery)
+        self.assertIn('exc.returncode==72', recovery)
+        self.assertIn("P.execute_prepared_interrupted_recovery(", recovery)
+        self.assertIn("P.progress_interrupted_recovery(", recovery)
+        self.assertIn('pe["pending_position"]=="before"', recovery)
+        self.assertIn('terminal["resume_supported"] is False', recovery)
+        self.assertIn('test "$third_boot" != "$second_boot"', shell)
+        self.assertIn('test "$third_boot" != "$old_boot"', shell)
+        third = recovery.split("def verify_interrupted_third():",1)[1].split("def verify_third():",1)[0]
+        self.assertNotIn("os.chown(", third)
+        self.assertNotIn("os.chmod(", third)
+        self.assertNotIn("setenforce", third)
 
 
 if __name__ == "__main__":

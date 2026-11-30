@@ -83,6 +83,13 @@ internal static class PrimaryTpmBrokerWizardPlan
     internal static bool CanReviewPreparedRecovery(PrimaryTpmBrokerInventory i) =>
         Recommend(i)==PrimaryTpmBrokerWizardPath.ReviewPreparedRecovery;
 
+    // The generic inventory cannot authorize any mutation or distinguish
+    // independent interrupted-recovery siblings. Native review is mandatory.
+    internal static bool CanReviewInterruptedNewBoot(PrimaryTpmBrokerInventory i) =>
+        Recommend(i)==PrimaryTpmBrokerWizardPath.InspectInterruptedRecovery &&
+        (i.Install is "install" or "rollback") && i.BootRelation=="different_boot" &&
+        i.Recovery=="not_recorded" && i.ClientFiles=="absent";
+
     // This receipt describes a live observation, never a persistent approval.
     internal static bool CanMutate(PrimaryTpmBrokerInventory _) => false;
 
@@ -123,6 +130,14 @@ internal static class PrimaryTpmBrokerWizardPlan
                 Recovery="recorded_complete", Remaining=0 },PrimaryTpmBrokerWizardPath.VerifyRecordedCompletion),
             (clean with { Recovery="unverified" },PrimaryTpmBrokerWizardPath.ResolveInventory)
         };
+        var interrupted=clean with {Install="install",BootRelation="different_boot",Recovery="not_recorded"};
+        if(!CanReviewInterruptedNewBoot(interrupted) ||
+            !CanReviewInterruptedNewBoot(interrupted with {Install="rollback"}) ||
+            CanReviewInterruptedNewBoot(interrupted with {BootRelation="same_boot"}) ||
+            CanReviewInterruptedNewBoot(interrupted with {Mode="permissive"}) ||
+            CanReviewInterruptedNewBoot(interrupted with {ClientFiles="present"}) ||
+            CanReviewInterruptedNewBoot(interrupted with {Recovery="recorded_pending"}) ||
+            CanReviewInterruptedNewBoot(after))return false;
         return tests.All(test=>Recommend(test.Item1)==test.Item2 && !CanMutate(test.Item1) &&
             CanStageCandidate(test.Item1)==(test.Item2==PrimaryTpmBrokerWizardPath.ReviewInstall) &&
             CanPrepareRecovery(test.Item1)==(test.Item2==PrimaryTpmBrokerWizardPath.ReviewPostRebootRollback) &&

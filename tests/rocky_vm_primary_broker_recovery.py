@@ -7,9 +7,11 @@ device DAC or starting a service. The third boot must independently show
 the original fixture baseline. This proves this rule configuration only,
 not arbitrary production udev rule semantics or physical TPM continuity.
 """
+import fcntl
 import importlib.util
 import json
 import os
+import subprocess
 from pathlib import Path
 import sys
 
@@ -64,7 +66,9 @@ def proof(C, F, journal, proof_fd=None):
     F.need(type(saved) is dict and set(saved) ==
            {"schema", "boot", "approval", "invocation", "journal", "review",
             "policy", "config", "handles"} and saved["schema"] == 1 and
-           state is not None and state["phase"] == "installed" and
+           state is not None and state["phase"] == ("install" if Boot.interrupted_mode() else "installed") and
+           state["completed"] == len(C.tx.STAGES) and state["pending"] is None and
+           (not Boot.interrupted_mode() or state["revision"] == 2*len(C.tx.STAGES)) and
            state["approval"] == saved["approval"] and
            C.tx.digest(state) == saved["journal"] and
            C.tx.digest(review) == saved["review"] and review["boot"] == saved["boot"] and
@@ -106,6 +110,8 @@ def restored(F, C, V, N, review, target, config, queue, saved, current_boot):
 
 def run():
     gate()
+    if Boot.interrupted_mode():
+        return run_interrupted()
     if Boot.managed_mode():
         return run_managed()
     import rocky_vm_primary_tpm_pipe as V
@@ -324,8 +330,277 @@ def run_managed():
             os.close(config)
 
 
+
+def package_verifier():
+    spec = importlib.util.spec_from_file_location("fixture_interrupted_package_verifier",
+        str(HERE/"verify-primary-tpm-broker-package.py"))
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def run_interrupted():
+    """Actual child exits after the first native inverse, before its journal commit."""
+    gate()
+    import rocky_vm_primary_tpm_pipe as V
+    import m365_tpm_broker_installer as I
+    import m365_tpm_broker_recovery_native as N
+    C,J,F = N.C,N.J,V.F
+    F.disposable()
+    F.need(Boot.interrupted_mode() and Boot.managed_mode(),
+           "broker_interrupted_fixture_scope")
+    boot = J.B.boot_id(F.BOOT.read_text().strip())
+    P = package_verifier()
+    with C.files.open_trusted_directory(Boot.ROOT) as proof_fd:
+        with I.journal(existing_lock=True) as (journal,check):
+            saved,review,pp,state = proof(C,F,journal,proof_fd)
+            manifest = managed_proof(C,F,I,journal,proof_fd)
+            F.need(boot != saved["boot"] and not C.files.exists(proof_fd,RECEIPT),
+                   "broker_interrupted_fixture_fresh_boot")
+            check()
+        expected = manifest["manifest"]
+        config = V.P.open_directory(V.P.CONFIG)
+        try:
+            queue = V.P.open_directory(V.P.QUEUE,strict=False)
+            try:
+                common(F,C,V,review,saved,config,queue)
+                with P.staging_parent(create=False) as (parent,check), P.history_parent() as (history,hcheck):
+                    fcntl.flock(parent,fcntl.LOCK_EX|fcntl.LOCK_NB)
+                    package = os.open(P.ROOT.name,P.DIR_FLAGS,dir_fd=parent)
+                    try:
+                        def package_check():
+                            check()
+                            F.need(P.stamp(os.fstat(package)) ==
+                                   P.stamp(os.stat(P.ROOT.name,dir_fd=parent,follow_symlinks=False)),
+                                   "broker_interrupted_fixture_package_changed")
+                        package_check()
+                        source = P.archive_read_files(history,P.HISTORY_ROOT.name,0,0,False)
+                        F.need(P.interrupted_recovery_entries(history)==set(),
+                               "broker_interrupted_fixture_existing_recovery")
+                        observed = P.interrupted_new_boot_review(package,expected,"a"*64)
+                        e = observed["evidence"]
+                        F.need(e["phase"]=="install" and e["observed_installed"]==len(C.tx.STAGES) and
+                               e["journal_sha256"]==saved["journal"] and e["boot"]==boot and
+                               e["previous_boot"]==saved["boot"] and observed["changes_applied"] is False,
+                               "broker_interrupted_fixture_observation")
+                        target = P.interrupted_new_boot_review(package,expected,"b"*64,
+                            approved=observed["review_sha256"])
+                        print("LMR365_BROKER_RECOVERY_REVIEW=separate_native_target",flush=True)
+                        prepared = P.prepare_interrupted_recovery(package,expected,history,"c"*64,
+                            observed["review_sha256"],target["target_review_sha256"],
+                            P.INTERRUPTED_RECOVERY_PREPARE,P.RETIRE_EXCLUSION,
+                            parent_check=package_check,history_check=hcheck)
+                        proposal,journal_sha = prepared["proposal_sha256"],prepared["recovery_journal_sha256"]
+                        name = prepared["recovery_directory"]
+                        untouched = P.discover_interrupted_recovery(package,expected,history,"d"*64,
+                            parent_check=package_check,history_check=hcheck)
+                        F.need(untouched["evidence"]["proposal_sha256"]==proposal and
+                               untouched["evidence"]["recovery_journal_sha256"]==journal_sha and
+                               untouched["changes_applied"] is False,
+                               "broker_interrupted_fixture_prepared")
+                        print("LMR365_BROKER_RECOVERY_PREPARE=durable_reverse_journal",flush=True)
+                        print("LMR365_BROKER_MANAGED_RECOVERY_PREPARED_REVIEW=verified",flush=True)
+
+                        def execute(approval,runner=subprocess.run):
+                            return P.execute_prepared_interrupted_recovery(package,expected,history,parent,"e"*64,
+                                proposal,journal_sha,approval,P.INTERRUPTED_RECOVERY_EXECUTE,
+                                P.MAINTENANCE_CONFIRM,P.RETIRE_EXCLUSION,parent_check=package_check,
+                                history_check=hcheck,runner=runner)
+
+                        try:
+                            execute("0"*64)
+                        except ValueError as exc:
+                            F.need(str(exc)=="candidate_interrupted_execute_review_changed",
+                                   "broker_interrupted_fixture_wrong_initial_approval")
+                        else:
+                            raise RuntimeError("broker_interrupted_fixture_wrong_initial_approval_accepted")
+
+                        def crash_runner(command,**kwargs):
+                            F.need(command[-1]==P.INTERRUPTED_RECOVERY_NATIVE_EXECUTE and
+                                   json.loads(kwargs["input"])["confirmation"]==P.INTERRUPTED_RECOVERY_EXECUTE,
+                                   "broker_interrupted_fixture_native_command")
+                            anchor="need = T.need\n"
+                            hook="""
+save = T.Journal.save
+def stop_before_inverse_commit(self, previous, value):
+    if previous is not None and previous["phase"] == "rollback" and previous["revision"] == 1:
+        T.need(previous["pending"] == {"name":"activation","direction":"rollback"} and
+               previous["completed"] == len(T.STAGES) and value["pending"] is None and
+               value["completed"] == len(T.STAGES)-1 and value["revision"] == 2,
+               "fixture_invalid_inverse_boundary")
+        T.need(os.readlink("/proc/self/fd/"+str(self.fd)).startswith(
+               "/var/lib/linuxmailrelay365-primary-tpm-broker-recovery-interrupted-recovery-"),
+               "fixture_invalid_inverse_journal")
+        os._exit(72)
+    return save(self,previous,value)
+T.Journal.save = stop_before_inverse_commit
+"""
+                            F.need(command[-1].count(anchor)==1,"broker_interrupted_fixture_hook_anchor")
+                            return subprocess.run(command[:-1]+[command[-1].replace(anchor,anchor+hook,1)],**kwargs)
+                        try:
+                            execute(untouched["review_sha256"],crash_runner)
+                        except subprocess.CalledProcessError as exc:
+                            F.need(exc.returncode==72,"broker_interrupted_fixture_inverse_exit")
+                        else:
+                            raise RuntimeError("broker_interrupted_fixture_inverse_did_not_stop")
+                        print("LMR365_BROKER_INTERRUPTED_RECOVERY=exit_after_native_inverse",flush=True)
+                        with P.history_locked(history,name,0,0) as (child,child_check):
+                            pending,pending_sha=P.history_json(child,"transaction.json",0,0)
+                            F.need(pending["revision"]==1 and pending["completed"]==len(C.tx.STAGES) and
+                                   pending["pending"]=={"name":"activation","direction":"rollback"},
+                                   "broker_interrupted_fixture_pending")
+                            child_check()
+                        progress=P.progress_interrupted_recovery(package,expected,history,parent,"f"*64,
+                            parent_check=package_check,history_check=hcheck)
+                        pe=progress["evidence"]
+                        F.need(progress["resume_supported"] is True and pe["pending_position"]=="before" and
+                               pe["recovery_journal_sha256"]==pending_sha and
+                               pe["remaining_mutations"]==list(reversed(C.tx.STAGES[:-1])),
+                               "broker_interrupted_fixture_progress")
+                        print("LMR365_BROKER_INTERRUPTED_PENDING=already_restored",flush=True)
+
+                        def resume(approval):
+                            return P.progress_interrupted_recovery(package,expected,history,parent,"1"*64,
+                                proposal,pending_sha,approval,P.INTERRUPTED_PROGRESS_RESUME,
+                                P.MAINTENANCE_CONFIRM,P.RETIRE_EXCLUSION,
+                                parent_check=package_check,history_check=hcheck)
+
+                        try:
+                            resume(untouched["review_sha256"])
+                        except ValueError as exc:
+                            F.need(str(exc)=="candidate_interrupted_progress_review_changed",
+                                   "broker_interrupted_fixture_old_approval")
+                        else:
+                            raise RuntimeError("broker_interrupted_fixture_old_approval_accepted")
+                        resumed=resume(progress["review_sha256"])["execution"]
+                        terminal=P.progress_interrupted_recovery(package,expected,history,parent,"2"*64,
+                            parent_check=package_check,history_check=hcheck)
+                        F.need(resumed["restored_order"]==list(reversed(C.tx.STAGES[:-1])) and
+                               terminal["resume_supported"] is False and
+                               terminal["evidence"]["phase"]=="rolled_back" and
+                               terminal["evidence"]["revision"]==2*len(C.tx.STAGES)+1 and
+                               terminal["evidence"]["recovery_journal_sha256"]==resumed["journal_sha256"] and
+                               terminal["evidence"]["remaining_mutations"]==[],
+                               "broker_interrupted_fixture_terminal")
+                        try:
+                            resume(progress["review_sha256"])
+                        except ValueError as exc:
+                            F.need(str(exc)=="candidate_interrupted_progress_approval_changed",
+                                   "broker_interrupted_fixture_repeat")
+                        else:
+                            raise RuntimeError("broker_interrupted_fixture_repeat_accepted")
+                        F.need(P.archive_read_files(history,P.HISTORY_ROOT.name,0,0,False)==source,
+                               "broker_interrupted_fixture_original_changed")
+                        package_check()
+                    finally:
+                        os.close(package)
+                        fcntl.flock(parent,fcntl.LOCK_UN)
+                target_device=target["evidence"]["target_device"]
+                actual=restored(F,C,V,N,review,target_device,config,queue,saved,boot)
+                F.need(actual._asdict()==target_device,"broker_interrupted_fixture_current_dac")
+                data={"schema":1,"boot":boot,"proposal":proposal,"journal":resumed["journal_sha256"],
+                      "original":saved["journal"],"target":target_device}
+                C.files.write_regular(proof_fd,RECEIPT,C.tx.canonical(data),0,0,0o600)
+                os.fsync(proof_fd)
+                print("LMR365_BROKER_INTERRUPTED_RESUME=remaining_six_native_stages",flush=True)
+                print("LMR365_BROKER_RECOVERY_EXECUTE=all_seven_native_stages",flush=True)
+                print("LMR365_BROKER_RECOVERY_CURRENT_DAC=exact_reviewed_node",flush=True)
+                print("LMR365_BROKER_MANAGED_RECOVERY_REPEAT=refused",flush=True)
+                print("LMR365_BROKER_MANAGED_RECOVERY_WRONG_DIGEST=refused",flush=True)
+                print("LMR365_BROKER_RECOVERY_HISTORY=unchanged",flush=True)
+                print("LMR365_BROKER_RECOVERY_PREPARED_THIRD_BOOT=durable_receipt",flush=True)
+            finally:
+                os.close(queue)
+        finally:
+            os.close(config)
+
+
+def verify_interrupted_third():
+    """Retain historical cursor; never continue a second-boot plan on a third boot."""
+    gate()
+    import rocky_vm_primary_tpm_pipe as V
+    import m365_tpm_broker_installer as I
+    import m365_tpm_broker_recovery_native as N
+    C,J,F=N.C,N.J,V.F
+    F.need(Boot.interrupted_mode() and F.command("/usr/bin/hostname","-s").strip()==b"rocky-selinux-ci",
+           "broker_interrupted_fixture_third_scope")
+    P=package_verifier()
+    boot=J.B.boot_id(F.BOOT.read_text().strip())
+    with C.files.open_trusted_directory(Boot.ROOT) as proof_fd:
+        with I.journal(existing_lock=True) as (journal,check):
+            saved,review,pp,state=proof(C,F,journal,proof_fd)
+            manifest=managed_proof(C,F,I,journal,proof_fd)
+            receipt=read_json(C,proof_fd,RECEIPT,8192)
+            F.need(set(receipt)=={"schema","boot","proposal","journal","original","target"} and
+                   receipt["schema"]==1 and boot not in (saved["boot"],receipt["boot"]) and
+                   receipt["original"]==saved["journal"] and
+                   C.tx.sha(receipt["proposal"]) and C.tx.sha(receipt["journal"]),
+                   "broker_interrupted_fixture_third_receipt")
+            check()
+        F.need(not os.path.lexists(str(F.MARKER)),"broker_interrupted_fixture_old_marker")
+        marker=os.open(str(F.MARKER),C.files.WRITE_FLAGS,0o600)
+        with os.fdopen(marker,"wb") as stream:
+            os.fchmod(stream.fileno(),0o600)
+            stream.write(F.BOOT.read_bytes())
+            stream.flush()
+            os.fsync(stream.fileno())
+        F.disposable()
+        expected=manifest["manifest"]
+        with P.staging_parent(create=False) as (parent,check), P.history_parent() as (history,hcheck):
+            fcntl.flock(parent,fcntl.LOCK_EX|fcntl.LOCK_NB)
+            package=os.open(P.ROOT.name,P.DIR_FLAGS,dir_fd=parent)
+            try:
+                source=P.archive_read_files(history,P.HISTORY_ROOT.name,0,0,False)
+                name=P.INTERRUPTED_RECOVERY_PREFIX+state["id"]
+                with P.history_locked(history,name,0,0) as (child,child_check):
+                    proposal,proposal_sha=P.history_json(child,"proposal.json",0,0)
+                    final,final_sha=P.history_json(child,"transaction.json",0,0)
+                    initial=P.interrupted_progress_bundle(source,P.verified_manifest(package,expected,0,0),
+                        expected,proposal,final)
+                    F.need(proposal["digest"]==receipt["proposal"] and final_sha==receipt["journal"] and
+                           final==dict(initial,phase="rolled_back",completed=0,revision=15) and
+                           proposal["proposal"]["binding"]["current_boot"]==receipt["boot"] and
+                           proposal["proposal"]["target"]["target_device"]==receipt["target"],
+                           "broker_interrupted_fixture_third_cursor")
+                    child_check()
+                try:
+                    P.progress_interrupted_recovery(package,expected,history,parent,"3"*64,
+                        parent_check=check,history_check=hcheck)
+                except subprocess.CalledProcessError:
+                    pass
+                else:
+                    raise RuntimeError("broker_interrupted_fixture_old_boot_review_accepted")
+                with P.history_locked(history,name,0,0) as (child,child_check):
+                    F.need(P.history_json(child,"proposal.json",0,0)==(proposal,proposal_sha) and
+                           P.history_json(child,"transaction.json",0,0)==(final,final_sha),
+                           "broker_interrupted_fixture_old_boot_mutated")
+                    child_check()
+                F.need(P.archive_read_files(history,P.HISTORY_ROOT.name,0,0,False)==source,
+                       "broker_interrupted_fixture_third_history")
+            finally:
+                os.close(package)
+                fcntl.flock(parent,fcntl.LOCK_UN)
+        config=V.P.open_directory(V.P.CONFIG)
+        try:
+            queue=V.P.open_directory(V.P.QUEUE,strict=False)
+            try:
+                restored(F,C,V,N,review,receipt["target"],config,queue,saved,boot)
+                print("LMR365_BROKER_RECOVERY_THIRD_BOOT=changed",flush=True)
+                print("LMR365_BROKER_RECOVERY_FUTURE_DAC=fixture_rule_verified",flush=True)
+                print("LMR365_BROKER_RECOVERY_BASELINE=broker_absent_policy_identity_queue_unchanged",flush=True)
+                print("LMR365_BROKER_RECOVERY_OLD_APPROVAL=refused",flush=True)
+                print("LMR365_BROKER_RECOVERY_CLOUD_TESTED=no",flush=True)
+                print("LMR365_BROKER_RECOVERY_PHYSICAL_TPM_TESTED=no",flush=True)
+            finally:
+                os.close(queue)
+        finally:
+            os.close(config)
+
+
 def verify_third():
     gate()
+    if Boot.interrupted_mode():
+        return verify_interrupted_third()
     import rocky_vm_primary_tpm_pipe as V
     import m365_tpm_broker_recovery_native as N
     C, J, F = N.C, N.J, V.F

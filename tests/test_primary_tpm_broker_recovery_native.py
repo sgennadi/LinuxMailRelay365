@@ -106,5 +106,124 @@ class NativeRecoveryTests(unittest.TestCase):
                 N.execute_native(Mock(owner=0), "a" * 64, "b" * 64, T.ROLLBACK, Mock())
 
 
+    def interrupted_guard_fixture(self, count, pending=None, revision=0):
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+        backend = object.__new__(N.InterruptedNativeBackend)
+        cursor = self.cursor(count, pending)
+        cursor["revision"] = revision
+        backend.cursor = cursor
+        backend.plan = cursor["plan"]
+        backend.target = N.D.Evidence("22222222-2222-4222-8222-222222222222",
+            12, 33, 253, "/sys/devices/platform/tpm/tpmrm/tpmrm0",
+            "system_u:object_r:tpm_device_t:s0", 0, 816, 0o600)
+        installed = backend.target._replace(gid=813, mode=0o660)
+        backend.device = SimpleNamespace(before=backend.target, after=installed)
+        backend.current = installed if count > T.STAGES.index("device") else backend.target
+        backend.binding = {"current_boot": backend.target.boot, "identity_sha256": "1"*64}
+        backend.account_spec = Mock()
+        backend.inspector = Mock()
+        backend.inspector.platform.return_value = backend.target.boot
+        backend.primary = Mock()
+        backend.history_check = Mock(return_value=cursor)
+        backend.anchors, backend.exclusive = Mock(), Mock()
+        backend.rule_bytes = b"reviewed rule"
+        inventory = self.inventory()
+        group = {"name": "m365mailer", "gid": 816}
+        running = count == len(T.STAGES)
+        status = {"InvocationID": "2"*32} if running else {}
+        backend.target_review = {"activation_invocation": status.get("InvocationID"),
+            "target_group_sha256": T.digest(group), "normalized_udev_sha256": "3"*64,
+            "udev_inventory_sha256": T.digest(inventory)}
+        stack = ExitStack()
+        self.addCleanup(stack.close)
+        def replace(obj, name, **kwargs):
+            return stack.enter_context(patch.object(obj, name, **kwargs))
+        identity = replace(C.identity, "read_primary_snapshot")
+        identity.return_value.approval_digest.return_value = backend.binding["identity_sha256"]
+        route = replace(N, "verify_route_free")
+        device = replace(N.D, "observe_native", return_value=backend.current)
+        show = replace(N.A, "show", return_value=status)
+        active = replace(N.A, "active", return_value=running)
+        inactive = replace(N.A, "inactive", return_value=not running)
+        idle = replace(C.account, "ensure_idle")
+        groups = replace(N, "normalized_group", return_value=group)
+        rules = replace(N.V, "udev_inventory", return_value=inventory)
+        normalized = replace(N, "normalized_udev", return_value="3"*64)
+        return SimpleNamespace(b=backend, device=device, installed=installed,
+            show=show, active=active, inactive=inactive, idle=idle, groups=groups,
+            rules=rules, normalized=normalized, route=route, identity=identity)
+
+    def test_interrupted_native_early_prefix_uses_baseline_as_before(self):
+        x = self.interrupted_guard_fixture(2)
+        self.assertEqual(x.b.current, x.b.target)
+        x.b.adapter_guard(None, None)
+        x.groups.assert_called_once_with(x.b.account_spec, x.b.target, {True})
+        x.normalized.assert_called_once_with(x.rules.return_value, x.b.rule_bytes, {False})
+        x.idle.assert_called_once_with(x.b.account_spec)
+        x.device.return_value = x.installed
+        with self.assertRaisesRegex(T.Refused, "device_lifecycle"):
+            x.b.adapter_guard(None, None)
+
+    def test_interrupted_native_device_pending_permits_reviewed_inverse_only(self):
+        x = self.interrupted_guard_fixture(4, {"name": "device", "direction": "rollback"}, 1)
+        x.b.adapter_guard("device", "rollback")
+        x.device.return_value = x.b.target
+        x.b.adapter_guard("device", "rollback")
+        with self.assertRaisesRegex(T.Refused, "intent_required"):
+            x.b.adapter_guard("device", "install")
+        with self.assertRaisesRegex(T.Refused, "intent_required"):
+            x.b.adapter_guard("account", "rollback")
+        x.device.return_value = x.b.target._replace(inode=999)
+        with self.assertRaisesRegex(T.Refused, "device_lifecycle"):
+            x.b.adapter_guard("device", "rollback")
+
+    def test_interrupted_native_rejects_changed_invocation_and_target_evidence(self):
+        x = self.interrupted_guard_fixture(len(T.STAGES))
+        x.b.adapter_guard(None, None)
+        x.show.return_value = {"InvocationID": "4"*32}
+        with self.assertRaisesRegex(T.Refused, "invocation_changed"):
+            x.b.adapter_guard(None, None)
+        x.show.return_value = {"InvocationID": "2"*32}
+        x.groups.return_value = {"name": "foreign", "gid": 816}
+        with self.assertRaisesRegex(T.Refused, "target_evidence_changed"):
+            x.b.adapter_guard(None, None)
+        x.groups.return_value = {"name": "m365mailer", "gid": 816}
+        x.normalized.return_value = "4"*64
+        with self.assertRaisesRegex(T.Refused, "target_evidence_changed"):
+            x.b.adapter_guard(None, None)
+
+    def test_interrupted_native_rejects_changed_initial_inventory_and_history(self):
+        x = self.interrupted_guard_fixture(2)
+        x.rules.return_value = {"foreign": {}}
+        with self.assertRaisesRegex(T.Refused, "initial_observation_changed"):
+            x.b.adapter_guard(None, None)
+        x.rules.return_value = self.inventory()
+        x.b.history_check.return_value = dict(x.b.cursor, revision=2)
+        with self.assertRaisesRegex(T.Refused, "identity_or_boot_changed"):
+            x.b.adapter_guard(None, None)
+        x.b.history_check.return_value = x.b.cursor
+        x.b.anchors.side_effect = T.Refused("package_anchor_lost")
+        with self.assertRaisesRegex(T.Refused, "package_anchor_lost"):
+            x.b.adapter_guard(None, None)
+
+    def test_interrupted_native_requires_explicit_confirmation_before_io(self):
+        import m365_tpm_broker_maintenance as M
+        from types import SimpleNamespace
+        original = Mock(owner=0)
+        child = Mock(owner=0)
+        anchors = Mock()
+        with patch.object(N.os, "geteuid", return_value=0), \
+             patch.object(N.os, "getegid", return_value=0):
+            with self.assertRaisesRegex(T.Refused, "explicit_root_guard_required"):
+                N.execute_interrupted_native(original, SimpleNamespace(child=child),
+                    "1"*64, "2"*64, T.ROLLBACK, M.CONFIRM,
+                    "EXCLUDE_ALL_PRIMARY_TPM_BROKER_MANAGERS_AND_CONSUMERS",
+                    anchors, Mock())
+        original.check.assert_not_called()
+        child.check.assert_not_called()
+        anchors.assert_not_called()
+
+
 if __name__ == "__main__":
     unittest.main()

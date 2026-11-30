@@ -102,6 +102,8 @@ def run_managed(F, T, C, A, D, S, selected, exclusive, inspector,
     import rocky_vm_primary_broker_reboot as Boot
     F.disposable()
     reboot = os.environ.get(Boot.GATE) == "true"
+    interrupted = Boot.interrupted_mode()
+    F.need(not interrupted or reboot, "broker_interrupted_fixture_reboot_required")
     F.need(Boot.managed_mode() and
            (not reboot or os.environ.get("LMR365_KVM_TPM_BROKER_RECOVERY_ACCEPTANCE") == "true") and
            os.environ.get("LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE") != "true" and
@@ -238,15 +240,54 @@ def run_managed(F, T, C, A, D, S, selected, exclusive, inspector,
     print("LMR365_BROKER_MANAGED_WRONG_APPROVAL=refused", flush=True)
     print("LMR365_BROKER_MANAGED_STAGE=apply", flush=True)
     with V.trusted_root() as package_fd:
-        installed = V.apply_managed(package_fd,expected,"c"*64,maintenance,approval,
-                                    V.APPLY_CONFIRM,V.MAINTENANCE_CONFIRM)["managed_apply"]
-        F.need(installed["system_state_verified"] is True,"broker_managed_apply_wrapper_unverified")
-    print("LMR365_BROKER_MANAGED_APPLY_WRAPPER=verified", flush=True)
+        if interrupted:
+            # A real child exits before persisting the terminal install marker.
+            # No installed package file or journal is edited by the fixture.
+            import subprocess
+            def crash_runner(command, **kwargs):
+                request = json.loads(kwargs["input"])
+                if request.get("action") == "apply":
+                    F.need(command[3] == str(V.ROOT/"manage-primary-tpm-broker-candidate.py"),
+                           "broker_interrupted_fixture_command")
+                    program = """
+import os, runpy, sys
+path = sys.argv[1]
+sys.path.insert(0, os.path.dirname(path))
+import m365_tpm_broker_transaction as T
+save = T.Journal.save
+def stop_before_terminal(self, previous, value):
+    if value["phase"] == "installed":
+        T.need(previous["phase"] == "install" and previous["completed"] == len(T.STAGES)
+               and previous["pending"] is None, "fixture_invalid_install_boundary")
+        os._exit(71)
+    return save(self, previous, value)
+T.Journal.save = stop_before_terminal
+sys.argv = sys.argv[1:]
+runpy.run_path(path, run_name="__main__")
+"""
+                    command = command[:3]+["-c",program]+command[3:]
+                return subprocess.run(command, **kwargs)
+            try:
+                V.apply_managed(package_fd,expected,"c"*64,maintenance,approval,
+                                V.APPLY_CONFIRM,V.MAINTENANCE_CONFIRM,runner=crash_runner)
+            except subprocess.CalledProcessError as exc:
+                F.need(exc.returncode == 71, "broker_interrupted_fixture_wrong_exit")
+            else:
+                raise RuntimeError("broker_interrupted_fixture_install_did_not_stop")
+            print("LMR365_BROKER_INTERRUPTED_INSTALL=exit_before_terminal_marker", flush=True)
+        else:
+            installed = V.apply_managed(package_fd,expected,"c"*64,maintenance,approval,
+                                        V.APPLY_CONFIRM,V.MAINTENANCE_CONFIRM)["managed_apply"]
+            F.need(installed["system_state_verified"] is True,"broker_managed_apply_wrapper_unverified")
+    if not interrupted:
+        print("LMR365_BROKER_MANAGED_APPLY_WRAPPER=verified", flush=True)
     with I.journal() as (record, check):
         state = record.read()
-        F.need(installed["state"] == "installed" and state["phase"] == "installed" and
+        F.need(state["phase"] == ("install" if interrupted else "installed") and
                state["completed"] == len(C.tx.STAGES) and state["pending"] is None and
-               installed["journal"] == C.tx.digest(state) and C.read_review(record) == original,
+               (state["revision"] == 2*len(C.tx.STAGES) if interrupted else
+                installed["state"] == "installed" and installed["journal"] == C.tx.digest(state)) and
+               C.read_review(record) == original,
                "broker_managed_install_unverified")
         I.verify_binding(record, binding)
     F.need(M.native_review(inspector)["digest"] == maintenance,
@@ -284,7 +325,7 @@ def run_managed(F, T, C, A, D, S, selected, exclusive, inspector,
                     os.fsync(proof_fd)
                     check()
         exclusive(None, None)
-        print("LMR365_BROKER_MANAGED_REBOOT=installed_fixed_package", flush=True)
+        print("LMR365_BROKER_MANAGED_REBOOT="+("interrupted_fixed_package" if interrupted else "installed_fixed_package"), flush=True)
         return True
     print("LMR365_BROKER_MANAGED_STAGE=rollback", flush=True)
     with V.trusted_root() as package_fd:

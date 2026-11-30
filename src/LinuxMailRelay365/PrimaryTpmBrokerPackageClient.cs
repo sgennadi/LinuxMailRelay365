@@ -18,6 +18,36 @@ internal sealed record PrimaryTpmBrokerRebootPlan(string Maintenance,string Inst
         (this with {RecoveryJournal=null,Report=""})==(other with {RecoveryJournal=null,Report=""});
 }
 
+internal sealed record PrimaryTpmBrokerInterruptedObservation(string Manifest,string ObservationSha,string EvidenceJson,
+    string CurrentBoot,int ObservedInstalled,bool Contiguous,string Report);
+
+internal sealed record PrimaryTpmBrokerInterruptedTarget(PrimaryTpmBrokerInterruptedObservation Observation,
+    string TargetSha,string EvidenceJson,string Report)
+{
+    internal bool SameReview(PrimaryTpmBrokerInterruptedTarget other) =>
+        Observation.ObservationSha==other.Observation.ObservationSha &&
+        Observation.Manifest==other.Observation.Manifest && Observation.EvidenceJson==other.Observation.EvidenceJson &&
+        TargetSha==other.TargetSha && EvidenceJson==other.EvidenceJson;
+}
+
+internal sealed record PrimaryTpmBrokerInterruptedPrepared(PrimaryTpmBrokerInterruptedTarget Target,
+    string Directory,string ProposalSha,string JournalSha,string PlanSha,string? ReviewSha,string Report)
+{
+    internal bool SameReview(PrimaryTpmBrokerInterruptedPrepared other) =>
+        Target.SameReview(other.Target) && Directory==other.Directory && ProposalSha==other.ProposalSha &&
+        JournalSha==other.JournalSha && PlanSha==other.PlanSha;
+}
+
+internal sealed record PrimaryTpmBrokerInterruptedProgress(string Manifest,string ProposalSha,string JournalSha,
+    string ReviewSha,string EvidenceJson,string Boot,string Phase,int Revision,string[] Remaining,string Report)
+{
+    internal bool CanResume => Phase=="rollback";
+    internal bool SameReview(PrimaryTpmBrokerInterruptedProgress other) =>
+        Manifest==other.Manifest && ProposalSha==other.ProposalSha && JournalSha==other.JournalSha &&
+        ReviewSha==other.ReviewSha && EvidenceJson==other.EvidenceJson && Boot==other.Boot &&
+        Phase==other.Phase && Revision==other.Revision && Remaining.SequenceEqual(other.Remaining);
+}
+
 internal sealed record PrimaryTpmBrokerUpdatePlan(string Previous,string Target,bool Reverse,string ReviewSha,
     string Slot,string HistoryState,string? HistorySha,bool? SourcesMatch,bool Compatible,string ChangedFiles)
 {
@@ -584,6 +614,567 @@ internal static class PrimaryTpmBrokerPackageClient
         return receipt;
     }
 
+
+    // Read-only new-boot inspection of an interrupted install. These receipts
+    // deliberately cannot be converted to the completed-install recovery plan.
+    internal static PrimaryTpmBrokerPackageCheck BuildInterruptedNewBootReview(string nonce,string? observation=null)
+    {
+        Need(observation is null || PrimaryMailboxOfflineClient.IsSha(observation));
+        var verified=Build(nonce);
+        string anchor=" <<'"+Boundary+"'";
+        Need(verified.Script.Contains(anchor,StringComparison.Ordinal));
+        string args=observation is null?" --review-interrupted-new-boot":
+            " --review-interrupted-new-boot-target --interrupted-review-sha="+observation;
+        return verified with {Script=verified.Script.Replace(anchor,args+anchor,StringComparison.Ordinal)};
+    }
+
+    private static bool InterruptedBoot(string value) =>
+        Guid.TryParseExact(value,"D",out var boot) && boot.ToString("D")==value;
+
+    private static void InterruptedHashes(JsonElement value,params string[] keys)
+    {
+        foreach(string key in keys)Need(PrimaryMailboxOfflineClient.IsSha(PrimaryMailboxDeliveryClient.Read(value,key)));
+    }
+
+    private static void InterruptedDevice(JsonElement value,string boot)
+    {
+        PrimaryMailboxDeliveryClient.Exact(value,"boot","fsdev","inode","rdev","sysfs","label","uid","gid","mode");
+        string sysfs=PrimaryMailboxDeliveryClient.Read(value,"sysfs"),label=PrimaryMailboxDeliveryClient.Read(value,"label");
+        Need(PrimaryMailboxDeliveryClient.Read(value,"boot")==boot &&
+             value.GetProperty("fsdev").TryGetUInt64(out _) &&
+             value.GetProperty("inode").TryGetUInt64(out ulong inode) && inode>0 &&
+             value.GetProperty("rdev").TryGetUInt64(out ulong rdev) && rdev>0 &&
+             value.GetProperty("uid").GetUInt32()==0 && value.GetProperty("gid").TryGetUInt32(out _) &&
+             value.GetProperty("mode").GetInt32() is 384 or 432 &&
+             sysfs.StartsWith("/sys/devices/",StringComparison.Ordinal) && sysfs.EndsWith("/tpmrm0",StringComparison.Ordinal) &&
+             !sysfs.Split('/').Any(x=>x is "." or "..") &&
+             System.Text.RegularExpressions.Regex.IsMatch(label,@"\A[A-Za-z0-9_]+:object_r:tpm_device_t:[A-Za-z0-9_.,:-]+\z"));
+    }
+
+    private static string[] InterruptedPositions(JsonElement rows)
+    {
+        Need(rows.ValueKind==JsonValueKind.Array && rows.GetArrayLength()==PlanStages.Length);
+        var positions=new List<string>();
+        foreach(var row in rows.EnumerateArray())
+        {
+            PrimaryMailboxDeliveryClient.Exact(row,"name","position","fingerprint");
+            string position=PrimaryMailboxDeliveryClient.Read(row,"position");
+            Need(PrimaryMailboxDeliveryClient.Read(row,"name")==PlanStages[positions.Count] &&
+                 position is "before" or "after");
+            InterruptedHashes(row,"fingerprint");positions.Add(position);
+        }
+        return positions.ToArray();
+    }
+
+    private static void InterruptedStage(JsonElement stage,JsonElement row)
+    {
+        PrimaryMailboxDeliveryClient.Exact(stage,"name","before","after");
+        InterruptedHashes(stage,"before","after");
+        string position=PrimaryMailboxDeliveryClient.Read(row,"position");
+        Need(PrimaryMailboxDeliveryClient.Read(stage,"name")=="device" &&
+             PrimaryMailboxDeliveryClient.Read(stage,"before")!=PrimaryMailboxDeliveryClient.Read(stage,"after") &&
+             PrimaryMailboxDeliveryClient.Read(stage,position)==PrimaryMailboxDeliveryClient.Read(row,"fingerprint"));
+    }
+
+    private static void InterruptedFlags(JsonElement root,string[] trueFlags,string[] falseFlags)
+    {
+        foreach(string flag in trueFlags)Need(root.GetProperty(flag).ValueKind==JsonValueKind.True);
+        foreach(string flag in falseFlags)Need(root.GetProperty(flag).ValueKind==JsonValueKind.False);
+    }
+
+    internal static PrimaryTpmBrokerInterruptedObservation ParseInterruptedNewBootReview(string raw,string nonce,
+        PrimaryTpmBrokerPackageCheck expected)
+    {
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        string[] flags=["journal_written","changes_applied","rollback_supported","resume_supported",
+            "target_dac_verified","kernel_exclusion_proven","physical_tpm_verified","automatic_retry","production_ready"];
+        PrimaryMailboxDeliveryClient.Exact(root,["schema","nonce","state","evidence","review_sha256",..flags]);
+        InterruptedFlags(root,[],flags);
+        string hash=PrimaryMailboxDeliveryClient.Read(root,"review_sha256");
+        var e=root.GetProperty("evidence");
+        string Read(string key)=>PrimaryMailboxDeliveryClient.Read(e,key);
+        PrimaryMailboxDeliveryClient.Exact(e,"schema","manifest_sha256","journal_sha256","approval","review_sha256",
+            "identity_sha256","maintenance_sha256","boot","transaction_id","phase","revision","completed",
+            "pending","pending_position","observations","observed_installed","previous_boot","historical_maintenance_sha256",
+            "historical_device","current_device","device_position","device_cursor_matches","current_device_stage",
+            "udev_inventory_sha256","activation_invocation","target_dac_independently_verified");
+        InterruptedHashes(e,"manifest_sha256","journal_sha256","approval","review_sha256","identity_sha256",
+            "maintenance_sha256","historical_maintenance_sha256","udev_inventory_sha256");
+        string current=Read("boot"),previous=Read("previous_boot"),phase=Read("phase");
+        int completed=e.GetProperty("completed").GetInt32(),revision=e.GetProperty("revision").GetInt32();
+        int count=e.GetProperty("observed_installed").GetInt32();
+        Need(root.GetProperty("schema").GetInt32()==1 && e.GetProperty("schema").GetInt32()==1 &&
+             PrimaryMailboxOfflineClient.IsSha(nonce) && PrimaryMailboxDeliveryClient.Read(root,"nonce")==nonce &&
+             PrimaryMailboxDeliveryClient.Read(root,"state")=="candidate_interrupted_new_boot_reviewed" &&
+             Read("manifest_sha256")==expected.ManifestSha && Read("maintenance_sha256")!=Read("historical_maintenance_sha256") &&
+             PrimaryMailboxOfflineClient.IsSha(hash) && Sha(Encoding.UTF8.GetBytes(e.GetRawText()))==hash &&
+             InterruptedBoot(current) && InterruptedBoot(previous) && current!=previous &&
+             phase is "install" or "rollback" && revision is >=0 and <=10000 &&
+             completed>=0 && completed<=PlanStages.Length &&
+             System.Text.RegularExpressions.Regex.IsMatch(Read("transaction_id"),@"\A[a-f0-9]{32}\z") &&
+             e.GetProperty("target_dac_independently_verified").ValueKind==JsonValueKind.False);
+        var rows=e.GetProperty("observations");
+        var positions=InterruptedPositions(rows);
+        Need(count==positions.Count(x=>x=="after"));
+        int pendingIndex=-1;
+        var pending=e.GetProperty("pending");
+        if(pending.ValueKind!=JsonValueKind.Null)
+        {
+            PrimaryMailboxDeliveryClient.Exact(pending,"name","direction");
+            pendingIndex=phase=="install"?completed:completed-1;
+            Need(pendingIndex>=0 && pendingIndex<PlanStages.Length &&
+                 PrimaryMailboxDeliveryClient.Read(pending,"name")==PlanStages[pendingIndex] &&
+                 PrimaryMailboxDeliveryClient.Read(pending,"direction")==phase &&
+                 Read("pending_position")==positions[pendingIndex]);
+        }
+        else Need(e.GetProperty("pending_position").ValueKind==JsonValueKind.Null);
+        int deviceIndex=Array.IndexOf(PlanStages,"device");
+        for(int index=0;index<positions.Length;index++)
+            if(index!=pendingIndex && index!=deviceIndex)
+                Need(positions[index]==(index<completed?"after":"before"));
+        Need(Read("device_position")==positions[deviceIndex] &&
+             e.GetProperty("device_cursor_matches").GetBoolean()==
+                (pendingIndex==deviceIndex || positions[deviceIndex]==(deviceIndex<completed?"after":"before")));
+        InterruptedStage(e.GetProperty("current_device_stage"),rows[deviceIndex]);
+        var oldDevice=e.GetProperty("historical_device");var device=e.GetProperty("current_device");
+        InterruptedDevice(oldDevice,previous);InterruptedDevice(device,current);
+        foreach(string key in new[]{"sysfs","label","uid"})
+            Need(oldDevice.GetProperty(key).GetRawText()==device.GetProperty(key).GetRawText());
+        bool baselineDac=oldDevice.GetProperty("gid").GetUInt32()==device.GetProperty("gid").GetUInt32() &&
+                         oldDevice.GetProperty("mode").GetInt32()==device.GetProperty("mode").GetInt32();
+        Need(positions[deviceIndex]=="before"?baselineDac:!baselineDac &&
+            device.GetProperty("gid").GetUInt32() is >=201 and <=999 && device.GetProperty("mode").GetInt32()==432);
+        var invocation=e.GetProperty("activation_invocation");
+        Need(positions[^1]=="after"?
+            invocation.ValueKind==JsonValueKind.String &&
+            System.Text.RegularExpressions.Regex.IsMatch(invocation.GetString()!,@"\A[a-f0-9]{32}\z") &&
+            invocation.GetString()!=new string('0',32):invocation.ValueKind==JsonValueKind.Null);
+        bool contiguous=positions.Select((p,i)=>p==(i<count?"after":"before")).All(x=>x);
+        string report=string.Join(Environment.NewLine,new[]{
+            "Interrupted installation after reboot — observation only",
+            "Previous boot: "+previous,"Current boot: "+current,"Original journal SHA-256: "+Read("journal_sha256"),
+            "Observation SHA-256: "+hash,"Recorded completed: "+completed,"Observed installed: "+count,
+            "TPM DAC matches recorded cursor: "+e.GetProperty("device_cursor_matches").GetBoolean(),
+            "Observed stages: "+string.Join(", ",PlanStages.Zip(positions,(name,position)=>name+"="+position)),
+            contiguous?"Contiguous prefix: yes. A separate target review is required.":
+                "Non-contiguous state: manual investigation required. No reverse plan approved.",
+            "No journal or system changes. No approval to execute."});
+        return new(expected.ManifestSha,hash,e.GetRawText(),current,count,contiguous,report);
+    }
+
+    internal static PrimaryTpmBrokerInterruptedTarget ParseInterruptedTargetReview(string raw,string nonce,PrimaryTpmBrokerPackageCheck expected,
+        PrimaryTpmBrokerInterruptedObservation observed)
+    {
+        Need(observed.Contiguous && observed.Manifest==expected.ManifestSha &&
+             PrimaryMailboxOfflineClient.IsSha(observed.ObservationSha) &&
+             Sha(Encoding.UTF8.GetBytes(observed.EvidenceJson))==observed.ObservationSha);
+        using var original=PrimaryMailboxDeliveryClient.Document(observed.EvidenceJson);
+        var old=original.RootElement;
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        string[] trueFlags=["target_dac_reviewed","target_group_verified","udev_inventory_verified"];
+        string[] falseFlags=["udev_rule_semantics_verified","future_device_dac_verified","journal_written","changes_applied",
+            "rollback_supported","resume_supported","kernel_exclusion_proven","physical_tpm_verified","automatic_retry","production_ready"];
+        PrimaryMailboxDeliveryClient.Exact(root,["schema","nonce","state","evidence","target_review_sha256",..trueFlags,..falseFlags]);
+        InterruptedFlags(root,trueFlags,falseFlags);
+        var e=root.GetProperty("evidence");
+        string Read(string key)=>PrimaryMailboxDeliveryClient.Read(e,key);
+        PrimaryMailboxDeliveryClient.Exact(e,"schema","observation_sha256","manifest_sha256","historical_journal_sha256",
+            "historical_approval","identity_sha256","current_boot","current_maintenance_sha256","current_device",
+            "target_device","current_device_stage","target_group_sha256","udev_inventory_sha256","normalized_udev_sha256",
+            "activation_invocation","observations","observed_installed","reviewed_reverse_order");
+        InterruptedHashes(e,"observation_sha256","manifest_sha256","historical_journal_sha256","historical_approval",
+            "identity_sha256","current_maintenance_sha256","target_group_sha256","udev_inventory_sha256","normalized_udev_sha256");
+        string hash=PrimaryMailboxDeliveryClient.Read(root,"target_review_sha256");
+        Need(root.GetProperty("schema").GetInt32()==1 && e.GetProperty("schema").GetInt32()==1 &&
+            PrimaryMailboxOfflineClient.IsSha(nonce) && PrimaryMailboxDeliveryClient.Read(root,"nonce")==nonce &&
+            PrimaryMailboxDeliveryClient.Read(root,"state")=="candidate_interrupted_new_boot_target_reviewed" &&
+            Read("observation_sha256")==observed.ObservationSha && Read("manifest_sha256")==expected.ManifestSha &&
+            Read("current_boot")==observed.CurrentBoot && PrimaryMailboxOfflineClient.IsSha(hash) &&
+            Sha(Encoding.UTF8.GetBytes(e.GetRawText()))==hash &&
+            e.GetProperty("observed_installed").GetInt32()==observed.ObservedInstalled);
+        foreach(var pair in new (string New,string Old)[]{
+            ("historical_journal_sha256","journal_sha256"),("historical_approval","approval"),
+            ("current_maintenance_sha256","maintenance_sha256"),("identity_sha256","identity_sha256"),
+            ("current_device","current_device"),("current_device_stage","current_device_stage"),
+            ("udev_inventory_sha256","udev_inventory_sha256"),("activation_invocation","activation_invocation"),
+            ("observations","observations"),("observed_installed","observed_installed")})
+            Need(e.GetProperty(pair.New).GetRawText()==old.GetProperty(pair.Old).GetRawText());
+        var target=e.GetProperty("target_device");var current=e.GetProperty("current_device");
+        InterruptedDevice(target,observed.CurrentBoot);
+        foreach(var property in target.EnumerateObject())
+            Need(property.Value.GetRawText()==(property.Name is "gid" or "mode"?
+                old.GetProperty("historical_device"):current).GetProperty(property.Name).GetRawText());
+        var order=e.GetProperty("reviewed_reverse_order");
+        Need(order.ValueKind==JsonValueKind.Array &&
+            order.EnumerateArray().Select(x=>x.GetString()).SequenceEqual(PlanStages.Take(observed.ObservedInstalled).Reverse()));
+        string report=observed.Report+Environment.NewLine+Environment.NewLine+string.Join(Environment.NewLine,new[]{
+            "Independent TPM target review — read-only","Target review SHA-256: "+hash,
+            "Target GID: "+target.GetProperty("gid").GetUInt32(),
+            "Target mode: 0"+Convert.ToString(target.GetProperty("mode").GetInt32(),8),
+            "Proposed reverse order: "+string.Join(", ",PlanStages.Take(observed.ObservedInstalled).Reverse()),
+            "No recovery journal created. Separate Prepare and Execute approvals are required.",
+            "Future boot DAC, rule semantics, physical TPM and mail delivery are not verified."});
+        return new(observed,hash,e.GetRawText(),report);
+    }
+
+
+    internal const string InterruptedPreparePhrase="PREPARE_REVIEWED_INTERRUPTED_NEW_BOOT_RECOVERY";
+    internal const string InterruptedExecutePhrase="EXECUTE_REVIEWED_INTERRUPTED_NEW_BOOT_RECOVERY";
+    internal const string InterruptedExclusion="EXCLUDE_ALL_PRIMARY_TPM_BROKER_MANAGERS_AND_CONSUMERS";
+    private const string InterruptedDirectoryPrefix="linuxmailrelay365-primary-tpm-broker-recovery-interrupted-recovery-";
+
+    private static void ValidateInterruptedTarget(PrimaryTpmBrokerInterruptedTarget target,string manifest)
+    {
+        var observed=target.Observation;
+        Need(observed.Contiguous && observed.Manifest==manifest &&
+             observed.ObservedInstalled>=0 && observed.ObservedInstalled<=PlanStages.Length &&
+             InterruptedBoot(observed.CurrentBoot) &&
+             new[]{manifest,observed.ObservationSha,target.TargetSha}.All(PrimaryMailboxOfflineClient.IsSha) &&
+             Sha(Encoding.UTF8.GetBytes(observed.EvidenceJson))==observed.ObservationSha &&
+             Sha(Encoding.UTF8.GetBytes(target.EvidenceJson))==target.TargetSha);
+    }
+
+    private static PrimaryTpmBrokerPackageCheck InterruptedCommand(string nonce,string manifest,string args)
+    {
+        var verified=Build(nonce);
+        Need(verified.ManifestSha==manifest);
+        string anchor=" <<'"+Boundary+"'";
+        Need(verified.Script.Contains(anchor,StringComparison.Ordinal));
+        return verified with {Script=verified.Script.Replace(anchor,args+anchor,StringComparison.Ordinal)};
+    }
+
+    internal static PrimaryTpmBrokerPackageCheck BuildInterruptedPrepare(string nonce,PrimaryTpmBrokerInterruptedTarget target)
+    {
+        ValidateInterruptedTarget(target,target.Observation.Manifest);
+        return InterruptedCommand(nonce,target.Observation.Manifest,
+            " --prepare-interrupted-new-boot-recovery --interrupted-review-sha="+target.Observation.ObservationSha+
+            " --interrupted-target-review-sha="+target.TargetSha+" --confirm="+InterruptedPreparePhrase+
+            " --retirement-exclusion="+InterruptedExclusion);
+    }
+
+    internal static PrimaryTpmBrokerInterruptedPrepared ParseInterruptedPrepare(string raw,string nonce,
+        PrimaryTpmBrokerPackageCheck expected,PrimaryTpmBrokerInterruptedTarget target)
+    {
+        ValidateInterruptedTarget(target,expected.ManifestSha);
+        using var observation=PrimaryMailboxDeliveryClient.Document(target.Observation.EvidenceJson);
+        var old=observation.RootElement;
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        string[] hashes=["manifest_sha256","observation_sha256","target_review_sha256","original_journal_sha256",
+            "proposal_sha256","recovery_journal_sha256","plan_sha256","identity_sha256"];
+        string[] trueFlags=["original_journal_unchanged","recovery_journal_written"];
+        string[] falseFlags=["changes_applied","rollback_supported","resume_supported",
+            "kernel_exclusion_proven","automatic_retry","production_ready"];
+        PrimaryMailboxDeliveryClient.Exact(root,["schema","nonce","state","recovery_directory","completed",
+            "current_boot",..hashes,..trueFlags,..falseFlags]);
+        InterruptedHashes(root,hashes);InterruptedFlags(root,trueFlags,falseFlags);
+        string Read(string key)=>PrimaryMailboxDeliveryClient.Read(root,key);
+        Need(root.GetProperty("schema").GetInt32()==1 && PrimaryMailboxOfflineClient.IsSha(nonce) &&
+             Read("nonce")==nonce && Read("state")=="candidate_interrupted_new_boot_recovery_prepared" &&
+             Read("manifest_sha256")==expected.ManifestSha && Read("observation_sha256")==target.Observation.ObservationSha &&
+             Read("target_review_sha256")==target.TargetSha && Read("current_boot")==target.Observation.CurrentBoot &&
+             Read("original_journal_sha256")==PrimaryMailboxDeliveryClient.Read(old,"journal_sha256") &&
+             Read("identity_sha256")==PrimaryMailboxDeliveryClient.Read(old,"identity_sha256") &&
+             Read("recovery_directory")==InterruptedDirectoryPrefix+PrimaryMailboxDeliveryClient.Read(old,"transaction_id") &&
+             root.GetProperty("completed").GetInt32()==target.Observation.ObservedInstalled &&
+             new[]{Read("proposal_sha256"),Read("recovery_journal_sha256"),Read("plan_sha256"),
+                 Read("original_journal_sha256")}.Distinct(StringComparer.Ordinal).Count()==4);
+        string report=target.Report+Environment.NewLine+Environment.NewLine+string.Join(Environment.NewLine,new[]{
+            "Independent recovery journal created; no native rollback performed.",
+            "Proposal SHA-256: "+Read("proposal_sha256"),"Recovery journal SHA-256: "+Read("recovery_journal_sha256"),
+            "Reverse plan SHA-256: "+Read("plan_sha256"),"Fresh review of the saved cursor is required."});
+        return new(target,Read("recovery_directory"),Read("proposal_sha256"),Read("recovery_journal_sha256"),
+            Read("plan_sha256"),null,report);
+    }
+
+    private static void ValidateInterruptedPrepared(PrimaryTpmBrokerInterruptedPrepared saved,bool execute)
+    {
+        ValidateInterruptedTarget(saved.Target,saved.Target.Observation.Manifest);
+        using var observation=PrimaryMailboxDeliveryClient.Document(saved.Target.Observation.EvidenceJson);
+        var old=observation.RootElement;
+        Need(saved.Directory==InterruptedDirectoryPrefix+PrimaryMailboxDeliveryClient.Read(old,"transaction_id") &&
+             new[]{saved.ProposalSha,saved.JournalSha,saved.PlanSha}.All(PrimaryMailboxOfflineClient.IsSha) &&
+             new[]{saved.ProposalSha,saved.JournalSha,saved.PlanSha,
+                 PrimaryMailboxDeliveryClient.Read(old,"journal_sha256")}.Distinct(StringComparer.Ordinal).Count()==4 &&
+             (execute?saved.ReviewSha is { } review && PrimaryMailboxOfflineClient.IsSha(review):
+                 saved.ReviewSha is null || PrimaryMailboxOfflineClient.IsSha(saved.ReviewSha)));
+    }
+
+
+    internal static PrimaryTpmBrokerPackageCheck BuildInterruptedDiscovery(string nonce,PrimaryTpmBrokerInterruptedTarget target)
+    {
+        ValidateInterruptedTarget(target,target.Observation.Manifest);
+        return InterruptedCommand(nonce,target.Observation.Manifest," --discover-interrupted-recovery");
+    }
+
+    // Null is returned only for an exact, verified absence receipt. Any
+    // malformed, conflicting or progressed sibling is an error, never absence.
+    internal static PrimaryTpmBrokerInterruptedPrepared? ParseInterruptedDiscovery(string raw,string nonce,
+        PrimaryTpmBrokerPackageCheck expected,PrimaryTpmBrokerInterruptedTarget target)
+    {
+        ValidateInterruptedTarget(target,expected.ManifestSha);
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        string state=PrimaryMailboxDeliveryClient.Read(root,"state");
+        if(state=="candidate_interrupted_recovery_absent")
+        {
+            string[] flags=["journal_written","changes_applied","rollback_supported","automatic_retry","production_ready"];
+            PrimaryMailboxDeliveryClient.Exact(root,["schema","nonce","state","manifest_sha256",
+                "original_journal_sha256",..flags]);
+            InterruptedFlags(root,[],flags);
+            InterruptedHashes(root,"manifest_sha256","original_journal_sha256");
+            using var observation=PrimaryMailboxDeliveryClient.Document(target.Observation.EvidenceJson);
+            Need(root.GetProperty("schema").GetInt32()==1 && PrimaryMailboxOfflineClient.IsSha(nonce) &&
+                 PrimaryMailboxDeliveryClient.Read(root,"nonce")==nonce &&
+                 PrimaryMailboxDeliveryClient.Read(root,"manifest_sha256")==expected.ManifestSha &&
+                 PrimaryMailboxDeliveryClient.Read(root,"original_journal_sha256")==
+                    PrimaryMailboxDeliveryClient.Read(observation.RootElement,"journal_sha256"));
+            return null;
+        }
+        Need(state=="candidate_interrupted_new_boot_recovery_reviewed");
+        var e=root.GetProperty("evidence");
+        var found=new PrimaryTpmBrokerInterruptedPrepared(target,
+            PrimaryMailboxDeliveryClient.Read(e,"recovery_directory"),
+            PrimaryMailboxDeliveryClient.Read(e,"proposal_sha256"),
+            PrimaryMailboxDeliveryClient.Read(e,"recovery_journal_sha256"),
+            PrimaryMailboxDeliveryClient.Read(e,"plan_sha256"),null,"");
+        // Same strict validation as reviewing a journal from this session.
+        var verified=ParseInterruptedPreparedReview(raw,nonce,expected,found);
+        return verified with {Report="Existing recovery journal found. No new journal was created."+
+            Environment.NewLine+Environment.NewLine+verified.Report};
+    }
+
+    internal static PrimaryTpmBrokerPackageCheck BuildInterruptedPreparedReview(string nonce,PrimaryTpmBrokerInterruptedPrepared saved)
+    {
+        ValidateInterruptedPrepared(saved,false);
+        return InterruptedCommand(nonce,saved.Target.Observation.Manifest,
+            " --review-prepared-interrupted-recovery --interrupted-proposal-sha="+saved.ProposalSha+
+            " --interrupted-journal-sha="+saved.JournalSha);
+    }
+
+    internal static PrimaryTpmBrokerInterruptedPrepared ParseInterruptedPreparedReview(string raw,string nonce,
+        PrimaryTpmBrokerPackageCheck expected,PrimaryTpmBrokerInterruptedPrepared saved)
+    {
+        ValidateInterruptedPrepared(saved,false);
+        ValidateInterruptedTarget(saved.Target,expected.ManifestSha);
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        string[] trueFlags=["initial_cursor_verified","original_journal_unchanged"];
+        string[] falseFlags=["journal_written","changes_applied","rollback_supported","resume_supported",
+            "kernel_exclusion_proven","automatic_retry","production_ready"];
+        PrimaryMailboxDeliveryClient.Exact(root,["schema","nonce","state","evidence","review_sha256",..trueFlags,..falseFlags]);
+        InterruptedFlags(root,trueFlags,falseFlags);
+        var e=root.GetProperty("evidence");
+        string[] hashes=["manifest_sha256","original_journal_sha256","proposal_sha256","proposal_file_sha256",
+            "recovery_journal_sha256","plan_sha256","observation_sha256","target_review_sha256","identity_sha256","maintenance_sha256"];
+        PrimaryMailboxDeliveryClient.Exact(e,["schema","recovery_directory","current_boot","completed","rollback_order",..hashes]);
+        InterruptedHashes(e,hashes);
+        string Read(string key)=>PrimaryMailboxDeliveryClient.Read(e,key);
+        string review=PrimaryMailboxDeliveryClient.Read(root,"review_sha256");
+        using var target=PrimaryMailboxDeliveryClient.Document(saved.Target.EvidenceJson);
+        var approved=target.RootElement;
+        Need(root.GetProperty("schema").GetInt32()==1 && e.GetProperty("schema").GetInt32()==1 &&
+             PrimaryMailboxOfflineClient.IsSha(nonce) && PrimaryMailboxDeliveryClient.Read(root,"nonce")==nonce &&
+             PrimaryMailboxDeliveryClient.Read(root,"state")=="candidate_interrupted_new_boot_recovery_reviewed" &&
+             PrimaryMailboxOfflineClient.IsSha(review) && Sha(Encoding.UTF8.GetBytes(e.GetRawText()))==review &&
+             (saved.ReviewSha is null || saved.ReviewSha==review) &&
+             Read("manifest_sha256")==expected.ManifestSha && Read("recovery_directory")==saved.Directory &&
+             Read("proposal_sha256")==saved.ProposalSha && Read("recovery_journal_sha256")==saved.JournalSha &&
+             Read("plan_sha256")==saved.PlanSha && Read("observation_sha256")==saved.Target.Observation.ObservationSha &&
+             Read("target_review_sha256")==saved.Target.TargetSha && Read("current_boot")==saved.Target.Observation.CurrentBoot &&
+             e.GetProperty("completed").GetInt32()==saved.Target.Observation.ObservedInstalled &&
+             e.GetProperty("rollback_order").GetRawText()==approved.GetProperty("reviewed_reverse_order").GetRawText());
+        foreach(var pair in new (string New,string Old)[]{
+            ("original_journal_sha256","historical_journal_sha256"),("identity_sha256","identity_sha256"),
+            ("maintenance_sha256","current_maintenance_sha256")})
+            Need(Read(pair.New)==PrimaryMailboxDeliveryClient.Read(approved,pair.Old));
+        return saved with {ReviewSha=review,Report=saved.Target.Report+Environment.NewLine+Environment.NewLine+
+            "Prepared journal independently verified (untouched)."+Environment.NewLine+
+            "Proposal SHA-256: "+saved.ProposalSha+Environment.NewLine+"Recovery journal SHA-256: "+saved.JournalSha+
+            Environment.NewLine+"Prepared review SHA-256: "+review+Environment.NewLine+
+            "No rollback performed. A separate explicit execution confirmation is required."};
+    }
+
+    internal static PrimaryTpmBrokerPackageCheck BuildInterruptedExecute(string nonce,PrimaryTpmBrokerInterruptedPrepared saved)
+    {
+        ValidateInterruptedPrepared(saved,true);
+        return InterruptedCommand(nonce,saved.Target.Observation.Manifest,
+            " --execute-prepared-interrupted-recovery --interrupted-proposal-sha="+saved.ProposalSha+
+            " --interrupted-journal-sha="+saved.JournalSha+" --interrupted-prepared-review-sha="+saved.ReviewSha+
+            " --confirm="+InterruptedExecutePhrase+" --maintenance-confirmation="+PrimaryTpmBrokerManagedRequest.MaintenancePhrase+
+            " --retirement-exclusion="+InterruptedExclusion);
+    }
+
+    internal static string ParseInterruptedExecute(string raw,string nonce,PrimaryTpmBrokerPackageCheck expected,
+        PrimaryTpmBrokerInterruptedPrepared saved)
+    {
+        ValidateInterruptedPrepared(saved,true);
+        ValidateInterruptedTarget(saved.Target,expected.ManifestSha);
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        PrimaryMailboxDeliveryClient.Exact(root,"schema","nonce","manifest_sha256","state","execution",
+            "journal_written","changes_applied","production_ready");
+        InterruptedFlags(root,["journal_written"],["production_ready"]);
+        Need(root.GetProperty("schema").GetInt32()==1 && PrimaryMailboxOfflineClient.IsSha(nonce) &&
+             PrimaryMailboxDeliveryClient.Read(root,"nonce")==nonce &&
+             PrimaryMailboxDeliveryClient.Read(root,"manifest_sha256")==expected.ManifestSha &&
+             PrimaryMailboxDeliveryClient.Read(root,"state")=="candidate_interrupted_new_boot_recovery_executed" &&
+             root.GetProperty("changes_applied").ValueKind==(saved.Target.Observation.ObservedInstalled>0?
+                 JsonValueKind.True:JsonValueKind.False));
+        var e=root.GetProperty("execution");
+        string[] falseFlags=["resume_supported","automatic_retry","production_ready","future_device_dac_verified",
+            "physical_tpm_verified","cloud_delivery_verified"];
+        PrimaryMailboxDeliveryClient.Exact(e,["state","review_sha256","proposal_sha256","initial_journal_sha256",
+            "journal_sha256","restored_order","original_journal_unchanged",..falseFlags]);
+        InterruptedFlags(e,["original_journal_unchanged"],falseFlags);
+        InterruptedHashes(e,"review_sha256","proposal_sha256","initial_journal_sha256","journal_sha256");
+        string Read(string key)=>PrimaryMailboxDeliveryClient.Read(e,key);
+        string journal=Read("journal_sha256");
+        var order=e.GetProperty("restored_order");
+        Need(Read("state")=="interrupted_rollback_verified_current_boot" && Read("review_sha256")==saved.ReviewSha &&
+             Read("proposal_sha256")==saved.ProposalSha && Read("initial_journal_sha256")==saved.JournalSha &&
+             journal!=saved.JournalSha && order.ValueKind==JsonValueKind.Array &&
+             order.EnumerateArray().Select(x=>x.GetString()).SequenceEqual(PlanStages.Take(saved.Target.Observation.ObservedInstalled).Reverse()));
+        return journal;
+    }
+
+
+    internal const string InterruptedResumePhrase="RESUME_REVIEWED_INTERRUPTED_RECOVERY_SAME_BOOT";
+
+    internal static PrimaryTpmBrokerPackageCheck BuildInterruptedProgressReview(string nonce)
+    {
+        var verified=Build(nonce);
+        return InterruptedCommand(nonce,verified.ManifestSha," --review-interrupted-recovery-progress");
+    }
+
+    private static PrimaryTpmBrokerInterruptedProgress ReadInterruptedProgressEvidence(JsonElement e,string manifest,
+        string review,bool canResume)
+    {
+        string[] hashes=["manifest_sha256","original_journal_sha256","proposal_sha256","proposal_file_sha256",
+            "recovery_journal_sha256","initial_recovery_journal_sha256","plan_sha256","observation_sha256",
+            "target_review_sha256","identity_sha256","maintenance_sha256"];
+        PrimaryMailboxDeliveryClient.Exact(e,["schema","recovery_directory","current_boot","completed","rollback_order",
+            "phase","revision","pending","pending_position","observations","remaining_mutations",..hashes]);
+        InterruptedHashes(e,hashes);
+        string Read(string key)=>PrimaryMailboxDeliveryClient.Read(e,key);
+        string boot=Read("current_boot"),phase=Read("phase"),directory=Read("recovery_directory");
+        string journal=Read("recovery_journal_sha256"),initial=Read("initial_recovery_journal_sha256");
+        int count=e.GetProperty("completed").GetInt32(),revision=e.GetProperty("revision").GetInt32();
+        var order=e.GetProperty("rollback_order");
+        Need(order.ValueKind==JsonValueKind.Array && order.GetArrayLength()<=PlanStages.Length);
+        int start=order.GetArrayLength();
+        Need(order.EnumerateArray().Select(x=>x.GetString()).SequenceEqual(PlanStages.Take(start).Reverse()) &&
+             e.GetProperty("schema").GetInt32()==1 && Read("manifest_sha256")==manifest &&
+             PrimaryMailboxOfflineClient.IsSha(review) && Sha(Encoding.UTF8.GetBytes(e.GetRawText()))==review &&
+             InterruptedBoot(boot) && phase is "rollback" or "rolled_back" && canResume==(phase=="rollback") &&
+             directory.StartsWith(InterruptedDirectoryPrefix,StringComparison.Ordinal) &&
+             System.Text.RegularExpressions.Regex.IsMatch(directory[InterruptedDirectoryPrefix.Length..],@"\A[a-f0-9]{32}\z") &&
+             journal!=initial && count>=0 && count<=start && revision>0);
+        var pending=e.GetProperty("pending");
+        var positions=InterruptedPositions(e.GetProperty("observations"));
+        int pendingIndex=-1;
+        if(pending.ValueKind==JsonValueKind.Null)
+            Need(e.GetProperty("pending_position").ValueKind==JsonValueKind.Null);
+        else
+        {
+            PrimaryMailboxDeliveryClient.Exact(pending,"name","direction");
+            Need(phase=="rollback" && count>0 && PrimaryMailboxDeliveryClient.Read(pending,"direction")=="rollback");
+            pendingIndex=count-1;
+            Need(PrimaryMailboxDeliveryClient.Read(pending,"name")==PlanStages[pendingIndex] &&
+                 Read("pending_position")==positions[pendingIndex]);
+        }
+        Need((phase!="rolled_back" || (count==0 && pendingIndex<0)) &&
+             revision==2*(start-count)+(pendingIndex<0?0:1)+(phase=="rolled_back"?1:0));
+        for(int i=0;i<positions.Length;i++)
+            if(i!=pendingIndex)Need(positions[i]==(i<count?"after":"before"));
+        string[] remaining=PlanStages.Where((_,i)=>positions[i]=="after").Reverse().ToArray();
+        var remainingValue=e.GetProperty("remaining_mutations");
+        Need(remainingValue.ValueKind==JsonValueKind.Array &&
+             remainingValue.EnumerateArray().Select(x=>x.GetString()).SequenceEqual(remaining));
+        string pendingText=pendingIndex<0?"none":PlanStages[pendingIndex]+" ("+positions[pendingIndex]+")";
+        string report=string.Join(Environment.NewLine,new[]{
+            phase=="rolled_back"?"Completed interrupted recovery independently verified.":
+                "Interrupted recovery progress independently reviewed; no changes requested.",
+            "Current boot: "+boot,"Journal revision: "+revision,"Journal SHA-256: "+journal,
+            "Progress review SHA-256: "+review,"Initial stages: "+start,"Recorded remaining: "+count,
+            "Pending: "+pendingText,"Actual remaining reverse operations: "+(remaining.Length==0?"none":string.Join(", ",remaining)),
+            "Observed stages: "+string.Join(", ",PlanStages.Zip(positions,(name,position)=>name+"="+position)),
+            canResume?"Separate explicit Resume approval required; already restored stages are not repeated.":
+                "Terminal journal; no Resume is available.",
+            "No physical TPM or cloud delivery acceptance. Further boot or unknown stage requires investigation."});
+        return new(manifest,Read("proposal_sha256"),journal,review,e.GetRawText(),boot,phase,revision,remaining,report);
+    }
+
+    internal static PrimaryTpmBrokerInterruptedProgress ParseInterruptedProgressReview(string raw,string nonce,
+        PrimaryTpmBrokerPackageCheck expected)
+    {
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        string[] flags=["journal_written","changes_applied","automatic_retry","production_ready",
+            "physical_tpm_verified","cloud_delivery_verified"];
+        PrimaryMailboxDeliveryClient.Exact(root,["schema","nonce","state","evidence","review_sha256","resume_supported",..flags]);
+        InterruptedFlags(root,[],flags);
+        Need(root.GetProperty("schema").GetInt32()==1 && PrimaryMailboxOfflineClient.IsSha(nonce) &&
+             PrimaryMailboxDeliveryClient.Read(root,"nonce")==nonce &&
+             PrimaryMailboxDeliveryClient.Read(root,"state")=="interrupted_recovery_progress_reviewed");
+        var supported=root.GetProperty("resume_supported");
+        Need(supported.ValueKind is JsonValueKind.True or JsonValueKind.False);
+        return ReadInterruptedProgressEvidence(root.GetProperty("evidence"),expected.ManifestSha,
+            PrimaryMailboxDeliveryClient.Read(root,"review_sha256"),supported.GetBoolean());
+    }
+
+    private static void ValidateInterruptedProgress(PrimaryTpmBrokerInterruptedProgress reviewed)
+    {
+        Need(new[]{reviewed.Manifest,reviewed.ProposalSha,reviewed.JournalSha,reviewed.ReviewSha}
+            .All(PrimaryMailboxOfflineClient.IsSha));
+        using var doc=PrimaryMailboxDeliveryClient.Document(reviewed.EvidenceJson);
+        Need(ReadInterruptedProgressEvidence(doc.RootElement,reviewed.Manifest,reviewed.ReviewSha,reviewed.CanResume)
+            .SameReview(reviewed));
+    }
+
+    internal static PrimaryTpmBrokerPackageCheck BuildInterruptedResume(string nonce,PrimaryTpmBrokerInterruptedProgress reviewed)
+    {
+        ValidateInterruptedProgress(reviewed);
+        Need(reviewed.CanResume);
+        return InterruptedCommand(nonce,reviewed.Manifest," --resume-interrupted-recovery --interrupted-proposal-sha="+reviewed.ProposalSha+
+            " --interrupted-journal-sha="+reviewed.JournalSha+" --interrupted-progress-review-sha="+reviewed.ReviewSha+
+            " --confirm="+InterruptedResumePhrase+" --maintenance-confirmation="+PrimaryTpmBrokerManagedRequest.MaintenancePhrase+
+            " --retirement-exclusion="+InterruptedExclusion);
+    }
+
+    internal static string ParseInterruptedResume(string raw,string nonce,PrimaryTpmBrokerPackageCheck expected,
+        PrimaryTpmBrokerInterruptedProgress reviewed)
+    {
+        ValidateInterruptedProgress(reviewed);
+        Need(reviewed.CanResume && reviewed.Manifest==expected.ManifestSha);
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        PrimaryMailboxDeliveryClient.Exact(root,"schema","nonce","manifest_sha256","state","execution",
+            "journal_written","changes_applied","production_ready");
+        InterruptedFlags(root,["journal_written"],["production_ready"]);
+        Need(root.GetProperty("schema").GetInt32()==1 && PrimaryMailboxOfflineClient.IsSha(nonce) &&
+             PrimaryMailboxDeliveryClient.Read(root,"nonce")==nonce &&
+             PrimaryMailboxDeliveryClient.Read(root,"manifest_sha256")==expected.ManifestSha &&
+             PrimaryMailboxDeliveryClient.Read(root,"state")=="candidate_interrupted_recovery_resumed" &&
+             root.GetProperty("changes_applied").ValueKind==(reviewed.Remaining.Length>0?JsonValueKind.True:JsonValueKind.False));
+        var e=root.GetProperty("execution");
+        string[] falseFlags=["automatic_retry","production_ready","future_device_dac_verified",
+            "physical_tpm_verified","cloud_delivery_verified"];
+        PrimaryMailboxDeliveryClient.Exact(e,["state","review_sha256","proposal_sha256","previous_journal_sha256",
+            "journal_sha256","restored_order","original_journal_unchanged",..falseFlags]);
+        InterruptedFlags(e,["original_journal_unchanged"],falseFlags);
+        InterruptedHashes(e,"review_sha256","proposal_sha256","previous_journal_sha256","journal_sha256");
+        string Read(string key)=>PrimaryMailboxDeliveryClient.Read(e,key);
+        var order=e.GetProperty("restored_order");
+        Need(Read("state")=="interrupted_recovery_resumed_verified_current_boot" && Read("review_sha256")==reviewed.ReviewSha &&
+             Read("proposal_sha256")==reviewed.ProposalSha && Read("previous_journal_sha256")==reviewed.JournalSha &&
+             Read("journal_sha256")!=reviewed.JournalSha && order.ValueKind==JsonValueKind.Array &&
+             order.EnumerateArray().Select(x=>x.GetString()).SequenceEqual(reviewed.Remaining));
+        return Read("journal_sha256");
+    }
+
     internal static PrimaryTpmBrokerPackageCheck BuildRebootReview(string nonce,bool prepared=false)
     {
         var verified=Build(nonce);
@@ -752,8 +1343,302 @@ internal static class PrimaryTpmBrokerPackageClient
             "Integrity only. Publisher signature and production readiness are not verified. No changes made.";
     }
 
+
+
+    private static bool InterruptedProgressSelfTest()
+    {
+        string nonce=new('a',64),boot="22222222-2222-4222-8222-222222222222";
+        var check=BuildInterruptedProgressReview(nonce);
+        if(!check.Script.Contains(" --review-interrupted-recovery-progress <<'",StringComparison.Ordinal))return false;
+        foreach(int initial in Enumerable.Range(0,PlanStages.Length+1))
+        foreach(int count in Enumerable.Range(0,initial+1))
+        foreach(string pendingPosition in new[]{"none","before","after"})
+        foreach(bool terminal in new[]{false,true})
+        {
+            bool pending=pendingPosition!="none";
+            if(pending && count==0 || terminal && (pending || count!=0))continue;
+            int revision=2*(initial-count)+(pending?1:0)+(terminal?1:0);
+            if(revision==0)continue;
+            string[] positions=PlanStages.Select((_,index)=>pending && index==count-1?
+                pendingPosition:index<count?"after":"before").ToArray();
+            var rows=PlanStages.Select((name,index)=>new SortedDictionary<string,object?>(StringComparer.Ordinal){
+                ["name"]=name,["position"]=positions[index],["fingerprint"]=new string(positions[index]=="after"?'b':'c',64)}).ToArray();
+            string[] remaining=PlanStages.Where((_,index)=>positions[index]=="after").Reverse().ToArray();
+            var evidence=new SortedDictionary<string,object?>(StringComparer.Ordinal){
+                ["schema"]=1,["manifest_sha256"]=check.ManifestSha,["original_journal_sha256"]=new string('1',64),
+                ["proposal_sha256"]=new string('2',64),["proposal_file_sha256"]=new string('3',64),
+                ["recovery_journal_sha256"]=new string('4',64),["initial_recovery_journal_sha256"]=new string('5',64),
+                ["plan_sha256"]=new string('6',64),["observation_sha256"]=new string('7',64),
+                ["target_review_sha256"]=new string('8',64),["identity_sha256"]=new string('9',64),
+                ["maintenance_sha256"]=new string('a',64),["recovery_directory"]=InterruptedDirectoryPrefix+new string('b',32),
+                ["current_boot"]=boot,["completed"]=count,["rollback_order"]=PlanStages.Take(initial).Reverse().ToArray(),
+                ["phase"]=terminal?"rolled_back":"rollback",["revision"]=revision,
+                ["pending"]=pending?new SortedDictionary<string,object?>(StringComparer.Ordinal){
+                    ["name"]=PlanStages[count-1],["direction"]="rollback"}:null,
+                ["pending_position"]=pending?pendingPosition:null,["observations"]=rows,["remaining_mutations"]=remaining};
+            string Review(SortedDictionary<string,object?> e)=>JsonSerializer.Serialize(new{
+                schema=1,nonce,state="interrupted_recovery_progress_reviewed",evidence=e,
+                review_sha256=Sha(JsonSerializer.SerializeToUtf8Bytes(e)),resume_supported=!terminal,
+                journal_written=false,changes_applied=false,automatic_retry=false,production_ready=false,
+                physical_tpm_verified=false,cloud_delivery_verified=false});
+            string raw=Review(evidence);
+            var reviewed=ParseInterruptedProgressReview(raw,nonce,check);
+            if(reviewed.CanResume==terminal || reviewed.Revision!=revision || !reviewed.Remaining.SequenceEqual(remaining))return false;
+            foreach(var changed in new (string Key,object? Value)[]{
+                ("revision",revision+1),("remaining_mutations",new[]{"foreign"}),
+                ("initial_recovery_journal_sha256",reviewed.JournalSha),("current_boot","invalid")})
+            {
+                var bad=new SortedDictionary<string,object?>(evidence,StringComparer.Ordinal){[changed.Key]=changed.Value};
+                try{ParseInterruptedProgressReview(Review(bad),nonce,check);return false;}catch(InvalidDataException){}
+            }
+            if(terminal)
+            {
+                try{BuildInterruptedResume(nonce,reviewed);return false;}catch(InvalidDataException){}
+                continue;
+            }
+            var resume=BuildInterruptedResume(nonce,reviewed);
+            if(!resume.Script.Contains(" --resume-interrupted-recovery --interrupted-proposal-sha="+reviewed.ProposalSha+
+                " --interrupted-journal-sha="+reviewed.JournalSha+" --interrupted-progress-review-sha="+reviewed.ReviewSha,StringComparison.Ordinal))
+                return false;
+            var execution=new SortedDictionary<string,object?>(StringComparer.Ordinal){
+                ["state"]="interrupted_recovery_resumed_verified_current_boot",["review_sha256"]=reviewed.ReviewSha,
+                ["proposal_sha256"]=reviewed.ProposalSha,["previous_journal_sha256"]=reviewed.JournalSha,
+                ["journal_sha256"]=new string('d',64),["restored_order"]=remaining,["original_journal_unchanged"]=true,
+                ["automatic_retry"]=false,["production_ready"]=false,["future_device_dac_verified"]=false,
+                ["physical_tpm_verified"]=false,["cloud_delivery_verified"]=false};
+            string Receipt(SortedDictionary<string,object?> e)=>JsonSerializer.Serialize(new{
+                schema=1,nonce,manifest_sha256=check.ManifestSha,state="candidate_interrupted_recovery_resumed",
+                execution=e,journal_written=true,changes_applied=remaining.Length>0,production_ready=false});
+            if(ParseInterruptedResume(Receipt(execution),nonce,resume,reviewed)!=new string('d',64))return false;
+            foreach(var changed in new (string Key,object? Value)[]{
+                ("review_sha256",new string('0',64)),("previous_journal_sha256",new string('0',64)),
+                ("journal_sha256",reviewed.JournalSha),("restored_order",new[]{"foreign"}),("automatic_retry",true)})
+            {
+                var bad=new SortedDictionary<string,object?>(execution,StringComparer.Ordinal){[changed.Key]=changed.Value};
+                try{ParseInterruptedResume(Receipt(bad),nonce,resume,reviewed);return false;}catch(InvalidDataException){}
+            }
+        }
+        return true;
+    }
+
+    private static bool InterruptedReviewSelfTest()
+    {
+        string nonce=new('a',64), nextNonce=new('b',64);
+        string before=new('c',64), after=new('d',64);
+        string previous="11111111-1111-4111-8111-111111111111",
+            current="22222222-2222-4222-8222-222222222222";
+        var check=BuildInterruptedNewBootReview(nonce);
+        if(!check.Script.Contains(" --review-interrupted-new-boot <<'",StringComparison.Ordinal))return false;
+        for(int completed=0;completed<=PlanStages.Length;completed++)
+        {
+            var historical=new SortedDictionary<string,object?>(StringComparer.Ordinal){
+                ["boot"]=previous,["fsdev"]=1,["inode"]=2,["rdev"]=253,
+                ["sysfs"]="/sys/devices/platform/tpm/tpmrm/tpmrm0",
+                ["label"]="system_u:object_r:tpm_device_t:s0",["uid"]=0,["gid"]=816,["mode"]=384};
+            var device=new SortedDictionary<string,object?>(historical,StringComparer.Ordinal){
+                ["boot"]=current,["inode"]=3,["gid"]=completed>3?813:816,["mode"]=completed>3?432:384};
+            var observations=PlanStages.Select((name,index)=>new SortedDictionary<string,object?>(StringComparer.Ordinal){
+                ["name"]=name,["position"]=index<completed?"after":"before",
+                ["fingerprint"]=index<completed?after:before}).ToArray();
+            var stage=new SortedDictionary<string,object?>(StringComparer.Ordinal){
+                ["name"]="device",["before"]=before,["after"]=after};
+            var evidence=new SortedDictionary<string,object?>(StringComparer.Ordinal){
+                ["schema"]=1,["manifest_sha256"]=check.ManifestSha,["journal_sha256"]=new string('1',64),
+                ["approval"]=new string('2',64),["review_sha256"]=new string('3',64),
+                ["identity_sha256"]=new string('4',64),["maintenance_sha256"]=new string('5',64),
+                ["historical_maintenance_sha256"]=new string('6',64),["boot"]=current,["previous_boot"]=previous,
+                ["transaction_id"]=new string('7',32),["phase"]="install",["revision"]=completed*2,
+                ["completed"]=completed,["pending"]=null,["pending_position"]=null,["observations"]=observations,
+                ["observed_installed"]=completed,["historical_device"]=historical,["current_device"]=device,
+                ["device_position"]=completed>3?"after":"before",["device_cursor_matches"]=true,
+                ["current_device_stage"]=stage,["udev_inventory_sha256"]=new string('8',64),
+                ["activation_invocation"]=completed==7?new string('9',32):null,["target_dac_independently_verified"]=false};
+            string Observation(SortedDictionary<string,object?> e)=>JsonSerializer.Serialize(new {
+                schema=1,nonce,state="candidate_interrupted_new_boot_reviewed",evidence=e,
+                review_sha256=Sha(JsonSerializer.SerializeToUtf8Bytes(e)),journal_written=false,
+                changes_applied=false,rollback_supported=false,resume_supported=false,target_dac_verified=false,
+                kernel_exclusion_proven=false,physical_tpm_verified=false,automatic_retry=false,production_ready=false});
+            var raw=Observation(evidence);
+            var observed=ParseInterruptedNewBootReview(raw,nonce,check);
+            if(!observed.Contiguous || observed.ObservedInstalled!=completed)return false;
+            var targetCheck=BuildInterruptedNewBootReview(nextNonce,observed.ObservationSha);
+            if(!targetCheck.Script.Contains(" --review-interrupted-new-boot-target --interrupted-review-sha="+
+                observed.ObservationSha+" <<'",StringComparison.Ordinal))return false;
+            var targetDevice=new SortedDictionary<string,object?>(device,StringComparer.Ordinal){
+                ["gid"]=historical["gid"],["mode"]=historical["mode"]};
+            var target=new SortedDictionary<string,object?>(StringComparer.Ordinal){
+                ["schema"]=1,["manifest_sha256"]=check.ManifestSha,["observation_sha256"]=observed.ObservationSha,
+                ["historical_journal_sha256"]=evidence["journal_sha256"],["historical_approval"]=evidence["approval"],
+                ["identity_sha256"]=evidence["identity_sha256"],["current_boot"]=current,
+                ["current_maintenance_sha256"]=evidence["maintenance_sha256"],["current_device"]=device,
+                ["target_device"]=targetDevice,["current_device_stage"]=stage,["target_group_sha256"]=new string('a',64),
+                ["udev_inventory_sha256"]=evidence["udev_inventory_sha256"],["normalized_udev_sha256"]=new string('b',64),
+                ["activation_invocation"]=evidence["activation_invocation"],["observations"]=observations,
+                ["observed_installed"]=completed,["reviewed_reverse_order"]=PlanStages.Take(completed).Reverse().ToArray()};
+            string Target(SortedDictionary<string,object?> e)=>JsonSerializer.Serialize(new {
+                schema=1,nonce=nextNonce,state="candidate_interrupted_new_boot_target_reviewed",evidence=e,
+                target_review_sha256=Sha(JsonSerializer.SerializeToUtf8Bytes(e)),target_dac_reviewed=true,
+                target_group_verified=true,udev_inventory_verified=true,udev_rule_semantics_verified=false,
+                future_device_dac_verified=false,journal_written=false,changes_applied=false,rollback_supported=false,
+                resume_supported=false,kernel_exclusion_proven=false,physical_tpm_verified=false,automatic_retry=false,production_ready=false});
+            string targetRaw=Target(target);
+            var reviewed=ParseInterruptedTargetReview(targetRaw,nextNonce,targetCheck,observed);
+            if(!reviewed.Report.Contains("No recovery journal created",StringComparison.Ordinal))return false;
+            var prepareCheck=BuildInterruptedPrepare(nonce,reviewed);
+            if(!prepareCheck.Script.Contains(" --prepare-interrupted-new-boot-recovery --interrupted-review-sha="+
+                observed.ObservationSha+" --interrupted-target-review-sha="+reviewed.TargetSha,StringComparison.Ordinal))
+                return false;
+            string directory=InterruptedDirectoryPrefix+evidence["transaction_id"];
+            string proposal=new('a',64),journal=new('b',64),plan=new('c',64),finalJournal=new('d',64);
+            var preparedReceipt=new SortedDictionary<string,object?>(StringComparer.Ordinal){
+                ["schema"]=1,["nonce"]=nonce,["state"]="candidate_interrupted_new_boot_recovery_prepared",
+                ["manifest_sha256"]=check.ManifestSha,["observation_sha256"]=observed.ObservationSha,
+                ["target_review_sha256"]=reviewed.TargetSha,["original_journal_sha256"]=evidence["journal_sha256"],
+                ["recovery_directory"]=directory,["proposal_sha256"]=proposal,["recovery_journal_sha256"]=journal,
+                ["plan_sha256"]=plan,["completed"]=completed,["current_boot"]=current,
+                ["identity_sha256"]=evidence["identity_sha256"],["original_journal_unchanged"]=true,
+                ["recovery_journal_written"]=true,["changes_applied"]=false,["rollback_supported"]=false,
+                ["resume_supported"]=false,["kernel_exclusion_proven"]=false,["automatic_retry"]=false,["production_ready"]=false};
+            string prepareRaw=JsonSerializer.Serialize(preparedReceipt);
+            var saved=ParseInterruptedPrepare(prepareRaw,nonce,prepareCheck,reviewed);
+            if(saved.ReviewSha is not null || !saved.Target.SameReview(reviewed) ||
+                saved.ProposalSha!=proposal || saved.JournalSha!=journal)return false;
+            try{BuildInterruptedExecute(nonce,saved);return false;}catch(InvalidDataException){}
+            foreach(var changed in new (string Key,object? Value)[]{
+                ("changes_applied",true),("recovery_journal_written",false),("completed",completed==7?6:completed+1),
+                ("observation_sha256",new string('0',64)),("recovery_directory",directory+"/other"),
+                ("original_journal_sha256",new string('0',64))})
+            {
+                var bad=new SortedDictionary<string,object?>(preparedReceipt,StringComparer.Ordinal){[changed.Key]=changed.Value};
+                try{ParseInterruptedPrepare(JsonSerializer.Serialize(bad),nonce,prepareCheck,reviewed);return false;}
+                catch(InvalidDataException){}
+            }
+            var reviewCheck=BuildInterruptedPreparedReview(nextNonce,saved);
+            if(!reviewCheck.Script.Contains(" --review-prepared-interrupted-recovery --interrupted-proposal-sha="+
+                proposal+" --interrupted-journal-sha="+journal+" <<'",StringComparison.Ordinal))return false;
+            var preparedEvidence=new SortedDictionary<string,object?>(StringComparer.Ordinal){
+                ["schema"]=1,["manifest_sha256"]=check.ManifestSha,["recovery_directory"]=directory,
+                ["original_journal_sha256"]=evidence["journal_sha256"],["proposal_sha256"]=proposal,
+                ["proposal_file_sha256"]=new string('e',64),["recovery_journal_sha256"]=journal,
+                ["plan_sha256"]=plan,["observation_sha256"]=observed.ObservationSha,
+                ["target_review_sha256"]=reviewed.TargetSha,["current_boot"]=current,["identity_sha256"]=evidence["identity_sha256"],
+                ["maintenance_sha256"]=evidence["maintenance_sha256"],["completed"]=completed,
+                ["rollback_order"]=PlanStages.Take(completed).Reverse().ToArray()};
+            string PreparedReview(SortedDictionary<string,object?> e)=>JsonSerializer.Serialize(new{
+                schema=1,nonce=nextNonce,state="candidate_interrupted_new_boot_recovery_reviewed",evidence=e,
+                review_sha256=Sha(JsonSerializer.SerializeToUtf8Bytes(e)),initial_cursor_verified=true,original_journal_unchanged=true,
+                journal_written=false,changes_applied=false,rollback_supported=false,resume_supported=false,
+                kernel_exclusion_proven=false,automatic_retry=false,production_ready=false});
+            string preparedRaw=PreparedReview(preparedEvidence);
+            var approved=ParseInterruptedPreparedReview(preparedRaw,nextNonce,reviewCheck,saved);
+            if(!approved.SameReview(saved) || approved.ReviewSha is null ||
+                approved.ReviewSha==reviewed.TargetSha)return false;
+            var discoveryCheck=BuildInterruptedDiscovery(nextNonce,reviewed);
+            if(!discoveryCheck.Script.Contains(" --discover-interrupted-recovery <<'",StringComparison.Ordinal))return false;
+            var absent=new SortedDictionary<string,object?>(StringComparer.Ordinal){
+                ["schema"]=1,["nonce"]=nextNonce,["state"]="candidate_interrupted_recovery_absent",
+                ["manifest_sha256"]=check.ManifestSha,["original_journal_sha256"]=evidence["journal_sha256"],
+                ["journal_written"]=false,["changes_applied"]=false,["rollback_supported"]=false,
+                ["automatic_retry"]=false,["production_ready"]=false};
+            if(ParseInterruptedDiscovery(JsonSerializer.Serialize(absent),nextNonce,discoveryCheck,reviewed) is not null)
+                return false;
+            var rediscovered=ParseInterruptedDiscovery(preparedRaw,nextNonce,discoveryCheck,reviewed);
+            if(rediscovered is null || !rediscovered.SameReview(approved) || rediscovered.ReviewSha!=approved.ReviewSha)
+                return false;
+            foreach(var changed in new (string Key,object? Value)[]{
+                ("original_journal_sha256",new string('0',64)),("nonce",nonce),
+                ("journal_written",true),("rollback_supported",true),
+                ("state","candidate_interrupted_recovery_progressed")})
+            {
+                var bad=new SortedDictionary<string,object?>(absent,StringComparer.Ordinal){[changed.Key]=changed.Value};
+                try{ParseInterruptedDiscovery(JsonSerializer.Serialize(bad),nextNonce,discoveryCheck,reviewed);return false;}
+                catch(InvalidDataException){}
+            }
+            foreach(var changed in new (string Key,object? Value)[]{
+                ("recovery_directory",directory+"/foreign"),("original_journal_sha256",new string('0',64)),
+                ("proposal_sha256",journal),("recovery_journal_sha256",evidence["journal_sha256"]),
+                ("current_boot",previous),("observation_sha256",new string('0',64))})
+            {
+                var bad=new SortedDictionary<string,object?>(preparedEvidence,StringComparer.Ordinal){[changed.Key]=changed.Value};
+                try{ParseInterruptedDiscovery(PreparedReview(bad),nextNonce,discoveryCheck,reviewed);return false;}
+                catch(InvalidDataException){}
+            }
+            foreach(var changed in new (string Key,object? Value)[]{
+                ("proposal_sha256",new string('0',64)),("recovery_journal_sha256",new string('0',64)),
+                ("current_boot",previous),("maintenance_sha256",new string('0',64)),
+                ("rollback_order",new[]{"foreign"}),("completed",completed==7?6:completed+1)})
+            {
+                var bad=new SortedDictionary<string,object?>(preparedEvidence,StringComparer.Ordinal){[changed.Key]=changed.Value};
+                try{ParseInterruptedPreparedReview(PreparedReview(bad),nextNonce,reviewCheck,saved);return false;}
+                catch(InvalidDataException){}
+            }
+            var changedFile=new SortedDictionary<string,object?>(preparedEvidence,StringComparer.Ordinal){
+                ["proposal_file_sha256"]=new string('f',64)};
+            try{ParseInterruptedPreparedReview(PreparedReview(changedFile),nextNonce,reviewCheck,approved);return false;}
+            catch(InvalidDataException){}
+            var executeCheck=BuildInterruptedExecute(nonce,approved);
+            if(!executeCheck.Script.Contains(" --execute-prepared-interrupted-recovery --interrupted-proposal-sha="+proposal+
+                " --interrupted-journal-sha="+journal+" --interrupted-prepared-review-sha="+approved.ReviewSha,StringComparison.Ordinal))
+                return false;
+            var execution=new SortedDictionary<string,object?>(StringComparer.Ordinal){
+                ["state"]="interrupted_rollback_verified_current_boot",["review_sha256"]=approved.ReviewSha,
+                ["proposal_sha256"]=proposal,["initial_journal_sha256"]=journal,["journal_sha256"]=finalJournal,
+                ["restored_order"]=PlanStages.Take(completed).Reverse().ToArray(),["original_journal_unchanged"]=true,
+                ["resume_supported"]=false,["automatic_retry"]=false,["production_ready"]=false,
+                ["future_device_dac_verified"]=false,["physical_tpm_verified"]=false,["cloud_delivery_verified"]=false};
+            string ExecuteReceipt(SortedDictionary<string,object?> e,bool changed)=>JsonSerializer.Serialize(new{
+                schema=1,nonce,state="candidate_interrupted_new_boot_recovery_executed",manifest_sha256=check.ManifestSha,
+                execution=e,journal_written=true,changes_applied=changed,production_ready=false});
+            string executionRaw=ExecuteReceipt(execution,completed>0);
+            if(ParseInterruptedExecute(executionRaw,nonce,executeCheck,approved)!=finalJournal)return false;
+            foreach(var changed in new (string Key,object? Value)[]{
+                ("review_sha256",reviewed.TargetSha),("initial_journal_sha256",new string('0',64)),
+                ("journal_sha256",journal),("restored_order",new[]{"foreign"}),("automatic_retry",true),
+                ("physical_tpm_verified",true),("original_journal_unchanged",false)})
+            {
+                var bad=new SortedDictionary<string,object?>(execution,StringComparer.Ordinal){[changed.Key]=changed.Value};
+                try{ParseInterruptedExecute(ExecuteReceipt(bad,completed>0),nonce,executeCheck,approved);return false;}
+                catch(InvalidDataException){}
+            }
+            try{ParseInterruptedExecute(ExecuteReceipt(execution,completed==0),nonce,executeCheck,approved);return false;}
+            catch(InvalidDataException){}
+            foreach(string bad in new[]{
+                raw.Replace("\"changes_applied\":false","\"changes_applied\":true",StringComparison.Ordinal),
+                raw.Replace(observed.ObservationSha,new string('0',64),StringComparison.Ordinal),
+                Observation(new SortedDictionary<string,object?>(evidence,StringComparer.Ordinal){["previous_boot"]=current})})
+            {
+                try{ParseInterruptedNewBootReview(bad,nonce,check);return false;}catch(InvalidDataException){}
+            }
+            foreach(string bad in new[]{
+                targetRaw.Replace("\"rollback_supported\":false","\"rollback_supported\":true",StringComparison.Ordinal),
+                Target(new SortedDictionary<string,object?>(target,StringComparer.Ordinal){["observation_sha256"]=new string('0',64)}),
+                Target(new SortedDictionary<string,object?>(target,StringComparer.Ordinal){["target_device"]=
+                    new SortedDictionary<string,object?>(targetDevice,StringComparer.Ordinal){["gid"]=999}})})
+            {
+                try{ParseInterruptedTargetReview(bad,nextNonce,targetCheck,observed);return false;}catch(InvalidDataException){}
+            }
+            if(completed==5)
+            {
+                // Reboot restored DAC while a later persistent stage is still
+                // present: observation is valid, but no prefix rollback is safe.
+                var changed=observations.Select(x=>new SortedDictionary<string,object?>(x,StringComparer.Ordinal)).ToArray();
+                changed[3]["position"]="before";changed[3]["fingerprint"]=before;
+                var gap=new SortedDictionary<string,object?>(evidence,StringComparer.Ordinal){
+                    ["observations"]=changed,["observed_installed"]=4,["device_position"]="before",
+                    ["device_cursor_matches"]=false,["current_device"]=targetDevice};
+                var nonprefix=ParseInterruptedNewBootReview(Observation(gap),nonce,check);
+                if(nonprefix.Contiguous)return false;
+                try{ParseInterruptedTargetReview(targetRaw,nextNonce,targetCheck,nonprefix);return false;}
+                catch(InvalidDataException){}
+            }
+        }
+        try{BuildInterruptedNewBootReview(nonce,"unsafe;echo 1");return false;}catch(InvalidDataException){}
+        return true;
+    }
+
     internal static bool SelfTest()
     {
+        if(!InterruptedReviewSelfTest() || !InterruptedProgressSelfTest())return false;
         var fixture=new SortedDictionary<string,byte[]>(StringComparer.Ordinal){{"a.py",new byte[]{97,98,99}}};
         string canonical=Encoding.ASCII.GetString(Manifest(fixture));
         if(canonical!="{\"files\":{\"a.py\":{\"bytes\":3,\"sha256\":\"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad\"}},\"kind\":\"primary-tpm-broker-experimental\",\"schema\":1}")
