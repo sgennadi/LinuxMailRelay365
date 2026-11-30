@@ -17,7 +17,7 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
         Func<PrimaryTpmBrokerRebootPlan,Task<PrimaryTpmBrokerRebootPlan>> prepareRecovery,
         Func<PrimaryTpmBrokerRebootPlan,Task<string>> executeRecovery, Action guard,
         Func<string,string,string,string> tr, Func<IWin32Window,bool>? updatePackage=null,
-        Func<Task<(string Report,PrimaryTpmBrokerInterruptedTarget? Target)>>? reviewInterruptedNewBoot=null,
+        Func<Task<(string Report,PrimaryTpmBrokerInterruptedTarget? Target,PrimaryTpmBrokerInterruptedPrepared? Saved)>>? reviewInterruptedNewBoot=null,
         Func<PrimaryTpmBrokerInterruptedTarget,Task<PrimaryTpmBrokerInterruptedPrepared>>? prepareInterruptedRecovery=null,
         Func<PrimaryTpmBrokerInterruptedPrepared,Task<string>>? executeInterruptedRecovery=null)
     {
@@ -587,7 +587,10 @@ internal sealed class PrimaryTpmBrokerWizardDialog : Form
                 guard();
                 var reviewed=await reviewInterruptedNewBoot();
                 guard();
-                interruptedTarget=reviewed.Target;
+                if(reviewed.Target is not null && reviewed.Saved is not null)
+                    throw new InvalidDataException("Conflicting interrupted recovery review.");
+                interruptedTarget=reviewed.Saved is null?reviewed.Target:null;
+                interruptedSaved=reviewed.Saved;
                 maintenanceReport=DateTimeOffset.UtcNow.ToString("u")+NL+reviewed.Report;
                 page=2;
             }
