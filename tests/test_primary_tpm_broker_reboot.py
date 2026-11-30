@@ -604,8 +604,14 @@ class RebootReviewTests(unittest.TestCase):
         def execute(approved=receipt["review_sha256"], confirmation=E.EXECUTE_INTERRUPTED):
             return E.execute_interrupted(self.journal, recovery, nonce, approved, confirmation,
                                          fresh, self.boot, backend)
+        def review():
+            return E.review_interrupted_progress(self.journal, recovery, nonce, self.boot, backend)
+        def resume(approved, confirmation=E.RESUME_INTERRUPTED):
+            return E.resume_interrupted(self.journal, recovery, nonce, approved, confirmation,
+                                        self.boot, backend)
         return SimpleNamespace(old=old, initial=initial, child=child, backend=backend,
-                               values=values, before=before, fresh=fresh, execute=execute)
+                               values=values, before=before, fresh=fresh, execute=execute,
+                               review=review, resume=resume)
 
     def test_interrupted_executor_every_prefix_and_no_retry(self):
         # Each prefix uses a fresh independent install history.
@@ -683,6 +689,152 @@ class RebootReviewTests(unittest.TestCase):
                     x.execute()
                 x.backend.mutate.assert_not_called()
                 self.assertEqual(self.journal.read(), x.old)
+
+
+    def test_progress_review_and_resume_all_reverse_boundaries(self):
+        for count in range(1,len(T.STAGES)+1):
+            for interrupted in range(count):
+                for already_restored in (False,True):
+                    with self.subTest(count=count,interrupted=interrupted,restored=already_restored):
+                        fixture=RebootReviewTests()
+                        fixture.setUp()
+                        try:
+                            with fixture.journal.exclusive():
+                                x=fixture.interrupted_executor_fixture(count)
+                                with x.child.exclusive():
+                                    x.child.save(None,x.initial)
+                                    calls=[]
+                                    def stop(name,direction):
+                                        if len(calls)==interrupted:
+                                            if already_restored:
+                                                x.values[name]=x.before[name]
+                                            raise RuntimeError("simulated stop")
+                                        x.values[name]=x.before[name]
+                                        calls.append(name)
+                                    x.backend.mutate.side_effect=stop
+                                    with self.assertRaisesRegex(RuntimeError,"simulated stop"):
+                                        x.execute()
+                                    saved=x.child.read()
+                                    self.assertEqual(saved["revision"],2*interrupted+1)
+                                    x.backend.mutate.reset_mock()
+                                    review=x.review()
+                                    self.assertEqual(review,x.review())
+                                    self.assertTrue(review["resume_supported"])
+                                    self.assertFalse(review["journal_written"])
+                                    self.assertEqual(review["evidence"]["pending_position"],
+                                                     "before" if already_restored else "after")
+                                    self.assertEqual(review["evidence"]["recovery_journal_sha256"],T.digest(saved))
+                                    self.assertEqual(x.child.read(),saved)
+                                    x.backend.mutate.assert_not_called()
+                                    with self.assertRaisesRegex(T.Refused,"resume_not_confirmed"):
+                                        x.resume(review["review_sha256"],confirmation=T.ROLLBACK)
+                                    with self.assertRaisesRegex(T.Refused,"resume_review_changed"):
+                                        x.resume(x.fresh.return_value["review_sha256"])
+                                    x.backend.mutate.assert_not_called()
+                                    x.backend.mutate.side_effect=lambda name,direction:x.values.update({name:x.before[name]})
+                                    result=x.resume(review["review_sha256"])
+                                    expected=list(reversed(T.STAGES[:count-interrupted-int(already_restored)]))
+                                    self.assertEqual(result["restored_order"],expected)
+                                    self.assertEqual([call[0] for call in x.backend.mutate.call_args_list],
+                                                     [(name,"rollback") for name in expected])
+                                    self.assertEqual(x.values,x.before)
+                                    self.assertEqual(x.child.read(),dict(x.initial,completed=0,
+                                        phase="rolled_back",revision=2*count+1))
+                                    self.assertEqual(fixture.journal.read(),x.old)
+                                    self.assertFalse(x.review()["resume_supported"])
+                                    x.backend.mutate.reset_mock()
+                                    with self.assertRaisesRegex(T.Refused,"resume_cursor"):
+                                        x.resume(review["review_sha256"])
+                                    x.backend.mutate.assert_not_called()
+                        finally:
+                            fixture.doCleanups()
+
+    def test_progress_review_refuses_foreign_stage_drift_and_new_boot(self):
+        with self.journal.exclusive():
+            x=self.interrupted_executor_fixture(5)
+            with x.child.exclusive():
+                x.child.save(None,x.initial)
+                with self.assertRaisesRegex(T.Refused,"not_started"):
+                    x.review()
+                def fail(name,direction):
+                    raise RuntimeError("simulated stop")
+                x.backend.mutate.side_effect=fail
+                with self.assertRaisesRegex(RuntimeError,"simulated stop"):
+                    x.execute()
+                x.backend.mutate.reset_mock()
+                saved=x.child.read()
+                review=x.review()
+                name=saved["pending"]["name"]
+                old=x.values[name]
+                x.values[name]="0"*64
+                with self.assertRaisesRegex(T.Refused,"partial_or_foreign"):
+                    x.review()
+                x.values[name]=x.before[name]
+                with self.assertRaisesRegex(T.Refused,"resume_review_changed"):
+                    x.resume(review["review_sha256"])
+                x.values[name]=old
+                foreign=x.values["account"]
+                x.values["account"]=x.before["account"]
+                with self.assertRaisesRegex(T.Refused,"unexpected_stage"):
+                    x.review()
+                x.values["account"]=foreign
+                self.boot.return_value="32345678-1234-4234-8234-123456789abc"
+                with self.assertRaisesRegex(T.Refused,"binding"):
+                    x.review()
+                self.assertEqual(x.child.read(),saved)
+                self.assertEqual(self.journal.read(),x.old)
+                x.backend.mutate.assert_not_called()
+
+    def test_progress_review_requires_exact_revision_arithmetic(self):
+        with self.journal.exclusive():
+            x=self.interrupted_executor_fixture(3)
+            with x.child.exclusive():
+                x.child.save(None,x.initial)
+                # A syntactically valid cursor that skipped its durable intent.
+                wrong=dict(x.initial,completed=2,revision=1)
+                x.child.save(x.initial,wrong)
+                with self.assertRaisesRegex(T.Refused,"progress_revision"):
+                    x.review()
+                x.backend.mutate.assert_not_called()
+
+    def test_progress_review_between_committed_steps_and_before_terminal_marker(self):
+        for count in (0,1,5):
+            for committed in range(count+1):
+                with self.subTest(count=count,committed=committed):
+                    fixture=RebootReviewTests()
+                    fixture.setUp()
+                    try:
+                        with fixture.journal.exclusive():
+                            x=fixture.interrupted_executor_fixture(count)
+                            with x.child.exclusive():
+                                x.child.save(None,x.initial)
+                                if count==0:
+                                    x.execute()
+                                    self.assertFalse(x.review()["resume_supported"])
+                                    continue
+                                state=x.initial
+                                for _ in range(committed):
+                                    name=T.STAGES[state["completed"]-1]
+                                    pending=dict(state,pending={"name":name,"direction":"rollback"},
+                                                 revision=state["revision"]+1)
+                                    x.child.save(state,pending)
+                                    x.values[name]=x.before[name]
+                                    state=dict(pending,completed=pending["completed"]-1,
+                                               pending=None,revision=pending["revision"]+1)
+                                    x.child.save(pending,state)
+                                if committed==0:
+                                    with self.assertRaisesRegex(T.Refused,"not_started"):
+                                        x.review()
+                                    continue
+                                review=x.review()
+                                self.assertIsNone(review["evidence"]["pending_position"])
+                                self.assertEqual(review["evidence"]["remaining_mutations"],
+                                                 list(reversed(T.STAGES[:count-committed])))
+                                result=x.resume(review["review_sha256"])
+                                self.assertEqual(result["restored_order"],list(reversed(T.STAGES[:count-committed])))
+                                self.assertEqual(x.values,x.before)
+                    finally:
+                        fixture.doCleanups()
 
 
 if __name__ == "__main__":
