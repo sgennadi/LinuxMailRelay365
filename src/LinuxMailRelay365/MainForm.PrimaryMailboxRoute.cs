@@ -230,7 +230,7 @@ internal sealed partial class MainForm
             WriteLine("Experimental TPM Broker same-boot rollback verified by native transaction.");
             return receipt;
         }
-        async Task<(string Report,PrimaryTpmBrokerInterruptedTarget? Target)> ReviewInterruptedNewBoot()
+        async Task<(string Report,PrimaryTpmBrokerInterruptedTarget? Target,PrimaryTpmBrokerInterruptedPrepared? Saved)> ReviewInterruptedNewBoot()
         {
             Guard();
             var current=await Discover();
@@ -248,7 +248,7 @@ internal sealed partial class MainForm
             if(!observed.Contiguous)
             {
                 WriteLine("Interrupted TPM Broker: non-contiguous native state observed. No rollback proposed.");
-                return (observed.Report,null);
+                return (observed.Report,null,null);
             }
             string nextNonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
             var target=PrimaryTpmBrokerPackageClient.BuildInterruptedNewBootReview(nextNonce,observed.ObservationSha);
@@ -260,8 +260,22 @@ internal sealed partial class MainForm
             Guard();
             if(targetResult.ExitCode!=0)throw new InvalidDataException("Independent interrupted target review not verified.");
             var reviewed=PrimaryTpmBrokerPackageClient.ParseInterruptedTargetReview(targetResult.StdOut,nextNonce,target,observed);
-            WriteLine("Interrupted TPM Broker target reviewed; no journal or runtime changes requested.");
-            return (reviewed.Report,reviewed);
+            string discoveryNonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+            var discovery=PrimaryTpmBrokerPackageClient.BuildInterruptedDiscovery(discoveryNonce,reviewed);
+            var discoveryResult=endpoint.Username=="root"
+                ? await SshRemote.ExecuteAsync(endpoint,"bash -s",discovery.Script,TimeSpan.FromMinutes(12))
+                : await SshRemote.RunRootScriptAsync(endpoint,discovery.Script,TimeSpan.FromMinutes(12));
+            Guard();
+            if(discoveryResult.ExitCode!=0)
+                throw new InvalidDataException("Existing recovery journal not verified. Do not create another journal.");
+            var saved=PrimaryTpmBrokerPackageClient.ParseInterruptedDiscovery(discoveryResult.StdOut,discoveryNonce,discovery,reviewed);
+            if(saved is not null)
+            {
+                WriteLine("Existing untouched TPM recovery journal independently reviewed; no rollback requested.");
+                return (saved.Report,null,saved);
+            }
+            WriteLine("Interrupted TPM Broker target reviewed; no existing recovery journal found. No changes requested.");
+            return (reviewed.Report,reviewed,null);
         }
         async Task<PrimaryTpmBrokerInterruptedPrepared> ReviewInterruptedPrepared(PrimaryTpmBrokerInterruptedPrepared saved)
         {
@@ -284,7 +298,7 @@ internal sealed partial class MainForm
         {
             Guard();
             var fresh=await ReviewInterruptedNewBoot();
-            if(fresh.Target is not { } target || !target.SameReview(reviewed))
+            if(fresh.Saved is not null || fresh.Target is not { } target || !target.SameReview(reviewed))
                 throw new InvalidOperationException("Interrupted recovery target changed before Prepare.");
             Guard();
             string nonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
