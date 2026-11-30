@@ -10,6 +10,9 @@ internal static class PrimaryMailboxOfflineClient
     internal const string Auth = "VERIFY_PRIMARY_MAILBOX_SMTP_AUTH";
     internal const string AuthOnly = "CHECK_PRIMARY_MAILBOX_SMTP_AUTH_WITHOUT_MAIL";
     internal const string EnforcingReview = "REVIEW_PRIMARY_MAILBOX_ENFORCING_WITHOUT_APPLY";
+    internal const string EnforcingPlan = "REVIEW_STOPPED_ENFORCING_PEM_ROUTE";
+    internal const string EnforcingApply = "APPLY_STOPPED_ENFORCING_PEM_ROUTE";
+    internal const string EnforcingRestore = "RESTORE_STOPPED_ENFORCING_ROUTE";
     internal const string Apply = "APPLY_STOPPED_PRIMARY_MAILBOX_ROUTE";
     internal const string Restore = "RESTORE_STOPPED_PRIMARY_MAILBOX_ROUTE";
     internal const string Start = "START_REVIEWED_PRIMARY_MAILBOX_ROUTE";
@@ -23,6 +26,25 @@ internal static class PrimaryMailboxOfflineClient
     {
         if (maintenance != Maintenance) throw new ArgumentException("Exclusive maintenance approval required.");
         string args;
+        if(action is "enforcing-plan" or "enforcing-apply" or "enforcing-inspect" or "enforcing-restore")
+        {
+            // Exact explicit mode; validate through the existing allowlisted
+            // argument builder, then change only the fixed option and approval.
+            (string legacy,string? required,string? original)=action switch {
+                "enforcing-plan"=>("review",EnforcingPlan,Auth),
+                "enforcing-apply"=>("apply",EnforcingApply,Apply),
+                "enforcing-inspect"=>("inspect-backup",null,null),
+                _=>("restore",EnforcingRestore,Restore)
+            };
+            if(confirmation!=required)throw new ArgumentException("Explicit Enforcing operation approval required.");
+            args=Arguments(legacy,maintenance,mailbox,tenant,client,sha,original,authConfirmation);
+            string oldOption="--"+legacy;
+            if(!args.StartsWith(oldOption,StringComparison.Ordinal))throw new InvalidOperationException("Unexpected argument prefix.");
+            args="--"+action+args[oldOption.Length..];
+            if(original is not null)
+                args=args.Replace(" --confirm="+original," --confirm="+required,StringComparison.Ordinal);
+            return args;
+        }
         if (action is "review" or "apply" or "verify-applied" or "start")
         {
             if (mailbox is null || !PrimaryMailboxRoutePreview.ValidMailbox(mailbox) ||
@@ -134,6 +156,15 @@ internal static class PrimaryMailboxOfflineClient
                 throw new InvalidDataException("Invalid or duplicate offline receipt field.");
         }
         string? Read(string key) => fields.GetValueOrDefault(key);
+        bool labeled=action is "enforcing-plan" or "enforcing-apply" or "enforcing-inspect" or "enforcing-restore";
+        if(labeled)
+        {
+            if(Read("SELINUX")!="enforcing")throw new InvalidDataException("Missing Enforcing policy evidence.");
+            fields.Remove("SELINUX");
+            action=action switch {
+                "enforcing-plan"=>"review","enforcing-apply"=>"apply","enforcing-inspect"=>"inspect-backup",_=>"restore"
+            };
+        }
         bool review=action=="review", inspect=action=="inspect-backup", verify=action=="verify-applied", start=action=="start";
         if (action is not ("review" or "apply" or "restore" or "inspect-backup" or "verify-applied" or "start") ||
             fields.Count != (verify || start ? 9 : review || inspect ? 8 : 7) ||
@@ -193,6 +224,7 @@ internal static class PrimaryMailboxOfflineClient
             "enforcing_review_required"=>"This separate review requires native SELinux Enforcing. Use the ordinary offline review on a supported host without active SELinux.",
             "enforcing_label_review"=>"The actual SELinux context or expected recovery policy is outside the exact supported baseline. Inspect labels with SELinux readiness. No relabeling or policy changes were attempted.",
             "route_scope_review"=>"The existing primary Postfix configuration is not a simple supported migration. Inspect routes and overrides before proceeding.",
+            "enforcing_transaction_pem_only"=>"The separate Enforcing offline transaction currently supports only the active software PEM identity. TPM Broker cutover and delivery are separate acceptance steps; do not fall back automatically.",
             _=>null
         };
     }
@@ -275,6 +307,21 @@ internal static class PrimaryMailboxOfflineClient
         }
         try{Parse(enforcing,"review",null);return false;}catch(InvalidDataException){}
         try{EnforcingReviewArguments(mail,tenant,app,a,AuthOnly);return false;}catch(ArgumentException){}
+        string label=Row("SELINUX","enforcing");
+        if(Parse(review+label,"enforcing-plan",null)!=new PrimaryMailboxOfflineReceipt(a,b,null) ||
+            Parse(apply+label,"enforcing-apply",a).Sha!=a ||
+            Parse(inspect+label,"enforcing-inspect",a).Phase!="pipe_only" ||
+            Parse(restore+label,"enforcing-restore",a).Sha!=a ||
+            !Arguments("enforcing-plan",Maintenance,mail,tenant,app,null,EnforcingPlan,null).Contains("--confirm="+EnforcingPlan,StringComparison.Ordinal) ||
+            !Arguments("enforcing-apply",Maintenance,mail,tenant,app,a,EnforcingApply,Auth).StartsWith("--enforcing-apply ",StringComparison.Ordinal) ||
+            !Arguments("enforcing-inspect",Maintenance,null,null,null,a,null,null).StartsWith("--enforcing-inspect="+a,StringComparison.Ordinal) ||
+            !Arguments("enforcing-restore",Maintenance,null,null,null,a,EnforcingRestore,null).Contains("--confirm="+EnforcingRestore,StringComparison.Ordinal))
+            return false;
+        try{Parse(review+label,"review",null);return false;}catch(InvalidDataException){}
+        try{Parse(review,"enforcing-plan",null);return false;}catch(InvalidDataException){}
+        try{Parse(enforcing,"enforcing-plan",null);return false;}catch(InvalidDataException){}
+        try{Arguments("enforcing-apply",Maintenance,mail,tenant,app,a,Apply,Auth);return false;}catch(ArgumentException){}
+        try{Arguments("enforcing-restore",Maintenance,null,null,null,a,Restore,null);return false;}catch(ArgumentException){}
         string args=Arguments("apply",Maintenance,mail,tenant,app,a,Apply,Auth);
         if (!args.Contains("--expected-sha256="+a,StringComparison.Ordinal) ||
             !args.Contains("--auth-confirmation="+Auth,StringComparison.Ordinal) ||

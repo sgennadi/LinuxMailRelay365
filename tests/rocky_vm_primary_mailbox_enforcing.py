@@ -150,8 +150,29 @@ def main():
         need(info["version"]==2 and info["native_before_sha256"]==X.digest(native),
              "native_review_mismatch")
         print("LMR365_PRIMARY_VM_REVIEW=native_policy_and_postconf",flush=True)
-        need(X.apply(config,parent,revision,0,X.APPLY,guard,fresh,C.read_native,
-                     fixture_auth,selinux=policy)==revision,"native_apply_failed")
+        # Exercise the product's explicit offline wrapper, not just the core.
+        # Only tenant identity and AUTH are synthetic in this disposable guest.
+        from unittest.mock import patch
+        tenant="11111111-1111-1111-1111-111111111111"
+        client="22222222-2222-2222-2222-222222222222"
+        with patch.object(C,"enforcing_pem_runtime",return_value=fixture_auth), \
+             patch.object(X.R,"identity_snapshot",side_effect=fixture_identity):
+            need(C.enforcing_plan_host(config,queue,parent,MAIL,tenant,client,C.ENFORCING_PLAN)==
+                 (revision,info["runtime_sha256"]),"native_offline_plan_failed")
+            try:
+                C.enforcing_apply_host(config,queue,parent,MAIL,tenant,client,
+                                       "f"*64,C.ENFORCING_APPLY,C.A.CONFIRM)
+            except X.Refused as error:
+                need(str(error)=="reviewed_plan_changed","native_wrong_plan_unexpected_refusal")
+            else:
+                raise RuntimeError("native_wrong_plan_accepted")
+            need(X.snapshot(config,0,policy)==baseline and not (Path("/var/lib")/X.BASE).exists(),
+                 "native_wrong_plan_changed_baseline")
+            need(C.enforcing_apply_host(config,queue,parent,MAIL,tenant,client,
+                                        revision,C.ENFORCING_APPLY,C.A.CONFIRM)==revision,
+                 "native_offline_apply_failed")
+        need(C.enforcing_inspect_host(config,queue,parent,revision)=="after",
+             "native_offline_inspect_failed")
         X.verify(config,0,info,files,"after",guard,C.read_native,selinux=policy)
         after=X.snapshot(config,0,policy)
         need(all(after[i][1]==baseline[i][1] for i in range(2)),
@@ -161,12 +182,14 @@ def main():
         print("LMR365_PRIMARY_VM_APPLY=verified_native_labels",flush=True)
         print("LMR365_PRIMARY_VM_BACKUP=verified_native_private_labels",flush=True)
         # No service is started while the OAuth fixture route is installed.
-        need(X.restore(config,parent,revision,0,X.RESTORE,guard,C.read_native,
-                       selinux=policy)==revision,"native_restore_failed")
+        need(C.enforcing_restore_host(config,queue,parent,revision,C.ENFORCING_RESTORE)==revision,
+             "native_offline_restore_failed")
         need(X.snapshot(config,0,policy)==baseline and C.read_native()==native,
              "native_restore_mismatch")
-        need(X.restore(config,parent,revision,0,X.RESTORE,guard,C.read_native,
-                       selinux=policy)==revision,"native_restore_not_idempotent")
+        need(C.enforcing_restore_host(config,queue,parent,revision,C.ENFORCING_RESTORE)==revision,
+             "native_restore_not_idempotent")
+        need(C.enforcing_inspect_host(config,queue,parent,revision)=="before","native_restored_inspect_failed")
+        print("LMR365_PRIMARY_VM_ENFORCING_OFFLINE=product_review_apply_inspect_restore",flush=True)
         guard()
         print("LMR365_PRIMARY_VM_RESTORE=exact_bytes_metadata_and_native",flush=True)
         spec_pipe=importlib.util.spec_from_file_location("primary_native_pipe_fixture",
