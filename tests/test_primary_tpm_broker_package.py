@@ -2999,5 +2999,106 @@ class CandidatePackageTests(unittest.TestCase):
                         parent_check=lambda:self.fail("unexpected parent access"))
 
 
+    def test_interrupted_discovery_absent_and_untouched_without_previous_digests(self):
+        for count in range(len(V.PLAN_STAGES)+1):
+            with self.subTest(count=count),self.archive_fixture() as x:
+                r=self.interrupted_recovery_fixture(x,count)
+                def discover(probe=r.probe):
+                    return V.discover_interrupted_recovery(r.active,x.old,x.hfd,r.nonce,
+                        x.owner,x.group,probe=probe)
+                absent=discover(lambda *a,**kw:self.fail("absence must not invoke native probe"))
+                self.assertEqual(absent["state"],"candidate_interrupted_recovery_absent")
+                self.assertEqual(absent["original_journal_sha256"],V.sha(r.source["transaction.json"]))
+                self.assertFalse(absent["journal_written"])
+                self.assertFalse(r.target.exists())
+                prepared=r.prepare()
+                before={p.name:(p.stat().st_ino,p.read_bytes()) for p in r.target.iterdir()}
+                expected=V.review_prepared_interrupted_recovery(r.active,x.old,x.hfd,r.nonce,
+                    prepared["proposal_sha256"],prepared["recovery_journal_sha256"],
+                    x.owner,x.group,probe=r.probe)
+                calls=[]
+                def observe(*args,**kwargs):
+                    calls.append(True)
+                    return r.probe(*args,**kwargs)
+                self.assertEqual(discover(observe),expected)
+                self.assertEqual(len(calls),2)
+                self.assertEqual({p.name:(p.stat().st_ino,p.read_bytes()) for p in r.target.iterdir()},before)
+                self.assertEqual(V.archive_read_files(x.hfd,V.HISTORY_ROOT.name,x.owner,x.group,False),r.source)
+                with self.assertRaisesRegex(ValueError,"existing_or_incomplete"):
+                    r.prepare(observe=lambda *a,**kw:self.fail("duplicate preparation"))
+
+    def test_interrupted_discovery_refuses_progressed_pending_terminal_and_missing_artifacts(self):
+        for kind in ("progressed","pending","terminal","missing"):
+            with self.subTest(kind=kind),self.archive_fixture() as x:
+                r=self.interrupted_recovery_fixture(x,3)
+                r.prepare()
+                cursor=json.loads((r.target/"transaction.json").read_bytes())
+                if kind=="missing":
+                    (r.target/"proposal.json").unlink()
+                else:
+                    if kind=="progressed":
+                        cursor.update(completed=2,revision=2)
+                    elif kind=="pending":
+                        cursor.update(pending={"name":V.PLAN_STAGES[2],"direction":"rollback"},revision=1)
+                    else:
+                        cursor.update(phase="rolled_back",completed=0,revision=7)
+                    x.put(r.target,"transaction.json",cursor)
+                before={p.name:p.read_bytes() for p in r.target.iterdir()}
+                with self.assertRaisesRegex(ValueError,"discovery_(untouched_required|artifacts)"):
+                    V.discover_interrupted_recovery(r.active,x.old,x.hfd,r.nonce,x.owner,x.group,
+                        probe=lambda *a,**kw:self.fail("invalid sibling must block native probe"))
+                self.assertEqual({p.name:p.read_bytes() for p in r.target.iterdir()},before)
+                self.assertEqual(V.archive_read_files(x.hfd,V.HISTORY_ROOT.name,x.owner,x.group,False),r.source)
+
+    def test_interrupted_discovery_refuses_foreign_scratch_and_symlink(self):
+        for kind in ("foreign","scratch","symlink"):
+            for exists in (False,True):
+                with self.subTest(kind=kind,exists=exists),self.archive_fixture() as x:
+                    r=self.interrupted_recovery_fixture(x)
+                    if exists:
+                        r.prepare()
+                    if kind=="foreign":
+                        (x.history/(V.INTERRUPTED_RECOVERY_PREFIX+"foreign")).mkdir(mode=0o700)
+                    elif kind=="scratch":
+                        (x.history/(V.INTERRUPTED_RECOVERY_WORK+"scratch")).mkdir(mode=0o700)
+                    else:
+                        (x.history/(V.INTERRUPTED_RECOVERY_PREFIX+"symlink")).symlink_to(x.history/"missing")
+                    with self.assertRaisesRegex(ValueError,"discovery_competing_evidence"):
+                        V.discover_interrupted_recovery(r.active,x.old,x.hfd,r.nonce,x.owner,x.group,
+                            probe=lambda *a,**kw:self.fail("conflicting sibling must block native probe"))
+                    self.assertEqual(r.target.exists(),exists)
+                    self.assertEqual(V.archive_read_files(x.hfd,V.HISTORY_ROOT.name,x.owner,x.group,False),r.source)
+
+    def test_interrupted_discovery_requires_live_review_and_detects_new_competing_evidence(self):
+        with self.archive_fixture() as x:
+            r=self.interrupted_recovery_fixture(x)
+            r.prepare()
+            before={p.name:p.read_bytes() for p in r.target.iterdir()}
+            def changed(*args,**kwargs):
+                return dict(r.probe(*args,**kwargs),target_review_sha256="0"*64)
+            with self.assertRaises(ValueError):
+                V.discover_interrupted_recovery(r.active,x.old,x.hfd,r.nonce,x.owner,x.group,probe=changed)
+            def competing(*args,**kwargs):
+                (x.history/(V.INTERRUPTED_RECOVERY_PREFIX+"foreign")).mkdir(mode=0o700)
+                return r.probe(*args,**kwargs)
+            with self.assertRaisesRegex(ValueError,"prepared_evidence_changed"):
+                V.discover_interrupted_recovery(r.active,x.old,x.hfd,r.nonce,x.owner,x.group,probe=competing)
+            self.assertEqual({p.name:p.read_bytes() for p in r.target.iterdir()},before)
+            self.assertEqual(V.archive_read_files(x.hfd,V.HISTORY_ROOT.name,x.owner,x.group,False),r.source)
+
+    def test_interrupted_discovery_cli_refuses_mutation_flags_and_missing_nonce(self):
+        base=["verify","--expected-manifest-sha","a"*64,"--discover-interrupted-recovery"]
+        with patch.object(V,"staging_parent",side_effect=AssertionError), \
+             contextlib.redirect_stderr(io.StringIO()):
+            with patch.object(sys,"argv",base):
+                self.assertEqual(V.main(),1)
+            for flag,value in (("--confirm",V.INTERRUPTED_RECOVERY_EXECUTE),
+                ("--interrupted-proposal-sha","c"*64),("--interrupted-journal-sha","d"*64),
+                ("--interrupted-prepared-review-sha","e"*64),("--retirement-exclusion",V.RETIRE_EXCLUSION),
+                ("--maintenance-confirmation",V.MAINTENANCE_CONFIRM)):
+                with patch.object(sys,"argv",base+["--nonce","b"*64,flag,value]):
+                    self.assertEqual(V.main(),1)
+
+
 if __name__=="__main__":
     unittest.main()
