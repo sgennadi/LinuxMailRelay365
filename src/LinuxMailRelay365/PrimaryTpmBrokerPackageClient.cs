@@ -38,6 +38,16 @@ internal sealed record PrimaryTpmBrokerInterruptedPrepared(PrimaryTpmBrokerInter
         JournalSha==other.JournalSha && PlanSha==other.PlanSha;
 }
 
+internal sealed record PrimaryTpmBrokerInterruptedProgress(string Manifest,string ProposalSha,string JournalSha,
+    string ReviewSha,string EvidenceJson,string Boot,string Phase,int Revision,string[] Remaining,string Report)
+{
+    internal bool CanResume => Phase=="rollback";
+    internal bool SameReview(PrimaryTpmBrokerInterruptedProgress other) =>
+        Manifest==other.Manifest && ProposalSha==other.ProposalSha && JournalSha==other.JournalSha &&
+        ReviewSha==other.ReviewSha && EvidenceJson==other.EvidenceJson && Boot==other.Boot &&
+        Phase==other.Phase && Revision==other.Revision && Remaining.SequenceEqual(other.Remaining);
+}
+
 internal sealed record PrimaryTpmBrokerUpdatePlan(string Previous,string Target,bool Reverse,string ReviewSha,
     string Slot,string HistoryState,string? HistorySha,bool? SourcesMatch,bool Compatible,string ChangedFiles)
 {
@@ -1028,6 +1038,141 @@ internal static class PrimaryTpmBrokerPackageClient
              journal!=saved.JournalSha && order.ValueKind==JsonValueKind.Array &&
              order.EnumerateArray().Select(x=>x.GetString()).SequenceEqual(PlanStages.Take(saved.Target.Observation.ObservedInstalled).Reverse()));
         return journal;
+    }
+
+
+    internal const string InterruptedResumePhrase="RESUME_REVIEWED_INTERRUPTED_RECOVERY_SAME_BOOT";
+
+    internal static PrimaryTpmBrokerPackageCheck BuildInterruptedProgressReview(string nonce)
+    {
+        var verified=Build(nonce);
+        return InterruptedCommand(nonce,verified.ManifestSha," --review-interrupted-recovery-progress");
+    }
+
+    private static PrimaryTpmBrokerInterruptedProgress ReadInterruptedProgressEvidence(JsonElement e,string manifest,
+        string review,bool canResume)
+    {
+        string[] hashes=["manifest_sha256","original_journal_sha256","proposal_sha256","proposal_file_sha256",
+            "recovery_journal_sha256","initial_recovery_journal_sha256","plan_sha256","observation_sha256",
+            "target_review_sha256","identity_sha256","maintenance_sha256"];
+        PrimaryMailboxDeliveryClient.Exact(e,["schema","recovery_directory","current_boot","completed","rollback_order",
+            "phase","revision","pending","pending_position","observations","remaining_mutations",..hashes]);
+        InterruptedHashes(e,hashes);
+        string Read(string key)=>PrimaryMailboxDeliveryClient.Read(e,key);
+        string boot=Read("current_boot"),phase=Read("phase"),directory=Read("recovery_directory");
+        string journal=Read("recovery_journal_sha256"),initial=Read("initial_recovery_journal_sha256");
+        int count=e.GetProperty("completed").GetInt32(),revision=e.GetProperty("revision").GetInt32();
+        var order=e.GetProperty("rollback_order");
+        Need(order.ValueKind==JsonValueKind.Array && order.GetArrayLength()<=PlanStages.Length);
+        int start=order.GetArrayLength();
+        Need(order.EnumerateArray().Select(x=>x.GetString()).SequenceEqual(PlanStages.Take(start).Reverse()) &&
+             e.GetProperty("schema").GetInt32()==1 && Read("manifest_sha256")==manifest &&
+             PrimaryMailboxOfflineClient.IsSha(review) && Sha(Encoding.UTF8.GetBytes(e.GetRawText()))==review &&
+             InterruptedBoot(boot) && phase is "rollback" or "rolled_back" && canResume==(phase=="rollback") &&
+             directory.StartsWith(InterruptedDirectoryPrefix,StringComparison.Ordinal) &&
+             System.Text.RegularExpressions.Regex.IsMatch(directory[InterruptedDirectoryPrefix.Length..],@"\A[a-f0-9]{32}\z") &&
+             journal!=initial && count>=0 && count<=start && revision>0);
+        var pending=e.GetProperty("pending");
+        var positions=InterruptedPositions(e.GetProperty("observations"));
+        int pendingIndex=-1;
+        if(pending.ValueKind==JsonValueKind.Null)
+            Need(e.GetProperty("pending_position").ValueKind==JsonValueKind.Null);
+        else
+        {
+            PrimaryMailboxDeliveryClient.Exact(pending,"name","direction");
+            Need(phase=="rollback" && count>0 && PrimaryMailboxDeliveryClient.Read(pending,"direction")=="rollback");
+            pendingIndex=count-1;
+            Need(PrimaryMailboxDeliveryClient.Read(pending,"name")==PlanStages[pendingIndex] &&
+                 Read("pending_position")==positions[pendingIndex]);
+        }
+        Need((phase!="rolled_back" || (count==0 && pendingIndex<0)) &&
+             revision==2*(start-count)+(pendingIndex<0?0:1)+(phase=="rolled_back"?1:0));
+        for(int i=0;i<positions.Length;i++)
+            if(i!=pendingIndex)Need(positions[i]==(i<count?"after":"before"));
+        string[] remaining=PlanStages.Where((_,i)=>positions[i]=="after").Reverse().ToArray();
+        var remainingValue=e.GetProperty("remaining_mutations");
+        Need(remainingValue.ValueKind==JsonValueKind.Array &&
+             remainingValue.EnumerateArray().Select(x=>x.GetString()).SequenceEqual(remaining));
+        string pendingText=pendingIndex<0?"none":PlanStages[pendingIndex]+" ("+positions[pendingIndex]+")";
+        string report=string.Join(Environment.NewLine,new[]{
+            phase=="rolled_back"?"Completed interrupted recovery independently verified.":
+                "Interrupted recovery progress independently reviewed; no changes requested.",
+            "Current boot: "+boot,"Journal revision: "+revision,"Journal SHA-256: "+journal,
+            "Progress review SHA-256: "+review,"Initial stages: "+start,"Recorded remaining: "+count,
+            "Pending: "+pendingText,"Actual remaining reverse operations: "+(remaining.Length==0?"none":string.Join(", ",remaining)),
+            "Observed stages: "+string.Join(", ",PlanStages.Zip(positions,(name,position)=>name+"="+position)),
+            canResume?"Separate explicit Resume approval required; already restored stages are not repeated.":
+                "Terminal journal; no Resume is available.",
+            "No physical TPM or cloud delivery acceptance. Further boot or unknown stage requires investigation."});
+        return new(manifest,Read("proposal_sha256"),journal,review,e.GetRawText(),boot,phase,revision,remaining,report);
+    }
+
+    internal static PrimaryTpmBrokerInterruptedProgress ParseInterruptedProgressReview(string raw,string nonce,
+        PrimaryTpmBrokerPackageCheck expected)
+    {
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        string[] flags=["journal_written","changes_applied","automatic_retry","production_ready",
+            "physical_tpm_verified","cloud_delivery_verified"];
+        PrimaryMailboxDeliveryClient.Exact(root,["schema","nonce","state","evidence","review_sha256","resume_supported",..flags]);
+        InterruptedFlags(root,[],flags);
+        Need(root.GetProperty("schema").GetInt32()==1 && PrimaryMailboxOfflineClient.IsSha(nonce) &&
+             PrimaryMailboxDeliveryClient.Read(root,"nonce")==nonce &&
+             PrimaryMailboxDeliveryClient.Read(root,"state")=="interrupted_recovery_progress_reviewed");
+        var supported=root.GetProperty("resume_supported");
+        Need(supported.ValueKind is JsonValueKind.True or JsonValueKind.False);
+        return ReadInterruptedProgressEvidence(root.GetProperty("evidence"),expected.ManifestSha,
+            PrimaryMailboxDeliveryClient.Read(root,"review_sha256"),supported.GetBoolean());
+    }
+
+    private static void ValidateInterruptedProgress(PrimaryTpmBrokerInterruptedProgress reviewed)
+    {
+        Need(new[]{reviewed.Manifest,reviewed.ProposalSha,reviewed.JournalSha,reviewed.ReviewSha}
+            .All(PrimaryMailboxOfflineClient.IsSha));
+        using var doc=PrimaryMailboxDeliveryClient.Document(reviewed.EvidenceJson);
+        Need(ReadInterruptedProgressEvidence(doc.RootElement,reviewed.Manifest,reviewed.ReviewSha,reviewed.CanResume)
+            .SameReview(reviewed));
+    }
+
+    internal static PrimaryTpmBrokerPackageCheck BuildInterruptedResume(string nonce,PrimaryTpmBrokerInterruptedProgress reviewed)
+    {
+        ValidateInterruptedProgress(reviewed);
+        Need(reviewed.CanResume);
+        return InterruptedCommand(nonce,reviewed.Manifest," --resume-interrupted-recovery --interrupted-proposal-sha="+reviewed.ProposalSha+
+            " --interrupted-journal-sha="+reviewed.JournalSha+" --interrupted-progress-review-sha="+reviewed.ReviewSha+
+            " --confirm="+InterruptedResumePhrase+" --maintenance-confirmation="+PrimaryTpmBrokerManagedRequest.MaintenancePhrase+
+            " --retirement-exclusion="+InterruptedExclusion);
+    }
+
+    internal static string ParseInterruptedResume(string raw,string nonce,PrimaryTpmBrokerPackageCheck expected,
+        PrimaryTpmBrokerInterruptedProgress reviewed)
+    {
+        ValidateInterruptedProgress(reviewed);
+        Need(reviewed.CanResume && reviewed.Manifest==expected.ManifestSha);
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        PrimaryMailboxDeliveryClient.Exact(root,"schema","nonce","manifest_sha256","state","execution",
+            "journal_written","changes_applied","production_ready");
+        InterruptedFlags(root,["journal_written"],["production_ready"]);
+        Need(root.GetProperty("schema").GetInt32()==1 && PrimaryMailboxOfflineClient.IsSha(nonce) &&
+             PrimaryMailboxDeliveryClient.Read(root,"nonce")==nonce &&
+             PrimaryMailboxDeliveryClient.Read(root,"manifest_sha256")==expected.ManifestSha &&
+             PrimaryMailboxDeliveryClient.Read(root,"state")=="candidate_interrupted_recovery_resumed" &&
+             root.GetProperty("changes_applied").ValueKind==(reviewed.Remaining.Length>0?JsonValueKind.True:JsonValueKind.False));
+        var e=root.GetProperty("execution");
+        string[] falseFlags=["automatic_retry","production_ready","future_device_dac_verified",
+            "physical_tpm_verified","cloud_delivery_verified"];
+        PrimaryMailboxDeliveryClient.Exact(e,["state","review_sha256","proposal_sha256","previous_journal_sha256",
+            "journal_sha256","restored_order","original_journal_unchanged",..falseFlags]);
+        InterruptedFlags(e,["original_journal_unchanged"],falseFlags);
+        InterruptedHashes(e,"review_sha256","proposal_sha256","previous_journal_sha256","journal_sha256");
+        string Read(string key)=>PrimaryMailboxDeliveryClient.Read(e,key);
+        var order=e.GetProperty("restored_order");
+        Need(Read("state")=="interrupted_recovery_resumed_verified_current_boot" && Read("review_sha256")==reviewed.ReviewSha &&
+             Read("proposal_sha256")==reviewed.ProposalSha && Read("previous_journal_sha256")==reviewed.JournalSha &&
+             Read("journal_sha256")!=reviewed.JournalSha && order.ValueKind==JsonValueKind.Array &&
+             order.EnumerateArray().Select(x=>x.GetString()).SequenceEqual(reviewed.Remaining));
+        return Read("journal_sha256");
     }
 
     internal static PrimaryTpmBrokerPackageCheck BuildRebootReview(string nonce,bool prepared=false)
