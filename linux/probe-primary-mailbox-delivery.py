@@ -96,17 +96,53 @@ def running_guard(config,queue,parent,identity):
     C.verify_scope(config)
     C.running_status()
 
+def running_backup_context(revision,config,queue,parent):
+    """Bind an exact running backup to its own supported policy; never downgrade."""
+    need(X.sha(revision),"backup_sha_required")
+    identity=O.mail_identity()
+    if os.path.exists("/sys/fs/selinux/enforce"):
+        need(C.native_selinux_mode()=="enforcing","running_selinux_mode_unsupported")
+        # The v2 adapter checks the current native directory and file contexts
+        # and the prospective/actual private recovery tree. It does not relabel.
+        selinux=X.SelinuxPolicy(config,parent,0,C.native_selinux_mode,C.native_selinux_label)
+        guard=C.enforcing_running_guard(config,queue,parent,selinux,identity)
+        guard()
+        info,files=X.load_backup(parent,revision,0,selinux)
+        need(info["version"]==2,"running_backup_policy_mismatch")
+        def verify():
+            X.verify(config,0,info,files,"after",guard,C.read_native,selinux=selinux)
+            need(X.load_backup(parent,revision,0,selinux)==(info,files),"running_backup_changed")
+            guard()
+        def phase():
+            return X.phase(config,0,info,files,selinux)
+    else:
+        selinux=None
+        def guard():
+            running_guard(config,queue,parent,identity)
+        guard()
+        info,files=X.load_backup(parent,revision,0)
+        need(info["version"]==1,"running_backup_policy_mismatch")
+        def verify():
+            X.verify(config,0,info,files,"after",guard,C.read_native)
+            need(X.load_backup(parent,revision,0)==(info,files),"running_backup_changed")
+            guard()
+        def phase():
+            return X.phase(config,0,info,files)
+    verify()
+    return info,verify,phase,selinux
+
+
 def prepare(req,config,queue,parent,adapter=None):
     validate_request(req)
-    identity=O.mail_identity()
-    def guard():
-        running_guard(config,queue,parent,identity)
-    info,files=X.load_backup(parent,req["backup_sha256"],0)
+    info,verify,phase,selinux=running_backup_context(req["backup_sha256"],config,queue,parent)
     need(info["mailbox"]==req["sender"],"backup_mailbox_mismatch")
-    X.verify(config,0,info,files,"after",guard,C.read_native)
     def runtime():
-        need(A.digest(A.installed_snapshot(req["sender"],req["tenant_id"],req["client_id"]))==
-             info["runtime_sha256"],"installed_runtime_changed")
+        # v2 is explicitly PEM-only, just like the reviewed offline transaction.
+        if selinux is not None:
+            state=C.enforcing_pem_snapshot(req["sender"],req["tenant_id"],req["client_id"])
+        else:
+            state=A.installed_snapshot(req["sender"],req["tenant_id"],req["client_id"])
+        need(A.digest(state)==info["runtime_sha256"],"installed_runtime_changed")
     runtime()
     adapter=adapter or P.load_adapter()
     pf=adapter.Postfix()
@@ -123,16 +159,19 @@ def prepare(req,config,queue,parent,adapter=None):
     executable=executable_identity()
     need(pf.run(pf.postconf,"-M","m365xoauth2/unix").split()==X.R.PIPE.decode("ascii").split(),
          "pipe_service_not_exact")
-    X.verify(config,0,info,files,"after",guard,C.read_native)
+    verify()
     runtime()
     need(current_policy()==values and executable_identity()==executable,
          "probe_dependencies_changed")
-    guard()
-    need(X.phase(config,0,info,files)=="after","configuration_changed")
+    verify()
+    need(phase()=="after","configuration_changed")
     evidence={"version":1,"request_sha256":P.digest(P.canonical(req)),
               "backup_sha256":req["backup_sha256"],"runtime_sha256":info["runtime_sha256"],
               "native_sha256":info["native_after_sha256"],"policy_sha256":P.digest(P.canonical(values)),
               "sendmail_identity":executable}
+    if selinux is not None:
+        evidence["version"]=2
+        evidence["selinux"]=info["selinux"]
     return {"status":"review_ready","run_id":req["run_id"],"plan_sha256":P.digest(P.canonical(evidence)),
             "backup_sha256":req["backup_sha256"],"runtime_sha256":info["runtime_sha256"],
             "mail_sent":False,"inbox_verified":False,"recipient_role_proof":"domain_comparison_only",
@@ -230,13 +269,9 @@ def local_context(req,action):
     return local
 
 def applied_local_guard(req,config,queue,parent):
-    identity=O.mail_identity()
-    def guard():
-        running_guard(config,queue,parent,identity)
-    info,files=X.load_backup(parent,req["backup_sha256"],0)
-    def verify():
-        X.verify(config,0,info,files,"after",guard,C.read_native)
-    verify()
+    # Local mail does not need OAuth. It still requires the exact running
+    # applied pair and the native policy bound to the selected backup.
+    info,verify,_phase,_selinux=running_backup_context(req["backup_sha256"],config,queue,parent)
     return verify,info["native_after_sha256"]
 
 def migration_local_overrides(pf):

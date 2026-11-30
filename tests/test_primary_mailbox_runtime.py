@@ -1138,6 +1138,58 @@ class PrimaryMailboxDeliveryProbeTests(unittest.TestCase):
         return {"SYSLOG_IDENTIFIER":"postfix/"+kind,"_COMM":kind,
                 "_EXE":"/usr/lib/postfix/sbin/"+kind,"MESSAGE":message}
 
+    def test_running_backup_context_binds_exact_enforcing_policy_without_fallback(self):
+        D=self.D
+        revision=self.req["backup_sha256"]
+        info={"version":2,"mailbox":MAIL,"native_after_sha256":"c"*64}
+        files={}
+        policy,guard=Mock(),Mock()
+        with patch.object(D.os.path,"exists",return_value=True), \
+             patch.object(D.O,"mail_identity",return_value=(12,12)), \
+             patch.object(D.C,"native_selinux_mode",return_value="enforcing") as mode, \
+             patch.object(D.X,"SelinuxPolicy",return_value=policy) as factory, \
+             patch.object(D.C,"enforcing_running_guard",return_value=guard), \
+             patch.object(D,"running_guard",side_effect=AssertionError), \
+             patch.object(D.X,"load_backup",return_value=(info,files)) as backup, \
+             patch.object(D.X,"verify") as verify, \
+             patch.object(D.X,"phase",return_value="after") as phase, \
+             patch.object(D.A,"installed_snapshot",side_effect=AssertionError("no OAuth for local")):
+            observed,recheck,current,bound=D.running_backup_context(revision,7,8,9)
+            self.assertEqual(observed,info)
+            self.assertIs(bound,policy)
+            self.assertEqual(current(),"after")
+            phase.assert_called_once_with(7,0,info,files,policy)
+            self.assertTrue(all(c[0]==(9,revision,0,policy) for c in backup.call_args_list))
+            recheck()
+            self.assertTrue(all(c[1]=={"selinux":policy} for c in verify.call_args_list))
+            local,native=D.applied_local_guard(self.req,7,8,9)
+            local()
+            self.assertEqual(native,"c"*64)
+            backup.side_effect=[(info,files),(dict(info,mailbox="other@example.org"),files)]
+            with self.assertRaises(ValueError):
+                D.running_backup_context(revision,7,8,9)
+            backup.reset_mock(side_effect=True)
+            backup.return_value=(dict(info,version=1),files)
+            with self.assertRaises(ValueError):
+                D.running_backup_context(revision,7,8,9)
+            mode.return_value="permissive"
+            factory.reset_mock()
+            backup.reset_mock()
+            with self.assertRaises(ValueError):
+                D.running_backup_context(revision,7,8,9)
+            factory.assert_not_called()
+            backup.assert_not_called()
+
+    def test_running_backup_context_unlabeled_refuses_v2(self):
+        D=self.D
+        with patch.object(D.os.path,"exists",return_value=False), \
+             patch.object(D.O,"mail_identity",return_value=(12,12)), \
+             patch.object(D,"running_guard"), \
+             patch.object(D.X,"SelinuxPolicy",side_effect=AssertionError), \
+             patch.object(D.X,"load_backup",return_value=({"version":2},{})):
+            with self.assertRaises(ValueError):
+                D.running_backup_context(self.req["backup_sha256"],7,8,9)
+
     def test_request_and_conservative_route_policy(self):
         D=self.D
         self.assertEqual(D.validate_request(self.req),self.req)
@@ -1286,6 +1338,9 @@ class PrimaryMailboxDeliveryProbeTests(unittest.TestCase):
         source=(ROOT/"linux/probe-primary-mailbox-delivery.py").read_text()
         self.assertIn('X.verify(config,0,info,files,"after",guard,C.read_native)',source)
         self.assertIn('A.installed_snapshot(req["sender"],req["tenant_id"],req["client_id"])',source)
+        self.assertIn('C.enforcing_pem_snapshot(req["sender"],req["tenant_id"],req["client_id"])',source)
+        self.assertIn('X.verify(config,0,info,files,"after",guard,C.read_native,selinux=selinux)',source)
+        self.assertIn('running_backup_context(req["backup_sha256"],config,queue,parent)',source)
         self.assertIn('fds.append(O.route_lock())',source)
         self.assertIn('fds.append(A.C.lock())',source)
         self.assertIn('P.submit(req,expected,prepare_fn=prepare_fn,runner=runner)',source)

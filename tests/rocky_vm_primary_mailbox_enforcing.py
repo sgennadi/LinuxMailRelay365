@@ -199,6 +199,31 @@ def main():
              Path("/sys/fs/selinux/enforce").read_text().strip()=="1" and
              X.snapshot(config,0,policy)==after,"native_running_candidate_unverified")
         print("LMR365_PRIMARY_VM_ENFORCING_START=product_native_check_and_running",flush=True)
+        # Validate the product running-route proof against actual native
+        # Postfix config, package-owned sendmail, labels and the v2 backup.
+        # Only credential fingerprint is synthetic; no SMTP or sendmail call.
+        spec_delivery=importlib.util.spec_from_file_location("primary_native_running_probe",
+            str(HERE/"probe-primary-mailbox-delivery.py"))
+        D=importlib.util.module_from_spec(spec_delivery)
+        spec_delivery.loader.exec_module(D)
+        request={"run_id":"1"*32,"sender":MAIL,"internal":"internal@example.invalid",
+                 "external":"external@other.invalid","accepted_domain":"example.invalid",
+                 "backup_sha256":revision,"tenant_id":tenant,"client_id":client}
+        with patch.object(D.C,"enforcing_pem_snapshot",return_value=fixture_state), \
+             patch.object(D.A,"installed_snapshot",side_effect=AssertionError("no legacy fallback")):
+            report=D.prepare(request,config,queue,parent)
+            need(report["status"]=="review_ready" and report["runtime_sha256"]==fixture_runtime and
+                 not report["mail_sent"] and not report["inbox_verified"] and not report["automatic_retry"] and
+                 X.sha(report["plan_sha256"]) and report==D.prepare(request,config,queue,parent),
+                 "native_running_probe_review_failed")
+            verify_local,native_sha=D.applied_local_guard(request,config,queue,parent)
+            verify_local()
+            need(native_sha==info["native_after_sha256"],"native_local_guard_failed")
+        need(command("/usr/sbin/postqueue","-j").strip()==b"" and X.snapshot(config,0,policy)==after and
+             X.load_backup(parent,revision,0,policy)==(info,files) and
+             not Path("/var/lib/linuxmailrelay365-postfix-probes").exists(),
+             "native_running_preview_changed_baseline")
+        print("LMR365_PRIMARY_VM_RUNNING_PROBE=product_preview_v2_no_mail",flush=True)
         # Fixture-only stop after a fully verified successful start. The
         # product itself never stops/restores an uncertain running candidate.
         command("/usr/bin/systemctl","stop","postfix.service")
