@@ -31,6 +31,7 @@ on:
       - feature/primary-tpm-broker-apply-wizard
       - feature/primary-tpm-broker-rollback-review
       - feature/primary-tpm-broker-recovery-prepared-review
+      - feature/primary-tpm-broker-interrupted-recovery-executor
     paths:
       - .github/workflows/rocky-enforcing-vm.yml
       - tests/rocky_vm_*.sh
@@ -41,6 +42,7 @@ on:
       - linux/m365_hardware_signer.py
       - linux/m365_tpm_broker_*.py
       - linux/inspect-primary-tpm-broker-install.py
+      - linux/verify-primary-tpm-broker-package.py
       - linux/systemd/linuxmailrelay365-primary-tpm-broker.service
       - linux/selinux/lmr365_tpm_signer.*
       - linux/udev/99-lmr365-primary-tpm-broker.rules
@@ -144,9 +146,9 @@ jobs:
 
   kvm-native-tpm-broker-reboot:
     name: Rocky 10.3 TPM Broker real reboot and conditional recovery (swtpm)
-    if: github.ref_name == 'feature/primary-tpm-broker-reboot-review' || github.ref_name == 'feature/primary-tpm-broker-integrated-acceptance' || github.ref_name == 'feature/primary-tpm-broker-reboot-native-acceptance' || github.ref_name == 'feature/primary-tpm-broker-recovery-prepared-review'
+    if: github.ref_name == 'feature/primary-tpm-broker-reboot-review' || github.ref_name == 'feature/primary-tpm-broker-integrated-acceptance' || github.ref_name == 'feature/primary-tpm-broker-reboot-native-acceptance' || github.ref_name == 'feature/primary-tpm-broker-recovery-prepared-review' || github.ref_name == 'feature/primary-tpm-broker-interrupted-recovery-executor'
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v5
         with:
@@ -168,8 +170,9 @@ jobs:
           LMR365_KVM_TPM_BROKER_INSTALL_ACCEPTANCE: 'true'
           LMR365_KVM_TPM_BROKER_CUTOVER_ACCEPTANCE: 'false'
           LMR365_KVM_TPM_BROKER_REBOOT_ACCEPTANCE: 'true'
-          LMR365_KVM_TPM_BROKER_RECOVERY_ACCEPTANCE: ${{ github.ref_name == 'feature/primary-tpm-broker-reboot-native-acceptance' || github.ref_name == 'feature/primary-tpm-broker-recovery-prepared-review' }}
-          LMR365_KVM_TPM_BROKER_MANAGED_INSTALL_ACCEPTANCE: ${{ github.ref_name == 'feature/primary-tpm-broker-recovery-prepared-review' }}
+          LMR365_KVM_TPM_BROKER_RECOVERY_ACCEPTANCE: ${{ github.ref_name == 'feature/primary-tpm-broker-reboot-native-acceptance' || github.ref_name == 'feature/primary-tpm-broker-recovery-prepared-review' || github.ref_name == 'feature/primary-tpm-broker-interrupted-recovery-executor' }}
+          LMR365_KVM_TPM_BROKER_MANAGED_INSTALL_ACCEPTANCE: ${{ github.ref_name == 'feature/primary-tpm-broker-recovery-prepared-review' || github.ref_name == 'feature/primary-tpm-broker-interrupted-recovery-executor' }}
+          LMR365_KVM_TPM_BROKER_INTERRUPTED_RECOVERY_ACCEPTANCE: ${{ github.ref_name == 'feature/primary-tpm-broker-interrupted-recovery-executor' }}
         run: bash tests/rocky_vm_boot_enforcing.sh
 
   kvm-native-tpm-broker-managed-install:
