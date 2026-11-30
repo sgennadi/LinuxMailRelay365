@@ -19,8 +19,8 @@ internal sealed partial class MainForm
         AddAction(page,T("Preview общего маршрута (только чтение)",
             "Preview primary single-mailbox route (read-only)","בדיקת נתיב תיבה יחידה"),
             PreviewPrimaryMailboxRouteAsync,false,"check","primary-mailbox-route-preview");
-        AddAction(page,T("Экспериментальный Offline Apply / Restore",
-            "Experimental offline Apply / Restore","החלה ושחזור במצב לא מקוון (ניסיוני)"),
+        AddAction(page,T("Тест SMTP AUTH / Offline Apply / Restore",
+            "Test SMTP AUTH / Offline Apply / Restore","בדיקת SMTP AUTH / החלה ושחזור לא מקוונים"),
             OpenPrimaryMailboxOfflineAsync,false,"check","primary-mailbox-offline");
         AddAction(page,T("Тест доставки XOAUTH2 / Queue ID","XOAUTH2 delivery test / Queue ID","בדיקת מסירה XOAUTH2"),
             OpenPrimaryMailboxDeliveryAsync,false,"check","primary-mailbox-delivery");

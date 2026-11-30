@@ -42,7 +42,7 @@ internal sealed partial class MainForm
             Text="Host: "+endpoint.Username+"@"+endpoint.Host+":"+endpoint.Port+Environment.NewLine+
                 "Changes the common outbound transport to one M365 sender. From and envelope sender are rewritten. "+
                 "Local routes and existing SMTP listeners must be preserved. Active PEM or managed persistent TPM2 identity; no SELinux/ACL support. "+
-                "No automatic service start."
+                "Start with Test SMTP AUTH (no mail): Postfix can remain running. Offline operations require stopped Postfix and empty queues."
         };
         var inputs=new TableLayoutPanel { Dock=DockStyle.Top,AutoSize=true,ColumnCount=2,RowCount=3 };
         inputs.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
@@ -70,6 +70,7 @@ internal sealed partial class MainForm
         var status=new TextBox { Dock=DockStyle.Top,ReadOnly=true,Multiline=true,Height=46,ScrollBars=ScrollBars.Vertical,
             Text="Review requires the exact installed mailbox and application. Recovery does not require working cloud credentials." };
         var report=new TextBox { Dock=DockStyle.Fill,Multiline=true,ReadOnly=true,ScrollBars=ScrollBars.Both,WordWrap=false };
+        var authOnly=new Button { Text="Test SMTP AUTH (no mail)",AutoSize=true };
         var review=new Button { Text="Review + SMTP AUTH",AutoSize=true };
         var apply=new Button { Text="Backup / Apply",AutoSize=true };
         var inspect=new Button { Text="Inspect backup",AutoSize=true };
@@ -79,7 +80,7 @@ internal sealed partial class MainForm
         var copy=new Button { Text="Copy SHA",AutoSize=true };
         var close=new Button { Text="Close",AutoSize=true,DialogResult=DialogResult.Cancel };
         var actions=new FlowLayoutPanel { Dock=DockStyle.Fill,AutoSize=true,WrapContents=true };
-        actions.Controls.AddRange([review,apply,inspect,verifyApplied,start,restore,copy,close]);
+        actions.Controls.AddRange([authOnly,review,apply,inspect,verifyApplied,start,restore,copy,close]);
         bool busy=false, mutationAttempted=false, startAttempted=false;
         PrimaryMailboxOfflineReceipt? approved=null;
         string? inspectedSha=null, inspectedPhase=null;
@@ -104,6 +105,7 @@ internal sealed partial class MainForm
         void Update()
         {
             bool ready=!busy && !startAttempted && maintenance.Checked, target=TryTarget(out var identity);
+            authOnly.Enabled=!busy && !startAttempted && !mutationAttempted && target;
             review.Enabled=ready && target && !mutationAttempted;
             apply.Enabled=review.Enabled && approved is not null && approvedIdentity==identity &&
                 recovery.Text.Trim()==approved.Sha;
@@ -183,6 +185,54 @@ internal sealed partial class MainForm
             "Host: "+endpoint.Host+":"+endpoint.Port+Environment.NewLine+"Mailbox: "+identity.Mailbox+
             Environment.NewLine+"Tenant: "+identity.Tenant.ToString("D")+
             Environment.NewLine+"Application: "+identity.Client.ToString("D");
+        authOnly.Click+=async (_,_) =>
+        {
+            if(!authOnly.Enabled || !TryTarget(out var identity))return;
+            Guard();
+            if(!ConfirmDestructive("Test Microsoft 365 SMTP AUTH (no mail)",
+                TargetDescription(identity)+Environment.NewLine+
+                "Authenticate with the active primary identity from Linux as m365mailer. No mail, no route changes, no service control. "+
+                "This is not Postfix pipe-domain or recipient delivery acceptance. Do not rotate credentials concurrently.",
+                PrimaryMailboxOfflineClient.AuthOnly,dialog))return;
+            ClearReview();ClearInspection();busy=true;Update();
+            status.ForeColor=SystemColors.ControlText;
+            status.Text="Testing installed certificate identity and Microsoft 365 STARTTLS / XOAUTH2...";
+            report.Clear();
+            try
+            {
+                Guard();
+                string nonce=Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+                string script=EmbeddedAssets.BuildPrimaryMailboxAuthOnly(identity.Mailbox,identity.Tenant,identity.Client,
+                    nonce,PrimaryMailboxOfflineClient.AuthOnly);
+                var result=endpoint.Username=="root"
+                    ? await SshRemote.ExecuteAsync(endpoint,"bash -s",script,TimeSpan.FromMinutes(9))
+                    : await SshRemote.RunRootScriptAsync(endpoint,script,TimeSpan.FromMinutes(9));
+                Guard();
+                if(!TryTarget(out var current) || current!=identity)
+                    throw new InvalidOperationException("Mailbox identity changed.");
+                if(result.ExitCode!=0)
+                {
+                    if(result.ExitCode==2 && PrimaryMailboxOfflineClient.ReviewFailureGuidance(result.StdOut) is { } guidance)
+                        throw new PrimaryMailboxReviewRefusedException(guidance);
+                    throw new InvalidOperationException("No-mail AUTH was not verified.");
+                }
+                string sha=PrimaryMailboxOfflineClient.ParseAuthOnly(result.StdOut,nonce);
+                report.Text=TargetDescription(identity)+Environment.NewLine+
+                    "Runtime SHA-256: "+sha+Environment.NewLine+
+                    "PASS: installed identity and Microsoft 365 SMTP AUTH XOAUTH2 observed."+
+                    Environment.NewLine+"No mail submitted; no configuration, service or queue operation requested."+
+                    Environment.NewLine+"Not a route Apply approval, a Postfix pipe test or inbox delivery evidence.";
+                status.ForeColor=Color.SeaGreen;status.Text="SMTP AUTH verified; no mail sent.";
+                WriteLine("Primary mailbox no-mail SMTP AUTH verified. No route change requested.");
+            }
+            catch(Exception ex)
+            {
+                status.ForeColor=Color.DarkOrange;status.Text="SMTP AUTH refused or unverified. No mail submission requested.";
+                report.Text=ex is PrimaryMailboxReviewRefusedException refusal?refusal.Guidance:
+                    "Review active Linux identity and M365 configuration, then repeat the independent diagnostic. ("+ex.GetType().Name+")";
+            }
+            finally{busy=false;Update();}
+        };
         review.Click+=async (_,_) =>
         {
             if(!review.Enabled || !TryTarget(out var identity)) return;

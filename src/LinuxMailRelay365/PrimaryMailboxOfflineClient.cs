@@ -8,6 +8,7 @@ internal static class PrimaryMailboxOfflineClient
 {
     internal const string Maintenance = "I_HAVE_PREVENTED_CONCURRENT_MAIL_AND_CONFIG_CHANGES";
     internal const string Auth = "VERIFY_PRIMARY_MAILBOX_SMTP_AUTH";
+    internal const string AuthOnly = "CHECK_PRIMARY_MAILBOX_SMTP_AUTH_WITHOUT_MAIL";
     internal const string Apply = "APPLY_STOPPED_PRIMARY_MAILBOX_ROUTE";
     internal const string Restore = "RESTORE_STOPPED_PRIMARY_MAILBOX_ROUTE";
     internal const string Start = "START_REVIEWED_PRIMARY_MAILBOX_ROUTE";
@@ -53,6 +54,37 @@ internal static class PrimaryMailboxOfflineClient
             };
         }
         return args + " --maintenance-confirmation=" + Maintenance;
+    }
+
+    internal static string AuthOnlyArguments(string mailbox,Guid tenant,Guid client,string nonce,string confirmation)
+    {
+        if(confirmation!=AuthOnly || !IsSha(nonce) || !PrimaryMailboxRoutePreview.ValidMailbox(mailbox) ||
+            tenant==Guid.Empty || client==Guid.Empty)
+            throw new ArgumentException("Exact identity and separate no-mail AUTH approval required.");
+        return "--auth-only --mailbox='"+mailbox+"' --tenant-id="+tenant.ToString("D")+
+            " --client-id="+client.ToString("D")+" --nonce="+nonce+" --confirm="+AuthOnly;
+    }
+
+    internal static string ParseAuthOnly(string output,string nonce)
+    {
+        if(!IsSha(nonce) || output.Length>4096 || output.Contains('\0'))
+            throw new InvalidDataException("Invalid AUTH-only receipt.");
+        var fields=new Dictionary<string,string>(StringComparer.Ordinal);
+        foreach(string line in output.Replace("\r\n","\n",StringComparison.Ordinal).Split('\n'))
+        {
+            if(line.Length==0)continue;
+            int at=line.IndexOf('=');
+            if(at<=Prefix.Length || !line.StartsWith(Prefix,StringComparison.Ordinal) ||
+                !fields.TryAdd(line[Prefix.Length..at],line[(at+1)..]))
+                throw new InvalidDataException("Invalid or duplicate AUTH-only field.");
+        }
+        string? Read(string key)=>fields.GetValueOrDefault(key);
+        string? sha=Read("RUNTIME_SHA256");
+        if(fields.Count!=8 || Read("STATUS")!="auth_only_observed" || Read("NONCE")!=nonce ||
+            !IsSha(sha) || Read("SMTP_AUTH")!="observed" || Read("POSTFIX_CHANGED")!="no" ||
+            Read("SERVICE_STARTED")!="no" || Read("MAIL_SUBMITTED")!="no" || Read("QUEUE_MODIFIED")!="no")
+            throw new InvalidDataException("Unverified AUTH-only receipt.");
+        return sha!;
     }
 
     internal static PrimaryMailboxOfflineReceipt Parse(string output,string action,string? expectedSha)
@@ -120,6 +152,11 @@ internal static class PrimaryMailboxOfflineClient
             "tpm_device_metadata_review"=>"TPM2 resource-manager metadata is outside the supported security profile. Ask the Linux security administrator to review the device.",
             "selinux_offline_blocked"=>"Offline Apply on active SELinux is not enabled in this build. Use the read-only SELinux readiness check. Do not disable SELinux.",
             "extended_metadata_review"=>"The Postfix directory has extended metadata requiring manual review. Do not remove labels or ACLs to bypass this check.",
+            "identity_selection_review"=>"The active Linux mailbox, tenant or application does not match the selection. Inspect the active identity and select the matching application.",
+            "runtime_version_review"=>"The installed transport differs from this test build. Review the runtime version; do not overwrite an active transport automatically.",
+            "runtime_install_review"=>"The active primary OAuth runtime could not be verified. Check the installed identity, certificate and trusted runtime files.",
+            "smtp_auth_unavailable"=>"The no-mail SMTP AUTH process was unavailable or timed out. Check Linux connectivity, DNS, HTTPS 443 and SMTP 587.",
+            "smtp_auth_unverified"=>"Microsoft 365 STARTTLS / XOAUTH2 was not verified. Review certificate validity, tenant/application permissions, mailbox SMTP AUTH and connectivity. No message was submitted.",
             _=>null
         };
     }
@@ -173,6 +210,21 @@ internal static class PrimaryMailboxOfflineClient
             ReviewFailureGuidance(refused+Row("REVIEW_GUIDANCE","private server output")) is not null ||
             ReviewFailureGuidance(review+Row("REVIEW_GUIDANCE","tpm_device_access_review")) is not null)
             return false;
+        string authOnly=Row("STATUS","auth_only_observed")+Row("NONCE",a)+Row("RUNTIME_SHA256",b)+
+            Row("SMTP_AUTH","observed")+Row("POSTFIX_CHANGED","no")+common;
+        if(ParseAuthOnly(authOnly,a)!=b ||
+            !EmbeddedAssets.BuildPrimaryMailboxAuthOnly(mail,tenant,app,a,AuthOnly).Contains(
+                "--auth-only --mailbox='"+mail+"'",StringComparison.Ordinal) ||
+            AuthOnlyArguments(mail,tenant,app,a,AuthOnly).Contains("--maintenance-confirmation",StringComparison.Ordinal))
+            return false;
+        foreach(string bad in new[]{authOnly+Row("NONCE",a),authOnly.Replace("MAIL_SUBMITTED=no","MAIL_SUBMITTED=yes"),
+            authOnly.Replace("NONCE="+a,"NONCE="+b),authOnly.Replace("SMTP_AUTH=observed","SMTP_AUTH=unverified"),
+            authOnly.Replace("POSTFIX_CHANGED=no","POSTFIX_CHANGED=yes"),review})
+        {
+            try{ParseAuthOnly(bad,a);return false;}catch(InvalidDataException){}
+        }
+        try{AuthOnlyArguments(mail,tenant,app,a,Auth);return false;}catch(ArgumentException){}
+        try{Parse(authOnly,"review",null);return false;}catch(InvalidDataException){}
         string args=Arguments("apply",Maintenance,mail,tenant,app,a,Apply,Auth);
         if (!args.Contains("--expected-sha256="+a,StringComparison.Ordinal) ||
             !args.Contains("--auth-confirmation="+Auth,StringComparison.Ordinal) ||

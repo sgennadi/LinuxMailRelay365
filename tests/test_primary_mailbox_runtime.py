@@ -725,6 +725,65 @@ class OfflineReviewIntegrationTests(unittest.TestCase):
             self.assertIn("RECOVERY_SHA256="+"b"*64,report)
             restore.assert_called_once()
 
+    def test_independent_auth_only_requires_exact_confirmation_and_no_offline_scope(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        identity=["--mailbox",MAIL,"--tenant-id",TENANT,"--client-id",CLIENT]
+        request=["--auth-only","--nonce","a"*64,"--confirm",CLI.AUTH_ONLY]+identity
+        with patch.object(CLI.os,"geteuid",return_value=0), \
+             patch.object(CLI.A.R.E,"trusted_directory"), \
+             patch.object(CLI.os,"umask"),patch.object(CLI.os,"close"), \
+             patch.object(CLI.signal,"signal"),patch.object(CLI.signal,"alarm"), \
+             patch.object(CLI.O,"route_lock",return_value=3) as route, \
+             patch.object(CLI.A.C,"lock",return_value=4) as rotation, \
+             patch.object(CLI.O.P,"open_directory",side_effect=AssertionError) as opened, \
+             patch.object(CLI,"auth_only_host",return_value="b"*64) as auth, \
+             patch.object(CLI,"review_host",side_effect=AssertionError), \
+             patch.object(CLI,"apply_host",side_effect=AssertionError), \
+             patch.object(CLI,"restore_host",side_effect=AssertionError), \
+             patch.object(CLI,"native_start",side_effect=AssertionError):
+            def call(args):
+                stream=StringIO()
+                with redirect_stdout(stream):
+                    rc=CLI.main(args)
+                return rc,stream.getvalue()
+            for bad in (request+["--maintenance-confirmation",CLI.O.MAINTENANCE],
+                        request+["--expected-sha256","b"*64],request+["--auth-confirmation",A.CONFIRM],
+                        ["--auth-only","--nonce","bad","--confirm",CLI.AUTH_ONLY]+identity,
+                        ["--auth-only","--nonce","a"*64,"--confirm",A.CONFIRM]+identity,
+                        ["--auth-only","--confirm",CLI.AUTH_ONLY]+identity,
+                        ["--review","--confirm",A.CONFIRM]+identity):
+                self.assertEqual(call(bad)[0],2)
+            route.assert_not_called()
+            rotation.assert_not_called()
+            auth.assert_not_called()
+            rc,report=call(request)
+            self.assertEqual(rc,0)
+            self.assertIn("STATUS=auth_only_observed",report)
+            self.assertIn("NONCE="+"a"*64,report)
+            self.assertIn("RUNTIME_SHA256="+"b"*64,report)
+            for flag in ("POSTFIX_CHANGED","SERVICE_STARTED","MAIL_SUBMITTED","QUEUE_MODIFIED"):
+                self.assertIn(flag+"=no",report)
+            route.assert_called_once()
+            rotation.assert_called_once()
+            auth.assert_called_once_with(MAIL,TENANT,CLIENT,CLI.AUTH_ONLY)
+            opened.assert_not_called()
+            auth.side_effect=CLI.A.Refused("primary_smtp_auth_not_verified")
+            rc,report=call(request)
+            self.assertEqual(rc,2)
+            self.assertIn("REVIEW_GUIDANCE=smtp_auth_unverified",report)
+            self.assertNotIn("RUNTIME_SHA256",report)
+
+    def test_auth_only_uses_runtime_guard_and_never_grants_apply(self):
+        with patch.object(CLI.A,"RuntimeGuard") as factory:
+            guard=factory.return_value
+            guard.return_value="a"*64
+            self.assertEqual(CLI.auth_only_host(MAIL,TENANT,CLIENT,CLI.AUTH_ONLY),"a"*64)
+            factory.assert_called_once_with(TENANT,CLIENT,CLI.A.CONFIRM)
+            self.assertEqual(guard.call_count,2)
+            with self.assertRaises(CLI.A.Refused):
+                CLI.auth_only_host(MAIL,TENANT,CLIENT,CLI.A.CONFIRM)
+
     def test_cli_keeps_both_locks_and_only_explicit_start_controls_service(self):
         source=(ROOT/"linux/manage-primary-mailbox-offline.py").read_text()
         self.assertIn("fds.append(O.route_lock())",source)

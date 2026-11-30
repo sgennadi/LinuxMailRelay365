@@ -30,6 +30,7 @@ O=load("primary_mailbox_maintenance","manage-conditional-postfix-offline.py")
 A=load("primary_mailbox_runtime","primary-mailbox-runtime.py")
 RECOVERY_PARENT="/var/lib"
 START="START_REVIEWED_PRIMARY_MAILBOX_ROUTE"
+AUTH_ONLY="CHECK_PRIMARY_MAILBOX_SMTP_AUTH_WITHOUT_MAIL"
 SCOPE={"config_directory":O.P.CONFIG,"queue_directory":O.P.QUEUE,
        "multi_instance_enable":"no","multi_instance_directories":"",
        "mail_owner":"postfix"}
@@ -275,7 +276,25 @@ def start_applied_host(config,queue,parent,revision,mailbox,tenant,client,
     return info["runtime_sha256"]
 
 
+def auth_only_host(mailbox,tenant,client,confirmation):
+    """One identity-bound SMTP AUTH observation; never inspect or edit mail queues."""
+    A.need(confirmation==AUTH_ONLY,"explicit_auth_only_confirmation_required")
+    runtime=A.RuntimeGuard(tenant,client,A.CONFIRM)
+    sha=runtime(mailbox)
+    X.need(X.sha(sha) and runtime(mailbox)==sha,"auth_only_runtime_changed")
+    return sha
+
+
 def parse_request(args):
+    if args.auth_only:
+        A.need(args.maintenance_confirmation is None and X.sha(args.nonce) and
+               args.confirm==AUTH_ONLY and args.expected_sha256 is None and
+               args.auth_confirmation is None,"invalid_auth_only_request")
+        A.exact_guid(args.tenant_id)
+        A.exact_guid(args.client_id)
+        X.R.parse(X.R.encode({"mailbox":args.mailbox,"nonce":args.nonce}))
+        return
+    A.need(args.nonce is None,"unexpected_auth_only_nonce")
     A.need(args.maintenance_confirmation==O.MAINTENANCE,
            "explicit_exclusive_maintenance_required")
     if args.restore is not None or args.inspect_backup is not None:
@@ -314,6 +333,11 @@ REVIEW_GUIDANCE={
     "invalid_tpm_resource_manager_fingerprint":"tpm_device_metadata_review",
     "selinux_metadata_restore_not_implemented":"selinux_offline_blocked",
     "extended_directory_metadata_unsupported":"extended_metadata_review",
+    "selected_primary_identity_mismatch":"identity_selection_review",
+    "installed_runtime_version_mismatch":"runtime_version_review",
+    "primary_runtime_not_verified":"runtime_install_review",
+    "primary_smtp_auth_unavailable":"smtp_auth_unavailable",
+    "primary_smtp_auth_not_verified":"smtp_auth_unverified",
 }
 
 def review_guidance(error):
@@ -325,6 +349,7 @@ def review_guidance(error):
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     modes=parser.add_mutually_exclusive_group(required=True)
+    modes.add_argument("--auth-only",action="store_true")
     modes.add_argument("--review",action="store_true")
     modes.add_argument("--apply",action="store_true")
     modes.add_argument("--restore",metavar="BACKUP_SHA256")
@@ -337,7 +362,8 @@ def main(argv=None):
     parser.add_argument("--expected-sha256")
     parser.add_argument("--confirm")
     parser.add_argument("--auth-confirmation")
-    parser.add_argument("--maintenance-confirmation",required=True)
+    parser.add_argument("--maintenance-confirmation")
+    parser.add_argument("--nonce")
     args=parser.parse_args(argv)
     fds=[]
     attempted=False
@@ -361,6 +387,14 @@ def main(argv=None):
         signal.alarm(480)
         fds.append(O.route_lock())
         fds.append(A.C.lock())
+        if args.auth_only:
+            runtime=auth_only_host(args.mailbox,args.tenant_id,args.client_id,args.confirm)
+            print("PRIMARY_MAILBOX_OFFLINE_STATUS=auth_only_observed")
+            print("PRIMARY_MAILBOX_OFFLINE_NONCE="+args.nonce)
+            print("PRIMARY_MAILBOX_OFFLINE_RUNTIME_SHA256="+runtime)
+            print("PRIMARY_MAILBOX_OFFLINE_SMTP_AUTH=observed")
+            print("PRIMARY_MAILBOX_OFFLINE_POSTFIX_CHANGED=no")
+            return 0
         for path in (RECOVERY_PARENT,O.P.CONFIG,O.P.QUEUE):
             fds.append(O.P.open_directory(path,strict=path!=O.P.QUEUE))
         parent,config,queue=fds[-3:]
@@ -427,7 +461,7 @@ def main(argv=None):
               "native_check_outcome_unverified" if check_attempted else "refused_or_unverified"))
         print("PRIMARY_MAILBOX_OFFLINE_SMTP_AUTH=unverified")
         print("PRIMARY_MAILBOX_OFFLINE_POSTFIX_CHANGED="+("inspect_recovery" if attempted or check_attempted else "no"))
-        if args.review and not attempted and not check_attempted and not start_attempted:
+        if (args.review or args.auth_only) and not attempted and not check_attempted and not start_attempted:
             guidance=review_guidance(error)
             if guidance is not None:
                 print("PRIMARY_MAILBOX_OFFLINE_REVIEW_GUIDANCE="+guidance)
