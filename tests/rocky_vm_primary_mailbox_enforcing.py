@@ -143,7 +143,10 @@ def main():
         def fresh():
             return X.review(config,0,MAIL,guard,fixture_auth,
                             identity_reader=fixture_identity,selinux=policy)
-        revision,info,files=fresh()
+        revision,info,files=C.native_enforcing_plan(config,queue,parent,MAIL,fixture_auth,
+                                                    identity_reader=fixture_identity)
+        need((revision,info,files)==fresh() and X.snapshot(config,0,policy)==baseline and
+             not (Path("/var/lib")/X.BASE).exists(),"native_diagnostic_changed_baseline")
         need(info["version"]==2 and info["native_before_sha256"]==X.digest(native),
              "native_review_mismatch")
         print("LMR365_PRIMARY_VM_REVIEW=native_policy_and_postconf",flush=True)

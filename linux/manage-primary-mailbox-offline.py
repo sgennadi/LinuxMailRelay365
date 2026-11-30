@@ -4,7 +4,8 @@
 Only a default single Postfix instance is supported. Exclusive maintenance,
 initially stopped Postfix and empty queues are mandatory. Only the explicit
 start operation controls the service; no automatic stop, rollback after
-start, or message submission. No SELinux-labelled or ACL files.
+start, or message submission. SELinux-labelled writes remain blocked;
+only an independent native Enforcing review is exposed.
 """
 import argparse
 import importlib.util
@@ -31,6 +32,7 @@ A=load("primary_mailbox_runtime","primary-mailbox-runtime.py")
 RECOVERY_PARENT="/var/lib"
 START="START_REVIEWED_PRIMARY_MAILBOX_ROUTE"
 AUTH_ONLY="CHECK_PRIMARY_MAILBOX_SMTP_AUTH_WITHOUT_MAIL"
+ENFORCING_REVIEW="REVIEW_PRIMARY_MAILBOX_ENFORCING_WITHOUT_APPLY"
 SCOPE={"config_directory":O.P.CONFIG,"queue_directory":O.P.QUEUE,
        "multi_instance_enable":"no","multi_instance_directories":"",
        "mail_owner":"postfix"}
@@ -90,9 +92,9 @@ def native_selinux_label(path,kind,command=O.P.system_command):
 
 
 def native_selinux_offline(config,queue,parent):
-    """Native stopped-host adapter for disposable Enforcing acceptance only.
+    """Native stopped-host adapter for Enforcing review and disposable acceptance.
 
-    Not reachable through main(), the GUI, or any ordinary Apply operation.
+    Not reachable from any ordinary Apply, Restore or Start operation.
     Both existing workflow locks and exclusive maintenance are the caller's
     responsibility. No service control, policy edit or automatic relabel.
     """
@@ -285,7 +287,40 @@ def auth_only_host(mailbox,tenant,client,confirmation):
     return sha
 
 
+def native_enforcing_plan(config,queue,parent,mailbox,runtime,identity_reader=X.R.identity_snapshot):
+    """Review only. No recovery tree creation, relabel, service or queue mutation."""
+    policy,guard=native_selinux_offline(config,queue,parent)
+    guard()
+    revision,info,files=X.review(config,0,mailbox,guard,runtime,
+                                 identity_reader=identity_reader,selinux=policy)
+    X.need(X.sha(revision) and info["version"]==2,"enforcing_review_not_verified")
+    # Verify the exact prospective recovery paths against native policy
+    # without creating them or treating the review as an Apply approval.
+    policy.private_paths(revision)
+    guard()
+    X.need(X.digest(info)==revision and runtime(mailbox)==info["runtime_sha256"],
+           "enforcing_review_changed")
+    guard()
+    return revision,info,files
+
+
+def enforcing_review_host(config,queue,parent,mailbox,tenant,client,confirmation):
+    A.need(confirmation==ENFORCING_REVIEW,"explicit_enforcing_review_required")
+    runtime=A.RuntimeGuard(tenant,client,A.CONFIRM)
+    revision,info,_=native_enforcing_plan(config,queue,parent,mailbox,runtime)
+    # Separate diagnostic namespace. Never return an actionable backup SHA.
+    return X.digest({"diagnostic":"primary_enforcing_review_only","plan":revision}),info["runtime_sha256"]
+
+
 def parse_request(args):
+    if args.enforcing_review:
+        A.need(args.maintenance_confirmation==O.MAINTENANCE and X.sha(args.nonce) and
+               args.confirm==ENFORCING_REVIEW and args.expected_sha256 is None and
+               args.auth_confirmation is None,"invalid_enforcing_review_request")
+        A.exact_guid(args.tenant_id)
+        A.exact_guid(args.client_id)
+        X.R.parse(X.R.encode({"mailbox":args.mailbox,"nonce":args.nonce}))
+        return
     if args.auth_only:
         A.need(args.maintenance_confirmation is None and X.sha(args.nonce) and
                args.confirm==AUTH_ONLY and args.expected_sha256 is None and
@@ -338,10 +373,14 @@ REVIEW_GUIDANCE={
     "primary_runtime_not_verified":"runtime_install_review",
     "primary_smtp_auth_unavailable":"smtp_auth_unavailable",
     "primary_smtp_auth_not_verified":"smtp_auth_unverified",
+    "native_enforcing_required":"enforcing_review_required",
+    "selinux_label_policy_mismatch":"enforcing_label_review",
+    "unsafe_transaction_policy_context":"enforcing_label_review",
+    "primary_route_not_simple_migration":"route_scope_review",
 }
 
 def review_guidance(error):
-    if type(error) not in (A.Refused,O.Refused):
+    if type(error) not in (A.Refused,O.Refused,X.Refused):
         return None
     return REVIEW_GUIDANCE.get(str(error))
 
@@ -350,6 +389,7 @@ def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
     modes=parser.add_mutually_exclusive_group(required=True)
     modes.add_argument("--auth-only",action="store_true")
+    modes.add_argument("--enforcing-review",action="store_true")
     modes.add_argument("--review",action="store_true")
     modes.add_argument("--apply",action="store_true")
     modes.add_argument("--restore",metavar="BACKUP_SHA256")
@@ -398,7 +438,17 @@ def main(argv=None):
         for path in (RECOVERY_PARENT,O.P.CONFIG,O.P.QUEUE):
             fds.append(O.P.open_directory(path,strict=path!=O.P.QUEUE))
         parent,config,queue=fds[-3:]
-        if args.review:
+        if args.enforcing_review:
+            diagnostic,runtime=enforcing_review_host(config,queue,parent,args.mailbox,
+                                                     args.tenant_id,args.client_id,args.confirm)
+            print("PRIMARY_MAILBOX_OFFLINE_STATUS=enforcing_review_only")
+            print("PRIMARY_MAILBOX_OFFLINE_NONCE="+args.nonce)
+            print("PRIMARY_MAILBOX_OFFLINE_DIAGNOSTIC_SHA256="+diagnostic)
+            print("PRIMARY_MAILBOX_OFFLINE_RUNTIME_SHA256="+runtime)
+            print("PRIMARY_MAILBOX_OFFLINE_SELINUX=enforcing")
+            print("PRIMARY_MAILBOX_OFFLINE_SMTP_AUTH=observed")
+            print("PRIMARY_MAILBOX_OFFLINE_POSTFIX_CHANGED=no")
+        elif args.review:
             revision,runtime=review_host(config,queue,args.mailbox,args.tenant_id,
                                          args.client_id,args.confirm)
             print("PRIMARY_MAILBOX_OFFLINE_STATUS=reviewed_experimental")
@@ -461,7 +511,7 @@ def main(argv=None):
               "native_check_outcome_unverified" if check_attempted else "refused_or_unverified"))
         print("PRIMARY_MAILBOX_OFFLINE_SMTP_AUTH=unverified")
         print("PRIMARY_MAILBOX_OFFLINE_POSTFIX_CHANGED="+("inspect_recovery" if attempted or check_attempted else "no"))
-        if (args.review or args.auth_only) and not attempted and not check_attempted and not start_attempted:
+        if (args.review or args.auth_only or args.enforcing_review) and not attempted and not check_attempted and not start_attempted:
             guidance=review_guidance(error)
             if guidance is not None:
                 print("PRIMARY_MAILBOX_OFFLINE_REVIEW_GUIDANCE="+guidance)

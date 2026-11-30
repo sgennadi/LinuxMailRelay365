@@ -74,6 +74,10 @@ on:
         description: Verify interrupted native TPM Broker install and explicitly resumed rollback
         type: boolean
         default: false
+      primary-mailbox-acceptance:
+        description: Verify native primary mailbox review, restore and pipe-domain behavior under Enforcing
+        type: boolean
+        default: false
       client-tls-acceptance:
         description: Verify outbound Postfix TLS client certificate in a disposable VM
         type: boolean
@@ -116,7 +120,7 @@ jobs:
         env:
           LMR365_KVM_VTPM_ACCEPTANCE: ${{ github.ref_name == 'feature/primary-tpm-virtual-device' || github.ref_name == 'feature/primary-tpm-provider-isolated' }}
           LMR365_KVM_QUEUE_ACCEPTANCE: ${{ inputs.queue-acceptance || false }}
-          LMR365_KVM_PRIMARY_MAILBOX_ACCEPTANCE: ${{ github.ref_name == 'feature/post-rc19-primary-mailbox-candidate' || github.ref_name == 'feature/primary-xoauth2-pipe-enforcing' || github.ref_name == 'feature/primary-xoauth2-pipe-network-enforcing' }}
+          LMR365_KVM_PRIMARY_MAILBOX_ACCEPTANCE: ${{ inputs.primary-mailbox-acceptance || github.ref_name == 'feature/post-rc19-primary-mailbox-candidate' || github.ref_name == 'feature/primary-xoauth2-pipe-enforcing' || github.ref_name == 'feature/primary-xoauth2-pipe-network-enforcing' }}
           LMR365_KVM_CLIENT_TLS_ACCEPTANCE: ${{ inputs.client-tls-acceptance || github.ref_name == 'feature/post-rc19-primary-mailbox-candidate' }}
         run: bash tests/rocky_vm_boot_enforcing.sh
 

@@ -382,6 +382,26 @@ class PrimarySelinuxReadinessTests(unittest.TestCase):
 
 
 class NativePrimarySelinuxAdapterTests(unittest.TestCase):
+    def test_enforcing_review_is_diagnostic_only(self):
+        revision="a"*64
+        info={"version":2,"runtime_sha256":"b"*64}
+        runtime=Mock(return_value="b"*64)
+        identity=Mock()
+        policy,guard=Mock(),Mock()
+        with patch.object(CLI,"native_selinux_offline",return_value=(policy,guard)), \
+             patch.object(CLI.X,"review",return_value=(revision,info,{})) as review, \
+             patch.object(CLI.X,"digest",return_value=revision), \
+             patch.object(CLI.X,"apply",side_effect=AssertionError), \
+             patch.object(CLI.X,"restore",side_effect=AssertionError), \
+             patch.object(CLI.X,"save_backup",side_effect=AssertionError):
+            self.assertEqual(CLI.native_enforcing_plan(7,8,9,MAIL,runtime,identity),(revision,info,{}))
+            review.assert_called_once_with(7,0,MAIL,guard,runtime,identity_reader=identity,selinux=policy)
+            policy.private_paths.assert_called_once_with(revision)
+            self.assertGreaterEqual(guard.call_count,3)
+            runtime.return_value="c"*64
+            with self.assertRaises(CLI.X.Refused):
+                CLI.native_enforcing_plan(7,8,9,MAIL,runtime,identity)
+
     def test_only_exact_config_and_recovery_policy_paths(self):
         command=Mock(return_value="system_u:object_r:postfix_etc_t:s0\n")
         expected=CLI.X.T.checked_label(b"system_u:object_r:postfix_etc_t:s0\0")
@@ -783,6 +803,41 @@ class OfflineReviewIntegrationTests(unittest.TestCase):
             self.assertEqual(guard.call_count,2)
             with self.assertRaises(CLI.A.Refused):
                 CLI.auth_only_host(MAIL,TENANT,CLIENT,CLI.A.CONFIRM)
+
+    def test_enforcing_review_cli_refuses_apply_arguments_and_has_separate_receipt(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        identity=["--mailbox",MAIL,"--tenant-id",TENANT,"--client-id",CLIENT]
+        req=["--enforcing-review","--confirm",CLI.ENFORCING_REVIEW,"--nonce","a"*64]+identity
+        maintenance=["--maintenance-confirmation",CLI.O.MAINTENANCE]
+        with patch.object(CLI.os,"geteuid",return_value=0), \
+             patch.object(CLI.A.R.E,"trusted_directory"), \
+             patch.object(CLI.os,"umask"),patch.object(CLI.os,"close"), \
+             patch.object(CLI.signal,"signal"),patch.object(CLI.signal,"alarm"), \
+             patch.object(CLI.O,"route_lock",return_value=3) as route, \
+             patch.object(CLI.A.C,"lock",return_value=4), \
+             patch.object(CLI.O.P,"open_directory",side_effect=[5,6,7]), \
+             patch.object(CLI,"enforcing_review_host",return_value=("b"*64,"c"*64)) as diagnostic, \
+             patch.object(CLI,"apply_host",side_effect=AssertionError), \
+             patch.object(CLI,"restore_host",side_effect=AssertionError), \
+             patch.object(CLI,"native_start",side_effect=AssertionError):
+            def call(args):
+                stream=StringIO()
+                with redirect_stdout(stream):
+                    rc=CLI.main(args)
+                return rc,stream.getvalue()
+            self.assertEqual(call(req)[0],2)
+            self.assertEqual(call(req+maintenance+["--expected-sha256","b"*64])[0],2)
+            route.assert_not_called()
+            rc,report=call(req+maintenance)
+            self.assertEqual(rc,0)
+            self.assertIn("STATUS=enforcing_review_only",report)
+            self.assertIn("DIAGNOSTIC_SHA256="+"b"*64,report)
+            self.assertIn("SELINUX=enforcing",report)
+            self.assertNotIn("BACKUP_SHA256=",report)
+            for flag in ("POSTFIX_CHANGED","SERVICE_STARTED","MAIL_SUBMITTED","QUEUE_MODIFIED"):
+                self.assertIn(flag+"=no",report)
+            diagnostic.assert_called_once_with(6,7,5,MAIL,TENANT,CLIENT,CLI.ENFORCING_REVIEW)
 
     def test_cli_keeps_both_locks_and_only_explicit_start_controls_service(self):
         source=(ROOT/"linux/manage-primary-mailbox-offline.py").read_text()

@@ -41,7 +41,7 @@ internal sealed partial class MainForm
             Dock=DockStyle.Top,Multiline=true,ReadOnly=true,ScrollBars=ScrollBars.Vertical,Height=82,
             Text="Host: "+endpoint.Username+"@"+endpoint.Host+":"+endpoint.Port+Environment.NewLine+
                 "Changes the common outbound transport to one M365 sender. From and envelope sender are rewritten. "+
-                "Local routes and existing SMTP listeners must be preserved. Active PEM or managed persistent TPM2 identity; no SELinux/ACL support. "+
+                "Local routes and existing SMTP listeners must be preserved. Active PEM or managed persistent TPM2 identity; SELinux review only, no labelled writes or ACL support. "+
                 "Start with Test SMTP AUTH (no mail): Postfix can remain running. Offline operations require stopped Postfix and empty queues."
         };
         var inputs=new TableLayoutPanel { Dock=DockStyle.Top,AutoSize=true,ColumnCount=2,RowCount=3 };
@@ -71,6 +71,7 @@ internal sealed partial class MainForm
             Text="Review requires the exact installed mailbox and application. Recovery does not require working cloud credentials." };
         var report=new TextBox { Dock=DockStyle.Fill,Multiline=true,ReadOnly=true,ScrollBars=ScrollBars.Both,WordWrap=false };
         var authOnly=new Button { Text="Test SMTP AUTH (no mail)",AutoSize=true };
+        var enforcingReview=new Button { Text="SELinux Enforcing review",AutoSize=true };
         var review=new Button { Text="Review + SMTP AUTH",AutoSize=true };
         var apply=new Button { Text="Backup / Apply",AutoSize=true };
         var inspect=new Button { Text="Inspect backup",AutoSize=true };
@@ -80,7 +81,7 @@ internal sealed partial class MainForm
         var copy=new Button { Text="Copy SHA",AutoSize=true };
         var close=new Button { Text="Close",AutoSize=true,DialogResult=DialogResult.Cancel };
         var actions=new FlowLayoutPanel { Dock=DockStyle.Fill,AutoSize=true,WrapContents=true };
-        actions.Controls.AddRange([authOnly,review,apply,inspect,verifyApplied,start,restore,copy,close]);
+        actions.Controls.AddRange([authOnly,enforcingReview,review,apply,inspect,verifyApplied,start,restore,copy,close]);
         bool busy=false, mutationAttempted=false, startAttempted=false;
         PrimaryMailboxOfflineReceipt? approved=null;
         string? inspectedSha=null, inspectedPhase=null;
@@ -106,6 +107,7 @@ internal sealed partial class MainForm
         {
             bool ready=!busy && !startAttempted && maintenance.Checked, target=TryTarget(out var identity);
             authOnly.Enabled=!busy && !startAttempted && !mutationAttempted && target;
+            enforcingReview.Enabled=ready && target && !mutationAttempted;
             review.Enabled=ready && target && !mutationAttempted;
             apply.Enabled=review.Enabled && approved is not null && approvedIdentity==identity &&
                 recovery.Text.Trim()==approved.Sha;
@@ -232,6 +234,44 @@ internal sealed partial class MainForm
                     "Review active Linux identity and M365 configuration, then repeat the independent diagnostic. ("+ex.GetType().Name+")";
             }
             finally{busy=false;Update();}
+        };
+        enforcingReview.Click+=async (_,_) =>
+        {
+            if(!enforcingReview.Enabled || !TryTarget(out var identity))return;
+            if(!ConfirmDestructive("SELinux Enforcing | diagnostic review only",
+                TargetDescription(identity)+Environment.NewLine+
+                "Check exact native configuration and prospective recovery labels, stopped single instance, empty queue, "+
+                "active runtime and Microsoft 365 SMTP AUTH. No Apply, service start, mail, policy change or relabel. "+
+                "Keep exclusive maintenance in force. The result cannot authorize Apply.",
+                PrimaryMailboxOfflineClient.EnforcingReview,dialog))return;
+            ClearReview();ClearInspection();Update();
+            await RunAsync("Reviewing native SELinux policy and Postfix migration candidate...",async () =>
+            {
+                string nonce=Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+                Guard();
+                string script=EmbeddedAssets.BuildPrimaryMailboxEnforcingReview(identity.Mailbox,identity.Tenant,identity.Client,
+                    nonce,PrimaryMailboxOfflineClient.EnforcingReview);
+                var result=endpoint.Username=="root"
+                    ? await SshRemote.ExecuteAsync(endpoint,"bash -s",script,TimeSpan.FromMinutes(9))
+                    : await SshRemote.RunRootScriptAsync(endpoint,script,TimeSpan.FromMinutes(9));
+                Guard();
+                if(!TryTarget(out var current) || current!=identity)
+                    throw new InvalidOperationException("Mailbox identity changed.");
+                if(result.ExitCode!=0)
+                {
+                    if(result.ExitCode==2 && PrimaryMailboxOfflineClient.ReviewFailureGuidance(result.StdOut) is { } guidance)
+                        throw new PrimaryMailboxReviewRefusedException(guidance);
+                    throw new InvalidOperationException("Native Enforcing review was not verified.");
+                }
+                var evidence=PrimaryMailboxOfflineClient.ParseEnforcingReview(result.StdOut,nonce);
+                report.Text=TargetDescription(identity)+Environment.NewLine+
+                    "Diagnostic SHA-256: "+evidence.Diagnostic+Environment.NewLine+
+                    "Runtime SHA-256: "+evidence.Runtime+Environment.NewLine+
+                    "PASS: native Enforcing configuration and recovery policy review; no-mail SMTP AUTH observed."+
+                    Environment.NewLine+"No configuration or policy change; Apply/Start are not enabled by this review.";
+                status.ForeColor=Color.SeaGreen;status.Text="Enforcing review verified. Diagnostic only; no Apply approval.";
+                WriteLine("Primary mailbox native Enforcing diagnostic verified; no Apply approval.");
+            });
         };
         review.Click+=async (_,_) =>
         {

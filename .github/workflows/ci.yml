@@ -1762,6 +1762,17 @@ jobs:
             --title "LinuxMailRelay365 v0.1.1 RC16 (UNSIGNED TEST ONLY)" --prerelease \
             --notes "UNSIGNED TEST RC16. RC15 plus root-default remembered SSH endpoint profiles without saved passwords or SSH trust, adaptive delivery mini-wizard, automatic read-only certificate-local TPM discovery, route-specific review and headers, fixed Security Center and forward/back navigation. Windows self-tests cover delivery phase sequences, and CI includes the actual WinForms viewport capture and all existing Linux gates. Existing releases are immutable. Physical 200% DPI, real discovered-server GUI behavior, real tenant/provider delivery, TPM signing and full Enforcing acceptance remain unverified. Active SELinux writes for multi-provider routing remain blocked. Use a disposable nonproduction host and verified backup. NOT Stable or production approved."
 
+  primary-mailbox-test-readiness-vm:
+    name: Same-commit Rocky Enforcing primary mailbox review gate
+    if: >-
+      github.ref == 'refs/heads/feature/primary-postfix-m365-test-readiness' ||
+      github.event.pull_request.head.ref == 'feature/primary-postfix-m365-test-readiness'
+    permissions:
+      contents: read
+    uses: ./.github/workflows/rocky-enforcing-vm.yml
+    with:
+      primary-mailbox-acceptance: true
+
   primary-tpm-broker-interrupted-recovery-vm:
     name: Same-commit Rocky Enforcing TPM interrupted recovery gate
     if: >-
