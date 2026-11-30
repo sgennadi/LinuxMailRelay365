@@ -333,6 +333,43 @@ internal sealed partial class MainForm
             WriteLine("Experimental interrupted TPM rollback receipt verified; original history retained. No Postfix start or mail delivery requested.");
             return journal;
         }
+        async Task<PrimaryTpmBrokerInterruptedProgress> ReviewInterruptedProgress()
+        {
+            Guard();
+            var current=await Discover();
+            if(!PrimaryTpmBrokerWizardPlan.CanReviewInterruptedNewBoot(current))
+                throw new InvalidOperationException("Fresh inventory does not permit interrupted recovery review.");
+            Guard();
+            string nonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+            var expected=PrimaryTpmBrokerPackageClient.BuildInterruptedProgressReview(nonce);
+            var result=endpoint.Username=="root"
+                ? await SshRemote.ExecuteAsync(endpoint,"bash -s",expected.Script,TimeSpan.FromMinutes(17))
+                : await SshRemote.RunRootScriptAsync(endpoint,expected.Script,TimeSpan.FromMinutes(17));
+            Guard();
+            if(result.ExitCode!=0)throw new InvalidDataException("Interrupted recovery progress not verified.");
+            var progress=PrimaryTpmBrokerPackageClient.ParseInterruptedProgressReview(result.StdOut,nonce,expected);
+            WriteLine("Interrupted recovery progress independently reviewed; no changes requested.");
+            return progress;
+        }
+        async Task<string> ResumeInterruptedRecovery(PrimaryTpmBrokerInterruptedProgress reviewed)
+        {
+            Guard();
+            if(!reviewed.CanResume)throw new InvalidOperationException("Terminal recovery cannot be resumed.");
+            var fresh=await ReviewInterruptedProgress();
+            if(!fresh.CanResume || !fresh.SameReview(reviewed))
+                throw new InvalidOperationException("Interrupted recovery progress changed before Resume.");
+            Guard();
+            string nonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+            var expected=PrimaryTpmBrokerPackageClient.BuildInterruptedResume(nonce,fresh);
+            var result=endpoint.Username=="root"
+                ? await SshRemote.ExecuteAsync(endpoint,"bash -s",expected.Script,TimeSpan.FromMinutes(37))
+                : await SshRemote.RunRootScriptAsync(endpoint,expected.Script,TimeSpan.FromMinutes(37));
+            Guard();
+            if(result.ExitCode!=0)throw new InvalidDataException("Recovery Resume refused or outcome unknown. Do not retry blindly.");
+            string journal=PrimaryTpmBrokerPackageClient.ParseInterruptedResume(result.StdOut,nonce,expected,fresh);
+            WriteLine("Reviewed remaining TPM rollback stages verified. Original history retained; no mail delivery requested.");
+            return journal;
+        }
         async Task<PrimaryTpmBrokerRebootPlan> ReviewReboot(bool prepared)
         {
             Guard();
@@ -450,7 +487,7 @@ internal sealed partial class MainForm
             endpoint.Username+"@"+endpoint.Host+":"+endpoint.Port,
             PreferredDialogSize(area,DeviceDpi,760,600),
             PreferredDialogSize(area,DeviceDpi,440,360),
-            Discover,CheckPackage,StagePackage,ReviewMaintenance,ReviewAccountIds,ReviewPrepared,PrepareCandidate,ApplyCandidate,ReviewInstalled,RollbackCandidate,ReviewReboot,PrepareRecovery,ExecuteRecovery,Guard,(ru,en,he)=>T(ru,en,he),ShowPackageUpdate,ReviewInterruptedNewBoot,PrepareInterruptedRecovery,ExecuteInterruptedRecovery);
+            Discover,CheckPackage,StagePackage,ReviewMaintenance,ReviewAccountIds,ReviewPrepared,PrepareCandidate,ApplyCandidate,ReviewInstalled,RollbackCandidate,ReviewReboot,PrepareRecovery,ExecuteRecovery,Guard,(ru,en,he)=>T(ru,en,he),ShowPackageUpdate,ReviewInterruptedNewBoot,PrepareInterruptedRecovery,ExecuteInterruptedRecovery,ReviewInterruptedProgress,ResumeInterruptedRecovery);
         dialog.ShowDialog(this);
         return Task.CompletedTask;
     }
