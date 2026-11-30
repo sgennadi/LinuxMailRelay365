@@ -10,6 +10,7 @@ Native callbacks may temporarily expose a partial stage during a single
 mutation. Only the engine's exact before/after fingerprints can reconcile
 a persisted pending intent after interruption. Another boot is refused.
 """
+from contextlib import contextmanager
 import grp
 import os
 from pathlib import Path
@@ -384,29 +385,19 @@ class InterruptedNativeBackend(NativeBackend):
         self.anchors()
 
 
-def execute_interrupted_native(original, recovery, nonce, approved_review, confirmation,
-                               maintenance_confirmation, exclusion, anchors, fresh_review,
-                               inspector=None, primary=None):
-    """Assemble the fixed Linux adapters; no public CLI or automatic retry.
-
-    The verified parent must retain its exclusive package lock, pin both
-    journal paths, reject all competing siblings and supply an independent
-    fresh-review callback under the held locks. Older managers and TPM
-    consumers must be excluded by the operator.
-    """
+@contextmanager
+def interrupted_native_backend(original, recovery, anchors, inspector=None, primary=None,
+                               maintenance_confirmation=None):
+    """Share exact native adapters; read-only if no maintenance approval is supplied."""
     import m365_tpm_broker_maintenance as M
     need(os.geteuid() == os.getegid() == 0 and original.owner == recovery.child.owner == 0 and
-         confirmation == E.EXECUTE_INTERRUPTED and maintenance_confirmation == M.CONFIRM and
-         exclusion == "EXCLUDE_ALL_PRIMARY_TPM_BROKER_MANAGERS_AND_CONSUMERS" and
-         T.sha(nonce) and T.sha(approved_review) and callable(anchors) and callable(fresh_review),
+         callable(anchors) and maintenance_confirmation in (None, M.CONFIRM),
          "broker_interrupted_native_explicit_root_guard_required")
     original.check()
     recovery.child.check()
     anchors()
-    report, initial = recovery.read()
-    T.validate_state(initial)
-    need(initial["phase"] == "rollback" and initial["pending"] is None and initial["revision"] == 0,
-         "broker_interrupted_native_initial_cursor_required")
+    report, state = recovery.read()
+    T.validate_state(state)
     review, pp = C.read_review(original)
     a, p, old, s = C.decode_review(review)
     target = report["proposal"]["target"]
@@ -421,13 +412,87 @@ def execute_interrupted_native(original, recovery, nonce, approved_review, confi
         need(backend is not None, "broker_interrupted_native_uninitialized")
         backend.adapter_guard(stage, direction)
 
-    with M.native_session(target["current_maintenance_sha256"], maintenance_confirmation,
-                          inspector, primary, action="recovery_execute") as active:
+    expected = target["current_maintenance_sha256"]
+
+    @contextmanager
+    def observing():
+        def check(stage=None, direction=None):
+            need((stage, direction) == (None, None),
+                 "broker_interrupted_progress_read_only")
+            anchors()
+            need(M.native_review(inspector, primary)["digest"] == expected,
+                 "broker_interrupted_progress_maintenance_changed")
+            anchors()
+        check()
+        yield check
+        check()
+
+    @contextmanager
+    def executing():
+        with M.native_session(expected, maintenance_confirmation, inspector, primary,
+                              action="recovery_execute") as active:
+            yield active.guard
+
+    session = observing if maintenance_confirmation is None else executing
+    with session() as exclusive:
         anchors()
         with C.files.open_candidate_files(C.HERE, review["sources"], review["id"], guard) as files:
             backend = InterruptedNativeBackend(original, recovery, report, inspector, primary,
-                active.guard, anchors, files, C.account.AccountStage(a, guard),
+                exclusive, anchors, files, C.account.AccountStage(a, guard),
                 C.policy.PolicyStage(p, pp, guard), D.DeviceStage(rebased, guard),
                 A.ActivationStage(s, guard), rule_bytes)
-            return E.execute_interrupted(original, recovery, nonce, approved_review, confirmation,
-                                         fresh_review, inspector.platform, backend)
+            yield backend, inspector.platform
+
+
+def execute_interrupted_native(original, recovery, nonce, approved_review, confirmation,
+                               maintenance_confirmation, exclusion, anchors, fresh_review,
+                               inspector=None, primary=None):
+    """Explicit first execution; the separate resume entrypoint never reuses this approval."""
+    import m365_tpm_broker_maintenance as M
+    need(os.geteuid() == os.getegid() == 0 and original.owner == recovery.child.owner == 0 and
+         confirmation == E.EXECUTE_INTERRUPTED and maintenance_confirmation == M.CONFIRM and
+         exclusion == "EXCLUDE_ALL_PRIMARY_TPM_BROKER_MANAGERS_AND_CONSUMERS" and
+         T.sha(nonce) and T.sha(approved_review) and callable(anchors) and callable(fresh_review),
+         "broker_interrupted_native_explicit_root_guard_required")
+    original.check()
+    recovery.child.check()
+    anchors()
+    report, initial = recovery.read()
+    T.validate_state(initial)
+    need(initial["phase"] == "rollback" and initial["pending"] is None and initial["revision"] == 0,
+         "broker_interrupted_native_initial_cursor_required")
+    with interrupted_native_backend(original, recovery, anchors, inspector, primary,
+                                    maintenance_confirmation) as (backend, boot):
+        return E.execute_interrupted(original, recovery, nonce, approved_review, confirmation,
+                                     fresh_review, boot, backend)
+
+
+def review_interrupted_native_progress(original, recovery, nonce, anchors,
+                                       inspector=None, primary=None):
+    """No native mutation or journal write; the caller holds both existing journal locks."""
+    need(T.sha(nonce), "broker_interrupted_progress_request")
+    with interrupted_native_backend(original, recovery, anchors, inspector, primary) as (backend, boot):
+        return E.review_interrupted_progress(original, recovery, nonce, boot, backend)
+
+
+def resume_interrupted_native(original, recovery, nonce, approved_review, confirmation,
+                              maintenance_confirmation, exclusion, anchors,
+                              inspector=None, primary=None):
+    """Continue only after new explicit approval and fresh maintenance exclusion."""
+    import m365_tpm_broker_maintenance as M
+    need(os.geteuid() == os.getegid() == 0 and original.owner == recovery.child.owner == 0 and
+         confirmation == E.RESUME_INTERRUPTED and maintenance_confirmation == M.CONFIRM and
+         exclusion == "EXCLUDE_ALL_PRIMARY_TPM_BROKER_MANAGERS_AND_CONSUMERS" and
+         T.sha(nonce) and T.sha(approved_review) and callable(anchors),
+         "broker_interrupted_progress_native_explicit_root_guard_required")
+    original.check()
+    recovery.child.check()
+    anchors()
+    report, state = recovery.read()
+    T.validate_state(state)
+    need(state["phase"] == "rollback" and state["revision"] > 0,
+         "broker_interrupted_progress_resume_cursor")
+    with interrupted_native_backend(original, recovery, anchors, inspector, primary,
+                                    maintenance_confirmation) as (backend, boot):
+        return E.resume_interrupted(original, recovery, nonce, approved_review, confirmation,
+                                    boot, backend)
