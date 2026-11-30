@@ -3100,5 +3100,120 @@ class CandidatePackageTests(unittest.TestCase):
                     self.assertEqual(V.main(),1)
 
 
+    def test_progress_wrapper_reviews_then_resumes_exact_cursor(self):
+        for position in ("before","after"):
+            with self.subTest(position=position),self.archive_fixture() as x:
+                r=self.interrupted_recovery_fixture(x,5)
+                r.prepare()
+                saved=json.loads((r.target/"proposal.json").read_bytes())
+                initial=json.loads((r.target/"transaction.json").read_bytes())
+                pending={"name":V.PLAN_STAGES[4],"direction":"rollback"}
+                state=dict(initial,pending=pending,revision=1)
+                x.put(r.target,"transaction.json",state)
+                rows=[]
+                for i,stage in enumerate(initial["plan"]["stages"]):
+                    actual=position if i==4 else "after" if i<5 else "before"
+                    rows.append({"name":stage["name"],"position":actual,"fingerprint":stage[actual]})
+                remaining=[row["name"] for row in reversed(rows) if row["position"]=="after"]
+                evidence=dict(V.interrupted_prepared_evidence(x.old,r.target.name,saved,initial),
+                    initial_recovery_journal_sha256=V.sha(V.canonical(initial)),
+                    recovery_journal_sha256=V.sha(V.canonical(state)),phase="rollback",revision=1,
+                    completed=5,pending=pending,pending_position=position,observations=rows,
+                    remaining_mutations=remaining)
+                review={"schema":1,"nonce":r.nonce,"state":"interrupted_recovery_progress_reviewed",
+                        "evidence":evidence,"review_sha256":V.sha(V.canonical(evidence)),
+                        "resume_supported":True,"journal_written":False,"changes_applied":False,
+                        "automatic_retry":False,"production_ready":False,"physical_tpm_verified":False,
+                        "cloud_delivery_verified":False}
+                final=dict(initial,phase="rolled_back",completed=0,revision=11)
+                result={"state":"interrupted_recovery_resumed_verified_current_boot",
+                    "review_sha256":review["review_sha256"],"proposal_sha256":saved["digest"],
+                    "previous_journal_sha256":V.sha(V.canonical(state)),"journal_sha256":V.sha(V.canonical(final)),
+                    "restored_order":remaining,"original_journal_unchanged":True,
+                    "automatic_retry":False,"production_ready":False,"future_device_dac_verified":False,
+                    "physical_tpm_verified":False,"cloud_delivery_verified":False}
+                calls=[]
+                def runner(command,**kw):
+                    request=json.loads(kw["input"])
+                    mode=request["confirmation"]
+                    calls.append(mode)
+                    self.assertEqual(kw["pass_fds"],(x.fd,))
+                    self.assertEqual(request["proposal"],saved["digest"])
+                    self.assertEqual(request["journal"],V.sha(V.canonical(state)))
+                    if mode==V.INTERRUPTED_PROGRESS_REVIEW:
+                        self.assertIsNone(request["review"])
+                        self.assertIsNone(request["maintenance_confirmation"])
+                        self.assertIsNone(request["exclusion"])
+                        payload={"schema":1,"nonce":r.nonce,"result":review,"journal":state}
+                    else:
+                        self.assertEqual(mode,V.INTERRUPTED_PROGRESS_RESUME)
+                        self.assertEqual(request["review"],review["review_sha256"])
+                        self.assertEqual(request["maintenance_confirmation"],V.MAINTENANCE_CONFIRM)
+                        self.assertEqual(request["exclusion"],V.RETIRE_EXCLUSION)
+                        x.put(r.target,"transaction.json",final)
+                        payload={"schema":1,"nonce":r.nonce,"result":result,"journal":final}
+                    return SimpleNamespace(stdout=V.canonical(payload))
+                def run(*args,**kwargs):
+                    return V.progress_interrupted_recovery(r.active,x.old,x.hfd,x.fd,r.nonce,
+                        *args,runner=runner,owner=x.owner,group=x.group,**kwargs)
+                self.assertEqual(run(),review)
+                self.assertEqual(json.loads((r.target/"transaction.json").read_bytes()),state)
+                with self.assertRaisesRegex(ValueError,"approval_changed"):
+                    run(saved["digest"],"0"*64,review["review_sha256"],V.INTERRUPTED_PROGRESS_RESUME,
+                        V.MAINTENANCE_CONFIRM,V.RETIRE_EXCLUSION)
+                with self.assertRaisesRegex(ValueError,"review_changed"):
+                    run(saved["digest"],V.sha(V.canonical(state)),"0"*64,V.INTERRUPTED_PROGRESS_RESUME,
+                        V.MAINTENANCE_CONFIRM,V.RETIRE_EXCLUSION)
+                self.assertEqual(calls,[V.INTERRUPTED_PROGRESS_REVIEW]*2)
+                resumed=run(saved["digest"],V.sha(V.canonical(state)),review["review_sha256"],
+                    V.INTERRUPTED_PROGRESS_RESUME,V.MAINTENANCE_CONFIRM,V.RETIRE_EXCLUSION)
+                self.assertEqual(resumed["execution"],result)
+                self.assertEqual(calls[-2:],[V.INTERRUPTED_PROGRESS_REVIEW,V.INTERRUPTED_PROGRESS_RESUME])
+                self.assertEqual(json.loads((r.target/"transaction.json").read_bytes()),final)
+                self.assertEqual(V.archive_read_files(x.hfd,V.HISTORY_ROOT.name,x.owner,x.group,False),r.source)
+                with self.assertRaisesRegex(ValueError,"approval_changed"):
+                    run(saved["digest"],V.sha(V.canonical(final)),review["review_sha256"],
+                        V.INTERRUPTED_PROGRESS_RESUME,V.MAINTENANCE_CONFIRM,V.RETIRE_EXCLUSION)
+
+    def test_progress_bundle_refuses_skipped_revisions_and_changed_plan(self):
+        with self.archive_fixture() as x:
+            r=self.interrupted_recovery_fixture(x,3)
+            r.prepare()
+            saved=json.loads((r.target/"proposal.json").read_bytes())
+            initial=json.loads((r.target/"transaction.json").read_bytes())
+            valid=dict(initial,completed=2,revision=2)
+            self.assertEqual(V.interrupted_progress_bundle(r.source,x.manifest,x.old,saved,valid),initial)
+            for bad in (initial,dict(valid,revision=1),dict(valid,completed=4),
+                        dict(valid,phase="rolled_back"),dict(valid,pending={"name":"foreign","direction":"rollback"},revision=3),
+                        dict(valid,approval="0"*64),dict(valid,id="0"*32)):
+                with self.assertRaises(ValueError):
+                    V.interrupted_progress_bundle(r.source,x.manifest,x.old,saved,bad)
+
+    def test_progress_cli_refuses_old_approval_and_mutation_flags(self):
+        compile(V.INTERRUPTED_RECOVERY_NATIVE_EXECUTE,"<interrupted-progress-native>","exec")
+        base=["verify","--expected-manifest-sha","a"*64,"--nonce","b"*64]
+        review=base+["--review-interrupted-recovery-progress"]
+        resume=base+["--resume-interrupted-recovery","--interrupted-proposal-sha","c"*64,
+            "--interrupted-journal-sha","d"*64,"--interrupted-progress-review-sha","e"*64,
+            "--confirm",V.INTERRUPTED_PROGRESS_RESUME,"--maintenance-confirmation",V.MAINTENANCE_CONFIRM,
+            "--retirement-exclusion",V.RETIRE_EXCLUSION]
+        with patch.object(V,"staging_parent",side_effect=AssertionError),contextlib.redirect_stderr(io.StringIO()):
+            for flag,value in (("--confirm",V.INTERRUPTED_PROGRESS_RESUME),
+                ("--interrupted-progress-review-sha","e"*64),("--interrupted-journal-sha","d"*64),
+                ("--interrupted-prepared-review-sha","e"*64),("--maintenance-confirmation",V.MAINTENANCE_CONFIRM),
+                ("--retirement-exclusion",V.RETIRE_EXCLUSION)):
+                with patch.object(sys,"argv",review+[flag,value]):
+                    self.assertEqual(V.main(),1)
+            for flag in ("--interrupted-progress-review-sha","--interrupted-journal-sha","--interrupted-proposal-sha",
+                         "--maintenance-confirmation","--retirement-exclusion","--confirm"):
+                i=resume.index(flag)
+                with patch.object(sys,"argv",resume[:i]+resume[i+2:]):
+                    self.assertEqual(V.main(),1)
+            with patch.object(sys,"argv",resume+["--confirm",V.INTERRUPTED_RECOVERY_EXECUTE]):
+                self.assertEqual(V.main(),1)
+            with patch.object(sys,"argv",resume+["--interrupted-prepared-review-sha","f"*64]):
+                self.assertEqual(V.main(),1)
+
+
 if __name__=="__main__":
     unittest.main()
