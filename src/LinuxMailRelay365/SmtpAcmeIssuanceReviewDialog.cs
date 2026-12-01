@@ -31,7 +31,7 @@ internal sealed class SmtpAcmeIssuanceReviewDialog : Form
             ScrollBars = ScrollBars.Vertical, WordWrap = true, MinimumSize = new Size(0, 130) };
         var run = new Button { Text = "Check local readiness", AutoSize = true };
         var challenge = new Button { Text = "Test staging DNS-01", AutoSize = true, Enabled = false };
-        var production = new Button { Text = "Issue production evaluation", AutoSize = true, Enabled = false };
+        var production = new Button { Text = "Issue production evaluation (unavailable)", AutoSize = true, Enabled = false };
         var inspectExisting = new Button { Text = "Inspect existing evaluation", AutoSize = true };
         var stageExisting = new Button { Text = "Stage reviewed certificate", AutoSize = true, Enabled = false };
         var close = new Button { Text = "Close", AutoSize = true, DialogResult = DialogResult.Cancel };
@@ -112,7 +112,7 @@ internal sealed class SmtpAcmeIssuanceReviewDialog : Form
                 {
                     reviewedRequest = request;
                     reviewedSha = root.GetProperty("review_sha256").GetString();
-                    production.Enabled = true;
+                    production.Enabled = false; // Let's Encrypt removed the clientAuth EKU on 2026-07-08.
                 }
                 result.ForeColor = ready ? Color.SeaGreen : Color.DarkOrange;
                 result.Text = string.Join(Environment.NewLine, new[] {
@@ -122,7 +122,7 @@ internal sealed class SmtpAcmeIssuanceReviewDialog : Form
                     "The credential check is structural only; DNS API permissions and ownership are not tested.",
                     "CA client-auth eligibility and Exchange accepted-domain status remain unverified.",
                     "Staging is a test environment, not a production SMTP identity.",
-                    target == "production" ? (production.Enabled ? "Staging evidence available. Explicit production evaluation may be requested." : "Run a successful staging test first with these same inputs.") : "A successful staging test with unchanged observed TXT enables a separate production review.",
+                    "New Let's Encrypt production client-certificate issuance is unavailable. Staging is a DNS test only; import a suitable certificate for SMTP TLS.",
                     "No certificate issued, no DNS or Postfix changes. No secrets returned to Windows."
                 });
             }
@@ -225,7 +225,7 @@ internal sealed class SmtpAcmeIssuanceReviewDialog : Form
         };
         production.Click += async (_, _) =>
         {
-            if (busy || reviewedRequest is null || reviewedSha is null || receipt is null) return;
+            if (!production.Enabled || busy || reviewedRequest is null || reviewedSha is null || receipt is null) return;
             if (DateTimeOffset.UtcNow >= receiptUntil)
             {
                 InvalidateInputs();

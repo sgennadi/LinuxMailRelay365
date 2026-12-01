@@ -54,6 +54,8 @@ internal static class EmbeddedAssets
         return command;
     }
 
+    internal static string SmtpAcmeIdentityDiscovery => "set -eu\n/usr/bin/python3 -I -B - <<'LMR365_ACME_IDENTITIES'\n" + Text("LinuxMailRelay365.linux.smtp-acme-identities.py") + "\nLMR365_ACME_IDENTITIES\n";
+
     internal static string SmtpAcmeInspectCommand =>
         "/usr/bin/python3 -I -B -c 'import base64;exec(base64.b64decode(\"" +
         Convert.ToBase64String(Encoding.UTF8.GetBytes(Text("LinuxMailRelay365.linux.smtp-acme-plan.py"))) +

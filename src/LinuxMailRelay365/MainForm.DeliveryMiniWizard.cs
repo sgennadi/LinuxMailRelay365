@@ -177,7 +177,7 @@ internal sealed partial class MainForm
                     {
                         "review" => EmbeddedAssets.BuildSmtpAcmeIssuanceReview(request),
                         "staging" => EmbeddedAssets.BuildSmtpAcmeStagingChallenge(request),
-                        "production" => EmbeddedAssets.BuildSmtpAcmeStagingChallenge(request, production: true),
+                        "production" => throw new InvalidOperationException("New Let's Encrypt certificates no longer include Client Authentication EKU. Import a suitable client certificate or use Public IP / XOAUTH2."),
                         "inspect" => EmbeddedAssets.BuildSmtpAcmeStagingChallenge(request, inspectExisting: true),
                         "stage" => EmbeddedAssets.BuildSmtpAcmeStagingChallenge(request, stageExisting: true),
                         _ => throw new ArgumentException("Unknown ACME operation.")
@@ -288,7 +288,14 @@ internal sealed partial class MainForm
                     (owner, mx) => OpenPublicIpConnectorAsync(owner, context, mx),
                     (owner, mx) => OpenPrimaryPostfixAuditAsync(owner, context, mx),
                     (owner, mx) => OpenPrimaryEopOfflineAsync(owner, context, mx),
-                    owner => SelectSmtpAcceptedDomainAsync(owner, context));
+                    owner => SelectSmtpAcceptedDomainAsync(owner, context),
+                    async () => {
+                        if(TryCurrentIdentity()!=context)throw new InvalidOperationException("Linux endpoint changed.");
+                        var result=await SshRemote.RunRootScriptAsync(Endpoint(),EmbeddedAssets.SmtpAcmeIdentityDiscovery,TimeSpan.FromSeconds(150));
+                        result.EnsureSuccess();
+                        if(TryCurrentIdentity()!=context)throw new InvalidOperationException("Linux endpoint changed.");
+                        return result.StdOut;
+                    });
                 dialog.ShowDialog(this);
             };
             AddLine(page, smtp);

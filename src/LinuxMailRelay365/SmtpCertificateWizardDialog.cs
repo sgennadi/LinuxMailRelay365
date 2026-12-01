@@ -12,7 +12,7 @@ internal sealed class SmtpCertificateWizardDialog : Form
     internal SmtpConnectorIdentity Identity => (SmtpConnectorIdentity)identity.SelectedIndex;
     internal SmtpCertificateSource Source => (SmtpCertificateSource)source.SelectedIndex;
 
-    internal SmtpCertificateWizardDialog(Func<Task<string>> discover, Func<string, string, string, string, Task<string>> validate, Func<System.Security.Cryptography.X509Certificates.X509Certificate2, System.Security.Cryptography.X509Certificates.X509Certificate2Collection, string, Task<string>> transfer, Func<string, Task<string>> inspectAcme, Func<string, string, Task<string>> discoverAcmeProvider, Func<string, string, Task<string>> reviewAcmeIssuance, string acceptedDomain, Func<Task<string>> inspectRenewal, Func<string?, Task<string>> dryRun, Func<string, string?, string?, string?, Task<string>> rotateTls, Func<string, string?, Task<string>> systemd, Func<Form, string, Task> bindExchange, Action<Form, string> deliveryProbe, string configuredMx = "", Func<Form, string, string, bool, Task>? stagedConnector = null, Func<Form, Task>? manageConnectors = null, Func<Form, string, Task<string>>? publicIpConnector = null, Func<Form, string, Task>? primaryAudit = null, Func<Form, string, Task>? primaryOffline = null, Func<Form, Task<string?>>? chooseDomain = null)
+    internal SmtpCertificateWizardDialog(Func<Task<string>> discover, Func<string, string, string, string, Task<string>> validate, Func<System.Security.Cryptography.X509Certificates.X509Certificate2, System.Security.Cryptography.X509Certificates.X509Certificate2Collection, string, Task<string>> transfer, Func<string, Task<string>> inspectAcme, Func<string, string, Task<string>> discoverAcmeProvider, Func<string, string, Task<string>> reviewAcmeIssuance, string acceptedDomain, Func<Task<string>> inspectRenewal, Func<string?, Task<string>> dryRun, Func<string, string?, string?, string?, Task<string>> rotateTls, Func<string, string?, Task<string>> systemd, Func<Form, string, Task> bindExchange, Action<Form, string> deliveryProbe, string configuredMx = "", Func<Form, string, string, bool, Task>? stagedConnector = null, Func<Form, Task>? manageConnectors = null, Func<Form, string, Task<string>>? publicIpConnector = null, Func<Form, string, Task>? primaryAudit = null, Func<Form, string, Task>? primaryOffline = null, Func<Form, Task<string?>>? chooseDomain = null, Func<Task<string>>? discoverNames = null)
     {
         Text = "SMTP Relay Connector | Setup plan";
         StartPosition = FormStartPosition.CenterParent;
@@ -143,8 +143,14 @@ internal sealed class SmtpCertificateWizardDialog : Form
                 MessageBox.Show(this, "Select TLS certificate authentication and New ACME certificate.");
                 return;
             }
-            using var dialog = new SmtpAcmePlanDialog(inspectAcme, discoverAcmeProvider, reviewAcmeIssuance, acceptedDomain, domain.Text.Trim());
+            using var dialog = new SmtpAcmePlanDialog(inspectAcme, discoverAcmeProvider, reviewAcmeIssuance, acceptedDomain, domain.Text.Trim(), discoverNames, chooseDomain is null ? null : async owner => {
+                string? selected=await chooseDomain(owner);
+                if(selected is not null && acceptedDomain!=selected){acceptedDomain=selected;sessionMx="";}
+                return selected;
+            });
             dialog.ShowDialog(this);
+            if(SmtpAcmeIdentityCandidates.Within(dialog.SessionCertificateName,acceptedDomain))domain.Text=dialog.SessionCertificateName;
+            refreshPlan();
         };
         layout.Controls.Add(acme, 0, 9);
         var renewal = new Button { Text = "Inspect certificate renewal", AutoSize = true };
@@ -329,7 +335,7 @@ internal sealed class SmtpCertificateWizardDialog : Form
                     {
                         SmtpCertificateSource.Existing => "Discover and validate an existing certificate. Validation alone does not create a staged candidate; use Import or the ACME staging workflow if a candidate is needed.",
                         SmtpCertificateSource.Import => "Import a certificate and private key into a protected staged generation. No activation occurs here.",
-                        _ => "Review DNS, test staging, evaluate production material and stage an eligible certificate. No activation occurs here."
+                        _ => "Discover Linux DNS identities and the Exchange accepted domain. New Let's Encrypt SMTP client issuance is unavailable; use DNS diagnostics, inspect retained material or import an eligible client certificate."
                     },
                     SmtpWorkflowStage.Deployment => "Select a staged generation. Discover MX and test STARTTLS before a separate deployment review and explicit activation. Review or create the tenant Connector for the staged certificate in the deployment dialog before activation; verify the active binding on the next page.",
                     SmtpWorkflowStage.Binding => "Read-only review of the active managed Linux certificate and exact tenant Connector. Use Inspect / manage Exchange Connectors for tenant-owned objects; new certificate connectors are created on the deployment page.",
