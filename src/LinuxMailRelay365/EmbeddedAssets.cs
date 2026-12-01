@@ -491,6 +491,20 @@ internal static class EmbeddedAssets
             .Append(args).Append('\n').ToString();
     }
 
+    internal static string BuildPrimaryMailboxAuthOnly(string mailbox,Guid tenant,Guid client,string nonce,string confirmation)
+    {
+        string args=PrimaryMailboxOfflineClient.AuthOnlyArguments(mailbox,tenant,client,nonce,confirmation);
+        return PrimaryMailboxBundle(false).Append("/usr/bin/python3 -I -B \"$work/manage-primary-mailbox-offline.py\" ")
+            .Append(args).Append('\n').ToString();
+    }
+
+    internal static string BuildPrimaryMailboxEnforcingReview(string mailbox,Guid tenant,Guid client,string nonce,string confirmation)
+    {
+        string args=PrimaryMailboxOfflineClient.EnforcingReviewArguments(mailbox,tenant,client,nonce,confirmation);
+        return PrimaryMailboxBundle(false).Append("/usr/bin/python3 -I -B \"$work/manage-primary-mailbox-offline.py\" ")
+            .Append(args).Append('\n').ToString();
+    }
+
     private static StringBuilder PrimaryMailboxBundle(bool delivery)
     {
         var script = new StringBuilder("set +x\nset -Eeuo pipefail\numask 077\n" +

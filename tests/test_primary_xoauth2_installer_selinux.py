@@ -139,6 +139,23 @@ class VtpmProviderReceiptTests(unittest.TestCase):
 
 
 class PrimaryVmReceiptTests(unittest.TestCase):
+    def test_native_start_adapter_is_transferred_and_installed(self):
+        source=(ROOT/"tests/rocky_vm_boot_enforcing.sh").read_text()
+        block=source.split('if test "${LMR365_KVM_PRIMARY_MAILBOX_ACCEPTANCE:-false}" = "true"; then',1)[1].split("# BEGIN PRIMARY_VM_RECEIPT_CHECK",1)[0]
+        self.assertIn("linux/smtp-tls-postfix.py",block)
+        self.assertIn("/home/ci/smtp-tls-postfix.py",block)
+        self.assertIn("sudo restorecon -R /usr/local/libexec/lmr365-kvm-primary-mailbox",block)
+
+    def test_local_mailbox_failure_diagnostics_do_not_replace_observation(self):
+        source=(ROOT/"tests/rocky_vm_primary_mailbox_enforcing.py").read_text()
+        self.assertIn('report=D.local_operation("local-mailbox",request,config,queue,parent,None,None)',source)
+        self.assertIn('observation["observation"]=="message_observed" and observation["mailbox_verified"]',source)
+        self.assertIn("LMR365_PRIMARY_VM_LOCAL_SCANNER_DIAGNOSTIC=",source)
+        self.assertIn("LMR365_PRIMARY_VM_LOCAL_STORAGE_DIAGNOSTIC=",source)
+        self.assertIn("parsed.get_all(key)==[expected[key]]",source)
+        self.assertNotIn("parsed.as_string(",source)
+        self.assertNotIn("traceback.print_exc(",source)
+
     def test_every_required_marker_is_checked_by_actual_bash(self):
         source=(ROOT/"tests/rocky_vm_boot_enforcing.sh").read_text()
         self.assertEqual(source.count("LMR365_GUEST_EXTERNAL_MAIL_DELIVERY_TESTED=no"),1)
@@ -147,7 +164,7 @@ class PrimaryVmReceiptTests(unittest.TestCase):
         self.assertEqual(syntax.returncode,0,syntax.stderr)
         block=source.split("# BEGIN PRIMARY_VM_RECEIPT_CHECK\n",1)[1].split(
             "# END PRIMARY_VM_RECEIPT_CHECK",1)[0]
-        required=["LMR365_PRIMARY_VM_FIXTURE_POLICY=exact_context_baseline","LMR365_PRIMARY_VM_REVIEW=native_policy_and_postconf","LMR365_PRIMARY_VM_APPLY=verified_native_labels","LMR365_PRIMARY_VM_BACKUP=verified_native_private_labels","LMR365_PRIMARY_VM_RESTORE=exact_bytes_metadata_and_native","LMR365_PRIMARY_VM_PIPE_DOMAIN=postfix_pipe_t","LMR365_PRIMARY_VM_PIPE_PS256=verified_fixture_certificate","LMR365_PRIMARY_VM_PIPE_QUEUE=correlated_and_empty","LMR365_PRIMARY_VM_PIPE_TCP443=loopback_verified","LMR365_PRIMARY_VM_PIPE_TCP587=loopback_verified", "LMR365_PRIMARY_VM_PIPE_BASELINE=restored_exact_bytes", "LMR365_PRIMARY_VM_BASELINE=running_restored","LMR365_PRIMARY_VM_REAL_OAUTH_AUTH=no","LMR365_PRIMARY_VM_REAL_PIPE_DELIVERY=no"]
+        required=["LMR365_PRIMARY_VM_FIXTURE_POLICY=exact_context_baseline","LMR365_PRIMARY_VM_REVIEW=native_policy_and_postconf","LMR365_PRIMARY_VM_APPLY=verified_native_labels","LMR365_PRIMARY_VM_BACKUP=verified_native_private_labels","LMR365_PRIMARY_VM_RESTORE=exact_bytes_metadata_and_native","LMR365_PRIMARY_VM_ENFORCING_OFFLINE=product_review_apply_inspect_restore","LMR365_PRIMARY_VM_ENFORCING_START=product_native_check_and_running","LMR365_PRIMARY_VM_RUNNING_PROBE=product_preview_v2_no_mail","LMR365_PRIMARY_VM_LOCAL_MAIL=product_native_recipient_observed","LMR365_PRIMARY_VM_LOCAL_QUEUE=correlated_and_empty","LMR365_PRIMARY_VM_LOCAL_DUPLICATE=refused_without_resubmit","LMR365_PRIMARY_VM_PIPE_DOMAIN=postfix_pipe_t","LMR365_PRIMARY_VM_PIPE_PS256=verified_fixture_certificate","LMR365_PRIMARY_VM_PIPE_QUEUE=correlated_and_empty","LMR365_PRIMARY_VM_PIPE_TCP443=loopback_verified","LMR365_PRIMARY_VM_PIPE_TCP587=loopback_verified", "LMR365_PRIMARY_VM_PIPE_BASELINE=restored_exact_bytes", "LMR365_PRIMARY_VM_BASELINE=running_restored","LMR365_PRIMARY_VM_REAL_OAUTH_AUTH=no","LMR365_PRIMARY_VM_REAL_PIPE_DELIVERY=no"]
         mismatch="LMR365_PRIMARY_VM_LABEL_MISMATCH=refused_without_write"
         with tempfile.TemporaryDirectory() as tmp:
             receipt=Path(tmp)/"primary-mailbox"

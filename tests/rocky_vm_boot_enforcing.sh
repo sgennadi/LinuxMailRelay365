@@ -666,17 +666,17 @@ if test "${LMR365_KVM_PRIMARY_MAILBOX_ACCEPTANCE:-false}" = "true"; then
     scp -q -P 22222 -i "$work/guest-key" -o BatchMode=yes \
         -o StrictHostKeyChecking=accept-new -o "UserKnownHostsFile=$work/known_hosts" \
         linux/manage-primary-mailbox-offline.py linux/primary-mailbox-transaction.py \
-        linux/primary-mailbox-runtime.py linux/manage-tpm-oauth-key.py \
+        linux/primary-mailbox-runtime.py linux/manage-tpm-oauth-key.py linux/smtp-tls-postfix.py \
         linux/preview-primary-mailbox-route.py linux/export-hardware-oauth-cert.py \
         linux/manage-primary-oauth-rotation.py linux/manage-conditional-postfix-offline.py \
         linux/inspect-conditional-postfix-activation.py linux/conditional-postfix-transaction.py \
         linux/stage-conditional-postfix-maps.py tests/rocky_vm_primary_mailbox_enforcing.py \
         linux/m365_xoauth2_transport.py linux/m365_hardware_signer.py \
-        linux/inspect-primary-mailbox-selinux.py \
+        linux/inspect-primary-mailbox-selinux.py linux/probe-primary-mailbox-delivery.py linux/review-postfix-m365-delivery.py \
         tests/rocky_vm_primary_pipe_worker.py tests/rocky_vm_primary_pipe_enforcing.py \
         ci@127.0.0.1:/home/ci/
     ssh "${ssh_opts[@]}" ci@127.0.0.1 \
-        'sudo dnf -y -q install policycoreutils policycoreutils-python-utils && sudo install -d -o root -g root -m 0755 /usr/local/libexec/lmr365-kvm-primary-mailbox && sudo install -o root -g root -m 0644 /home/ci/manage-primary-mailbox-offline.py /home/ci/primary-mailbox-transaction.py /home/ci/primary-mailbox-runtime.py /home/ci/manage-tpm-oauth-key.py /home/ci/preview-primary-mailbox-route.py /home/ci/export-hardware-oauth-cert.py /home/ci/manage-primary-oauth-rotation.py /home/ci/manage-conditional-postfix-offline.py /home/ci/inspect-conditional-postfix-activation.py /home/ci/conditional-postfix-transaction.py /home/ci/stage-conditional-postfix-maps.py /home/ci/rocky_vm_primary_mailbox_enforcing.py /home/ci/m365_xoauth2_transport.py /home/ci/m365_hardware_signer.py /home/ci/rocky_vm_primary_pipe_worker.py /home/ci/rocky_vm_primary_pipe_enforcing.py /home/ci/inspect-primary-mailbox-selinux.py /usr/local/libexec/lmr365-kvm-primary-mailbox/ && sudo restorecon -R /usr/local/libexec/lmr365-kvm-primary-mailbox && sudo install -o root -g root -m 0600 /dev/null /run/lmr365-disposable-primary-mailbox-vm && sudo sh -c "cat /proc/sys/kernel/random/boot_id > /run/lmr365-disposable-primary-mailbox-vm"'
+        'sudo dnf -y -q install policycoreutils policycoreutils-python-utils && sudo install -d -o root -g root -m 0755 /usr/local/libexec/lmr365-kvm-primary-mailbox && sudo install -o root -g root -m 0644 /home/ci/manage-primary-mailbox-offline.py /home/ci/primary-mailbox-transaction.py /home/ci/primary-mailbox-runtime.py /home/ci/manage-tpm-oauth-key.py /home/ci/smtp-tls-postfix.py /home/ci/preview-primary-mailbox-route.py /home/ci/export-hardware-oauth-cert.py /home/ci/manage-primary-oauth-rotation.py /home/ci/manage-conditional-postfix-offline.py /home/ci/inspect-conditional-postfix-activation.py /home/ci/conditional-postfix-transaction.py /home/ci/stage-conditional-postfix-maps.py /home/ci/rocky_vm_primary_mailbox_enforcing.py /home/ci/m365_xoauth2_transport.py /home/ci/m365_hardware_signer.py /home/ci/rocky_vm_primary_pipe_worker.py /home/ci/rocky_vm_primary_pipe_enforcing.py /home/ci/inspect-primary-mailbox-selinux.py /home/ci/probe-primary-mailbox-delivery.py /home/ci/review-postfix-m365-delivery.py /usr/local/libexec/lmr365-kvm-primary-mailbox/ && sudo restorecon -R /usr/local/libexec/lmr365-kvm-primary-mailbox && sudo install -o root -g root -m 0600 /dev/null /run/lmr365-disposable-primary-mailbox-vm && sudo sh -c "cat /proc/sys/kernel/random/boot_id > /run/lmr365-disposable-primary-mailbox-vm"'
     ssh "${ssh_opts[@]}" ci@127.0.0.1 \
         'sudo env GITHUB_ACTIONS=true timeout 900 python3 -I -B /usr/local/libexec/lmr365-kvm-primary-mailbox/rocky_vm_primary_mailbox_enforcing.py' | tee "$work/primary-mailbox"
     # BEGIN PRIMARY_VM_RECEIPT_CHECK
@@ -687,6 +687,12 @@ if test "${LMR365_KVM_PRIMARY_MAILBOX_ACCEPTANCE:-false}" = "true"; then
         'LMR365_PRIMARY_VM_APPLY=verified_native_labels' \
         'LMR365_PRIMARY_VM_BACKUP=verified_native_private_labels' \
         'LMR365_PRIMARY_VM_RESTORE=exact_bytes_metadata_and_native' \
+        'LMR365_PRIMARY_VM_ENFORCING_OFFLINE=product_review_apply_inspect_restore' \
+        'LMR365_PRIMARY_VM_ENFORCING_START=product_native_check_and_running' \
+        'LMR365_PRIMARY_VM_RUNNING_PROBE=product_preview_v2_no_mail' \
+        'LMR365_PRIMARY_VM_LOCAL_MAIL=product_native_recipient_observed' \
+        'LMR365_PRIMARY_VM_LOCAL_QUEUE=correlated_and_empty' \
+        'LMR365_PRIMARY_VM_LOCAL_DUPLICATE=refused_without_resubmit' \
         'LMR365_PRIMARY_VM_PIPE_DOMAIN=postfix_pipe_t' \
         'LMR365_PRIMARY_VM_PIPE_PS256=verified_fixture_certificate' \
         'LMR365_PRIMARY_VM_PIPE_QUEUE=correlated_and_empty' \

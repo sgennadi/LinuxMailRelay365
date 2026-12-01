@@ -382,6 +382,106 @@ class PrimarySelinuxReadinessTests(unittest.TestCase):
 
 
 class NativePrimarySelinuxAdapterTests(unittest.TestCase):
+    def test_enforcing_transaction_requires_pem_runtime(self):
+        with patch.object(CLI.A,"installed_snapshot",return_value={"version":1}) as snapshot:
+            self.assertEqual(CLI.enforcing_pem_snapshot(MAIL,TENANT,CLIENT),{"version":1})
+            snapshot.assert_called_once_with(MAIL,TENANT,CLIENT)
+            for version in (2,True,None):
+                snapshot.return_value={"version":version}
+                with self.assertRaises(CLI.A.Refused):
+                    CLI.enforcing_pem_snapshot(MAIL,TENANT,CLIENT)
+
+    def test_enforcing_offline_operations_bind_native_policy_and_no_cloud_restore(self):
+        revision="a"*64
+        info={"version":2,"runtime_sha256":"b"*64}
+        runtime=Mock(return_value="b"*64)
+        policy,guard=Mock(),Mock()
+        with patch.object(CLI,"native_selinux_offline",return_value=(policy,guard)), \
+             patch.object(CLI,"enforcing_pem_runtime",return_value=runtime) as factory, \
+             patch.object(CLI,"bound_enforcing_plan",return_value=(revision,info,{})) as plan, \
+             patch.object(CLI.X,"apply",return_value=revision) as apply, \
+             patch.object(CLI.X,"load_backup",return_value=(info,{})), \
+             patch.object(CLI.X,"phase",return_value="pipe_only"), \
+             patch.object(CLI.X,"restore",return_value=revision) as restore:
+            self.assertEqual(CLI.enforcing_plan_host(7,8,9,MAIL,TENANT,CLIENT,CLI.ENFORCING_PLAN),(revision,"b"*64))
+            with self.assertRaises(CLI.A.Refused):
+                CLI.enforcing_apply_host(7,8,9,MAIL,TENANT,CLIENT,revision,CLI.X.APPLY,CLI.A.CONFIRM)
+            apply.assert_not_called()
+            self.assertEqual(CLI.enforcing_apply_host(7,8,9,MAIL,TENANT,CLIENT,revision,CLI.ENFORCING_APPLY,CLI.A.CONFIRM),revision)
+            args,kwargs=apply.call_args
+            self.assertEqual(kwargs,{"selinux":policy})
+            self.assertEqual(args[:5],(7,9,revision,0,CLI.X.APPLY))
+            self.assertEqual(args[6](),(revision,info,{}))
+            factory.reset_mock()
+            self.assertEqual(CLI.enforcing_inspect_host(7,8,9,revision),"pipe_only")
+            self.assertEqual(CLI.enforcing_restore_host(7,8,9,revision,CLI.ENFORCING_RESTORE),revision)
+            factory.assert_not_called()
+            restore.assert_called_once_with(7,9,revision,0,CLI.X.RESTORE,guard,CLI.read_native,selinux=policy)
+
+    def test_enforcing_start_checks_policy_and_does_not_restore_uncertainty(self):
+        revision="b"*64
+        state={"version":1}
+        info={"version":2,"mailbox":MAIL,"runtime_sha256":CLI.A.digest(state)}
+        files={}
+        policy,guard,running=Mock(),Mock(),Mock()
+        runtime=Mock(return_value=info["runtime_sha256"])
+        events=[]
+        with patch.object(CLI.O,"mail_identity",return_value=(12,12)), \
+             patch.object(CLI,"enforcing_applied_evidence",return_value=(policy,guard,info,files,runtime)) as evidence, \
+             patch.object(CLI.X,"verify") as verify, \
+             patch.object(CLI.X,"load_backup",return_value=(info,files)), \
+             patch.object(CLI.X,"phase",return_value="after"), \
+             patch.object(CLI,"enforcing_running_guard",return_value=running) as running_factory, \
+             patch.object(CLI,"enforcing_pem_snapshot",return_value=state), \
+             patch.object(CLI.X,"restore",side_effect=AssertionError):
+            def run(checker,starter,confirmation=CLI.ENFORCING_START):
+                return CLI.enforcing_start_host(7,8,9,revision,MAIL,TENANT,CLIENT,
+                    confirmation,CLI.A.CONFIRM,lambda:events.append("mark_check"),
+                    lambda:events.append("mark_start"),checker,starter)
+            checker=Mock(side_effect=lambda action:events.append(action))
+            starter=Mock(side_effect=lambda:events.append("start"))
+            with self.assertRaises(CLI.X.Refused):
+                run(checker,starter,CLI.START)
+            evidence.assert_not_called()
+            self.assertEqual(run(checker,starter),info["runtime_sha256"])
+            self.assertEqual(events,["mark_check","check","mark_start","start"])
+            running_factory.assert_called_once_with(7,8,9,policy,(12,12))
+            self.assertTrue(all(c[1]=={"selinux":policy} for c in verify.call_args_list))
+            self.assertEqual(verify.call_args_list[-1][0][5],running)
+            events.clear()
+            starter.reset_mock()
+            checker.side_effect=CLI.X.Refused("failed check")
+            with self.assertRaises(CLI.X.Refused):
+                run(checker,starter)
+            starter.assert_not_called()
+            self.assertEqual(events,["mark_check"])
+            events.clear()
+            checker.side_effect=lambda action:events.append(action)
+            starter.side_effect=subprocess.TimeoutExpired("start",60)
+            with self.assertRaises(subprocess.TimeoutExpired):
+                run(checker,starter)
+            self.assertEqual(events,["mark_check","check","mark_start"])
+
+    def test_enforcing_review_is_diagnostic_only(self):
+        revision="a"*64
+        info={"version":2,"runtime_sha256":"b"*64}
+        runtime=Mock(return_value="b"*64)
+        identity=Mock()
+        policy,guard=Mock(),Mock()
+        with patch.object(CLI,"native_selinux_offline",return_value=(policy,guard)), \
+             patch.object(CLI.X,"review",return_value=(revision,info,{})) as review, \
+             patch.object(CLI.X,"digest",return_value=revision), \
+             patch.object(CLI.X,"apply",side_effect=AssertionError), \
+             patch.object(CLI.X,"restore",side_effect=AssertionError), \
+             patch.object(CLI.X,"save_backup",side_effect=AssertionError):
+            self.assertEqual(CLI.native_enforcing_plan(7,8,9,MAIL,runtime,identity),(revision,info,{}))
+            review.assert_called_once_with(7,0,MAIL,guard,runtime,identity_reader=identity,selinux=policy)
+            policy.private_paths.assert_called_once_with(revision)
+            self.assertGreaterEqual(guard.call_count,3)
+            runtime.return_value="c"*64
+            with self.assertRaises(CLI.X.Refused):
+                CLI.native_enforcing_plan(7,8,9,MAIL,runtime,identity)
+
     def test_only_exact_config_and_recovery_policy_paths(self):
         command=Mock(return_value="system_u:object_r:postfix_etc_t:s0\n")
         expected=CLI.X.T.checked_label(b"system_u:object_r:postfix_etc_t:s0\0")
@@ -725,6 +825,206 @@ class OfflineReviewIntegrationTests(unittest.TestCase):
             self.assertIn("RECOVERY_SHA256="+"b"*64,report)
             restore.assert_called_once()
 
+    def test_independent_auth_only_requires_exact_confirmation_and_no_offline_scope(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        identity=["--mailbox",MAIL,"--tenant-id",TENANT,"--client-id",CLIENT]
+        request=["--auth-only","--nonce","a"*64,"--confirm",CLI.AUTH_ONLY]+identity
+        with patch.object(CLI.os,"geteuid",return_value=0), \
+             patch.object(CLI.A.R.E,"trusted_directory"), \
+             patch.object(CLI.os,"umask"),patch.object(CLI.os,"close"), \
+             patch.object(CLI.signal,"signal"),patch.object(CLI.signal,"alarm"), \
+             patch.object(CLI.O,"route_lock",return_value=3) as route, \
+             patch.object(CLI.A.C,"lock",return_value=4) as rotation, \
+             patch.object(CLI.O.P,"open_directory",side_effect=AssertionError) as opened, \
+             patch.object(CLI,"auth_only_host",return_value="b"*64) as auth, \
+             patch.object(CLI,"review_host",side_effect=AssertionError), \
+             patch.object(CLI,"apply_host",side_effect=AssertionError), \
+             patch.object(CLI,"restore_host",side_effect=AssertionError), \
+             patch.object(CLI,"native_start",side_effect=AssertionError):
+            def call(args):
+                stream=StringIO()
+                with redirect_stdout(stream):
+                    rc=CLI.main(args)
+                return rc,stream.getvalue()
+            for bad in (request+["--maintenance-confirmation",CLI.O.MAINTENANCE],
+                        request+["--expected-sha256","b"*64],request+["--auth-confirmation",A.CONFIRM],
+                        ["--auth-only","--nonce","bad","--confirm",CLI.AUTH_ONLY]+identity,
+                        ["--auth-only","--nonce","a"*64,"--confirm",A.CONFIRM]+identity,
+                        ["--auth-only","--confirm",CLI.AUTH_ONLY]+identity,
+                        ["--review","--confirm",A.CONFIRM]+identity):
+                self.assertEqual(call(bad)[0],2)
+            route.assert_not_called()
+            rotation.assert_not_called()
+            auth.assert_not_called()
+            rc,report=call(request)
+            self.assertEqual(rc,0)
+            self.assertIn("STATUS=auth_only_observed",report)
+            self.assertIn("NONCE="+"a"*64,report)
+            self.assertIn("RUNTIME_SHA256="+"b"*64,report)
+            for flag in ("POSTFIX_CHANGED","SERVICE_STARTED","MAIL_SUBMITTED","QUEUE_MODIFIED"):
+                self.assertIn(flag+"=no",report)
+            route.assert_called_once()
+            rotation.assert_called_once()
+            auth.assert_called_once_with(MAIL,TENANT,CLIENT,CLI.AUTH_ONLY)
+            opened.assert_not_called()
+            auth.side_effect=CLI.A.Refused("primary_smtp_auth_not_verified")
+            rc,report=call(request)
+            self.assertEqual(rc,2)
+            self.assertIn("REVIEW_GUIDANCE=smtp_auth_unverified",report)
+            self.assertNotIn("RUNTIME_SHA256",report)
+
+    def test_auth_only_uses_runtime_guard_and_never_grants_apply(self):
+        with patch.object(CLI.A,"RuntimeGuard") as factory:
+            guard=factory.return_value
+            guard.return_value="a"*64
+            self.assertEqual(CLI.auth_only_host(MAIL,TENANT,CLIENT,CLI.AUTH_ONLY),"a"*64)
+            factory.assert_called_once_with(TENANT,CLIENT,CLI.A.CONFIRM)
+            self.assertEqual(guard.call_count,2)
+            with self.assertRaises(CLI.A.Refused):
+                CLI.auth_only_host(MAIL,TENANT,CLIENT,CLI.A.CONFIRM)
+
+    def test_enforcing_review_cli_refuses_apply_arguments_and_has_separate_receipt(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        identity=["--mailbox",MAIL,"--tenant-id",TENANT,"--client-id",CLIENT]
+        req=["--enforcing-review","--confirm",CLI.ENFORCING_REVIEW,"--nonce","a"*64]+identity
+        maintenance=["--maintenance-confirmation",CLI.O.MAINTENANCE]
+        with patch.object(CLI.os,"geteuid",return_value=0), \
+             patch.object(CLI.A.R.E,"trusted_directory"), \
+             patch.object(CLI.os,"umask"),patch.object(CLI.os,"close"), \
+             patch.object(CLI.signal,"signal"),patch.object(CLI.signal,"alarm"), \
+             patch.object(CLI.O,"route_lock",return_value=3) as route, \
+             patch.object(CLI.A.C,"lock",return_value=4), \
+             patch.object(CLI.O.P,"open_directory",side_effect=[5,6,7]), \
+             patch.object(CLI,"enforcing_review_host",return_value=("b"*64,"c"*64)) as diagnostic, \
+             patch.object(CLI,"apply_host",side_effect=AssertionError), \
+             patch.object(CLI,"restore_host",side_effect=AssertionError), \
+             patch.object(CLI,"native_start",side_effect=AssertionError):
+            def call(args):
+                stream=StringIO()
+                with redirect_stdout(stream):
+                    rc=CLI.main(args)
+                return rc,stream.getvalue()
+            self.assertEqual(call(req)[0],2)
+            self.assertEqual(call(req+maintenance+["--expected-sha256","b"*64])[0],2)
+            route.assert_not_called()
+            rc,report=call(req+maintenance)
+            self.assertEqual(rc,0)
+            self.assertIn("STATUS=enforcing_review_only",report)
+            self.assertIn("DIAGNOSTIC_SHA256="+"b"*64,report)
+            self.assertIn("SELINUX=enforcing",report)
+            self.assertNotIn("BACKUP_SHA256=",report)
+            for flag in ("POSTFIX_CHANGED","SERVICE_STARTED","MAIL_SUBMITTED","QUEUE_MODIFIED"):
+                self.assertIn(flag+"=no",report)
+            diagnostic.assert_called_once_with(6,7,5,MAIL,TENANT,CLIENT,CLI.ENFORCING_REVIEW)
+
+    def test_enforcing_offline_cli_modes_are_explicit_and_never_start(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        revision="b"*64
+        identity=["--mailbox",MAIL,"--tenant-id",TENANT,"--client-id",CLIENT]
+        maintenance=["--maintenance-confirmation",CLI.O.MAINTENANCE]
+        with patch.object(CLI.os,"geteuid",return_value=0), \
+             patch.object(CLI.A.R.E,"trusted_directory"), \
+             patch.object(CLI.os,"umask"),patch.object(CLI.os,"close"), \
+             patch.object(CLI.signal,"signal"),patch.object(CLI.signal,"alarm"), \
+             patch.object(CLI.O,"route_lock",return_value=3), \
+             patch.object(CLI.A.C,"lock",return_value=4), \
+             patch.object(CLI.O.P,"open_directory",side_effect=lambda *a,**k:5), \
+             patch.object(CLI,"enforcing_plan_host",return_value=(revision,"a"*64)) as plan, \
+             patch.object(CLI,"enforcing_apply_host",return_value=revision) as apply, \
+             patch.object(CLI,"enforcing_inspect_host",return_value="after") as inspect, \
+             patch.object(CLI,"enforcing_restore_host",return_value=revision) as restore, \
+             patch.object(CLI,"native_start",side_effect=AssertionError):
+            def call(args):
+                stream=StringIO()
+                with redirect_stdout(stream):
+                    rc=CLI.main(maintenance+args)
+                return rc,stream.getvalue()
+            request=["--enforcing-apply","--expected-sha256",revision,"--auth-confirmation",CLI.A.CONFIRM]+identity
+            self.assertEqual(call(request+["--confirm",CLI.X.APPLY])[0],2)
+            self.assertEqual(call(["--enforcing-plan","--confirm",CLI.ENFORCING_REVIEW]+identity)[0],2)
+            self.assertEqual(call(["--enforcing-restore",revision,"--confirm",CLI.X.RESTORE])[0],2)
+            self.assertEqual(call(["--enforcing-inspect",revision]+identity)[0],2)
+            apply.assert_not_called()
+            for args,status in ((["--enforcing-plan","--confirm",CLI.ENFORCING_PLAN]+identity,"reviewed_experimental"),
+                                (request+["--confirm",CLI.ENFORCING_APPLY],"applied_offline_not_started"),
+                                (["--enforcing-inspect",revision],"backup_phase_observed"),
+                                (["--enforcing-restore",revision,"--confirm",CLI.ENFORCING_RESTORE],"restored_offline_not_started")):
+                rc,report=call(args)
+                self.assertEqual(rc,0)
+                self.assertIn("STATUS="+status,report)
+                self.assertIn("SELINUX=enforcing",report)
+                for flag in ("SERVICE_STARTED","MAIL_SUBMITTED","QUEUE_MODIFIED"):
+                    self.assertIn(flag+"=no",report)
+            plan.assert_called_once()
+            apply.assert_called_once()
+            inspect.assert_called_once()
+            restore.assert_called_once()
+            apply.side_effect=CLI.X.T.RollbackRequired("private")
+            rc,report=call(request+["--confirm",CLI.ENFORCING_APPLY])
+            self.assertEqual(rc,2)
+            self.assertIn("RECOVERY_SHA256="+revision,report)
+            self.assertNotIn("private",report)
+
+    def test_enforcing_verify_and_start_cli_receipt_and_uncertainty(self):
+        from contextlib import redirect_stdout
+        from io import StringIO
+        revision="b"*64
+        identity=["--mailbox",MAIL,"--tenant-id",TENANT,"--client-id",CLIENT]
+        maintenance=["--maintenance-confirmation",CLI.O.MAINTENANCE]
+        with patch.object(CLI.os,"geteuid",return_value=0), \
+             patch.object(CLI.A.R.E,"trusted_directory"), \
+             patch.object(CLI.os,"umask"),patch.object(CLI.os,"close"), \
+             patch.object(CLI.signal,"signal"),patch.object(CLI.signal,"alarm"), \
+             patch.object(CLI.O,"route_lock",return_value=3) as lock, \
+             patch.object(CLI.A.C,"lock",return_value=4), \
+             patch.object(CLI.O.P,"open_directory",side_effect=lambda *a,**k:5), \
+             patch.object(CLI,"enforcing_verify_host",return_value="a"*64), \
+             patch.object(CLI,"enforcing_start_host") as start, \
+             patch.object(CLI,"start_applied_host",side_effect=AssertionError), \
+             patch.object(CLI,"enforcing_restore_host",side_effect=AssertionError):
+            def call(args):
+                stream=StringIO()
+                with redirect_stdout(stream):
+                    rc=CLI.main(maintenance+args+identity)
+                return rc,stream.getvalue()
+            request=["--enforcing-start",revision,"--confirm",CLI.ENFORCING_START,
+                     "--auth-confirmation",CLI.A.CONFIRM]
+            self.assertEqual(call(request[:-2])[0],2)
+            self.assertEqual(call(["--enforcing-start",revision,"--confirm",CLI.START,
+                                   "--auth-confirmation",CLI.A.CONFIRM])[0],2)
+            lock.assert_not_called()
+            rc,report=call(["--enforcing-verify",revision,"--confirm",CLI.ENFORCING_VERIFY])
+            self.assertEqual(rc,0)
+            self.assertIn("STATUS=applied_runtime_reverified_not_started",report)
+            self.assertIn("SELINUX=enforcing",report)
+            self.assertIn("SERVICE_STARTED=no",report)
+            def observed(*args):
+                args[-2]()
+                args[-1]()
+                return "a"*64
+            start.side_effect=observed
+            rc,report=call(request)
+            self.assertEqual(rc,0)
+            self.assertIn("STATUS=started_running_observed",report)
+            self.assertIn("SELINUX=enforcing",report)
+            self.assertIn("SERVICE_STARTED=observed_running",report)
+            self.assertIn("QUEUE_MODIFIED=not_verified",report)
+            self.assertIn("MAIL_SUBMITTED=not_verified",report)
+            def uncertain(*args):
+                args[-2]()
+                args[-1]()
+                raise subprocess.TimeoutExpired("start",60)
+            start.side_effect=uncertain
+            rc,report=call(request)
+            self.assertEqual(rc,2)
+            self.assertIn("STATUS=start_outcome_unverified",report)
+            self.assertIn("SERVICE_STARTED=unverified",report)
+            self.assertIn("RECOVERY_SHA256="+revision,report)
+            self.assertNotIn("SELINUX=enforcing",report)
+
     def test_cli_keeps_both_locks_and_only_explicit_start_controls_service(self):
         source=(ROOT/"linux/manage-primary-mailbox-offline.py").read_text()
         self.assertIn("fds.append(O.route_lock())",source)
@@ -837,6 +1137,58 @@ class PrimaryMailboxDeliveryProbeTests(unittest.TestCase):
     def row(self,kind,message):
         return {"SYSLOG_IDENTIFIER":"postfix/"+kind,"_COMM":kind,
                 "_EXE":"/usr/lib/postfix/sbin/"+kind,"MESSAGE":message}
+
+    def test_running_backup_context_binds_exact_enforcing_policy_without_fallback(self):
+        D=self.D
+        revision=self.req["backup_sha256"]
+        info={"version":2,"mailbox":MAIL,"native_after_sha256":"c"*64}
+        files={}
+        policy,guard=Mock(),Mock()
+        with patch.object(D.os.path,"exists",return_value=True), \
+             patch.object(D.O,"mail_identity",return_value=(12,12)), \
+             patch.object(D.C,"native_selinux_mode",return_value="enforcing") as mode, \
+             patch.object(D.X,"SelinuxPolicy",return_value=policy) as factory, \
+             patch.object(D.C,"enforcing_running_guard",return_value=guard), \
+             patch.object(D,"running_guard",side_effect=AssertionError), \
+             patch.object(D.X,"load_backup",return_value=(info,files)) as backup, \
+             patch.object(D.X,"verify") as verify, \
+             patch.object(D.X,"phase",return_value="after") as phase, \
+             patch.object(D.A,"installed_snapshot",side_effect=AssertionError("no OAuth for local")):
+            observed,recheck,current,bound=D.running_backup_context(revision,7,8,9)
+            self.assertEqual(observed,info)
+            self.assertIs(bound,policy)
+            self.assertEqual(current(),"after")
+            phase.assert_called_once_with(7,0,info,files,policy)
+            self.assertTrue(all(c[0]==(9,revision,0,policy) for c in backup.call_args_list))
+            recheck()
+            self.assertTrue(all(c[1]=={"selinux":policy} for c in verify.call_args_list))
+            local,native=D.applied_local_guard(self.req,7,8,9)
+            local()
+            self.assertEqual(native,"c"*64)
+            backup.side_effect=[(info,files),(dict(info,mailbox="other@example.org"),files)]
+            with self.assertRaises(ValueError):
+                D.running_backup_context(revision,7,8,9)
+            backup.reset_mock(side_effect=True)
+            backup.return_value=(dict(info,version=1),files)
+            with self.assertRaises(ValueError):
+                D.running_backup_context(revision,7,8,9)
+            mode.return_value="permissive"
+            factory.reset_mock()
+            backup.reset_mock()
+            with self.assertRaises(ValueError):
+                D.running_backup_context(revision,7,8,9)
+            factory.assert_not_called()
+            backup.assert_not_called()
+
+    def test_running_backup_context_unlabeled_refuses_v2(self):
+        D=self.D
+        with patch.object(D.os.path,"exists",return_value=False), \
+             patch.object(D.O,"mail_identity",return_value=(12,12)), \
+             patch.object(D,"running_guard"), \
+             patch.object(D.X,"SelinuxPolicy",side_effect=AssertionError), \
+             patch.object(D.X,"load_backup",return_value=({"version":2},{})):
+            with self.assertRaises(ValueError):
+                D.running_backup_context(self.req["backup_sha256"],7,8,9)
 
     def test_request_and_conservative_route_policy(self):
         D=self.D
@@ -986,6 +1338,9 @@ class PrimaryMailboxDeliveryProbeTests(unittest.TestCase):
         source=(ROOT/"linux/probe-primary-mailbox-delivery.py").read_text()
         self.assertIn('X.verify(config,0,info,files,"after",guard,C.read_native)',source)
         self.assertIn('A.installed_snapshot(req["sender"],req["tenant_id"],req["client_id"])',source)
+        self.assertIn('C.enforcing_pem_snapshot(req["sender"],req["tenant_id"],req["client_id"])',source)
+        self.assertIn('X.verify(config,0,info,files,"after",guard,C.read_native,selinux=selinux)',source)
+        self.assertIn('running_backup_context(req["backup_sha256"],config,queue,parent)',source)
         self.assertIn('fds.append(O.route_lock())',source)
         self.assertIn('fds.append(A.C.lock())',source)
         self.assertIn('P.submit(req,expected,prepare_fn=prepare_fn,runner=runner)',source)

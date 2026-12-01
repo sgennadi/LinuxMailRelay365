@@ -384,6 +384,30 @@ class LocalMailboxObservationTests(unittest.TestCase):
         with self.assertRaises(M.MailboxIncomplete):
             M.scan_mbox_stream(self.io.BytesIO(b"unknown format\n"),self.req,[100000])
 
+    def test_native_postfix_double_space_mbox_separator(self):
+        # The older native Postfix mail_copy.c uses two spaces before
+        # asctime, while newer versions may use just one.
+        for sep in (
+                b"From MAILER-DAEMON  Mon Nov 30 17:36:58 2026\n",
+                b"From MAILER-DAEMON  Fri Dec  4 08:09:10 2026\n",
+                b"From MAILER-DAEMON Fri Dec  4 08:09:10 2026\n",
+                b"From sender@example.org  Fri Dec  4 08:09:10 2026\r\n"):
+            with self.subTest(separator=sep):
+                self.assertTrue(M.scan_mbox_stream(
+                    self.io.BytesIO(sep+self.headers+b"test body\n"),self.req,[100000]))
+                self.assertFalse(M.scan_mbox_stream(
+                    self.io.BytesIO(sep+b"Subject: different\n\n"+self.headers),self.req,[100000]))
+        for sep in (
+                b"From MAILER-DAEMON   Mon Nov 30 17:36:58 2026\n",
+                b"From MAILER-DAEMON\tMon Nov 30 17:36:58 2026\n",
+                b"From MAILER-DAEMON  arbitrary text\n",
+                b">From MAILER-DAEMON  Mon Nov 30 17:36:58 2026\n"):
+            with self.subTest(invalid_separator=sep):
+                with self.assertRaises(M.MailboxIncomplete):
+                    M.scan_mbox_stream(self.io.BytesIO(sep+self.headers),self.req,[100000])
+        data=self.sep+b"Subject: unrelated\n\n>From MAILER-DAEMON  Mon Nov 30 17:36:58 2026\n"+self.headers
+        self.assertFalse(M.scan_mbox_stream(self.io.BytesIO(data),self.req,[100000]))
+
     def test_mailbox_file_refuses_symlink_and_preserves_message(self):
         with tempfile.TemporaryDirectory() as tmp:
             path=pathlib.Path(tmp)

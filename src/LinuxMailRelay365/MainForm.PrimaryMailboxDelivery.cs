@@ -31,7 +31,8 @@ internal sealed partial class MainForm
         layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         var intro=new Label {AutoSize=true,Text="Host: "+endpoint.Username+"@"+endpoint.Host+":"+endpoint.Port+
-            Environment.NewLine+"Actual Postfix queue → XOAUTH2 → Microsoft 365. Use a controlled test host; keep unrelated submissions blocked."};
+            Environment.NewLine+"Actual Postfix queue → XOAUTH2 → Microsoft 365. Use a controlled test host; keep unrelated submissions blocked. "+
+            "The recovery SHA must match the active route and policy (Enforcing v2: PEM only)."};
         var fields=new TableLayoutPanel {Dock=DockStyle.Top,AutoSize=true,ColumnCount=2,RowCount=8};
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,38));
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,62));
