@@ -549,3 +549,8 @@ Use **Search existing mailboxes...** to read a bounded, tenant-checked list of U
 
 
 The mailbox setup automatically inspects an existing entered address on open. When there is an already verified accepted-domain selection and no address entered, `linux-relay@<domain>` is offered as a candidate only. **Create + prepare SMTP** combines explicitly approved creation and optional per-mailbox SMTP AUTH preparation in a single Exchange session. It binds the new mailbox GUID, permits only bounded read-only replication checks, and does not retry a failed write or change tenant policy. On failure inspect actual state before another action. No live tenant acceptance is claimed.
+
+
+## Recommended configuration (planning only)
+
+After Linux discovery, explicit workload, provider and recipient selection, the scenario page offers a single **Use recommended plan → review** action when both existing topology and delivery advisors agree on a supported candidate. Initial scope: positively identified active non-public Postfix with no observed isolated instance. Local users/jobs with external recipients may choose primary single-mailbox XOAUTH2 without a new inbound port; separate SMTP clients may choose isolated Direct Send (internal only) or XOAUTH2 (external). Mixed workloads, unknown/unsafe/foreign MTA, existing isolated routes, primary Direct Send and primary multi-mailbox XOAUTH2 require manual review. The action copies only planning selections, resets approvals, and opens the normal review page. It does not approve cloud permissions, test live delivery, or install software.

@@ -212,6 +212,61 @@ internal sealed partial class MainForm
             selectedMailTarget).Any(option => option.Code == selectedMailScenario && option.Enabled);
     }
 
+    private MailQuickPlan? CurrentQuickMailPlan()
+    {
+        if(!HasMailDiscovery() || !mailPlanProviderConfirmed) return null;
+        string scope=recipientScope.SelectedIndex switch
+        {
+            1=>"internal-only",2=>"external-needed",_=>"unknown"
+        };
+        var decision=MailServerDiscoveryDecision.Assess(inspectedMail,existingSmtpAudit,discoveredIsolatedRelay);
+        var options=MailFlowIntent.Suggestions(inspectedMail!,existingSmtpAudit!,inspectedHost!,
+            discoveredIsolatedRelay,selectedMailSource,scope,language.SelectedIndex,selectedMailTarget);
+        if(inspectedHost!.MtaState!="active" || inspectedHost.Mta!="postfix")return null;
+        return MailQuickPlan.Recommend(decision,discoveredIsolatedRelay,selectedMailSource,scope,
+            selectedMailTarget,oauthSenderMode.SelectedIndex==1,options);
+    }
+
+    private void AddQuickMailPlan(TableLayoutPanel page)
+    {
+        var recommendation=CurrentQuickMailPlan();
+        if(recommendation is null)return;
+        var options=MailFlowIntent.Suggestions(inspectedMail!,existingSmtpAudit!,inspectedHost!,
+            discoveredIsolatedRelay,selectedMailSource,
+            recipientScope.SelectedIndex==1?"internal-only":"external-needed",language.SelectedIndex,selectedMailTarget);
+        string topology=options.Single(x=>x.Code==recommendation.Scenario).Name;
+        var mode=DeliveryModeOverview.Describe(recommendation.Mode,language.SelectedIndex,oauthSenderMode.SelectedIndex==1);
+        int width=Math.Max(260,pageHost.ClientSize.Width-90);
+        AddLine(page,UiTheme.Emphasis(T("Рекомендованный план","Recommended configuration","תצורה מומלצת"),width));
+        AddLine(page,MailFlowText(topology+Environment.NewLine+mode.Name+" · "+mode.Target+
+            Environment.NewLine+mode.Requirements+Environment.NewLine+
+            T("Это предварительный вариант. Права tenant, порты, авторизация и доставка ещё не проверены. Ничего не устанавливается.",
+              "Planning candidate only. Tenant rights, connectivity, authentication and delivery remain unverified. No installation.",
+              "המלצה לתכנון בלבד; הרשאות, חיבור ומסירה טרם אומתו."),width));
+        var use=UiTheme.Action(T("Использовать рекомендованный план → итог","Use recommended plan → review","השתמש בתוכנית המומלצת לסיכום"),glyph:"check");
+        use.Enabled=!busy;
+        string? context=TryCurrentIdentity();
+        string source=selectedMailSource,target=selectedMailTarget;
+        int audience=recipientScope.SelectedIndex,sender=oauthSenderMode.SelectedIndex;
+        use.Click+=(_,_)=>{
+            if(busy||step!=1||mailPlanPhase!=4||context is null||TryCurrentIdentity()!=context||
+                source!=selectedMailSource||target!=selectedMailTarget||audience!=recipientScope.SelectedIndex||
+                sender!=oauthSenderMode.SelectedIndex||CurrentQuickMailPlan()!=recommendation)return;
+            // The operator explicitly chose the complete candidate. Preserve
+            // ports, passwords, certificates and the selected sender model.
+            // Existing transport change handlers invalidate approvals.
+            selectedMailScenario=recommendation.Scenario;
+            mailTransport.SelectedIndex=recommendation.Mode;
+            acceptedDomainApproved.Checked=false;
+            connectorApproved.Checked=false;
+            previewedTenantConnectorSha=previewedTenantConnectorContext=null;
+            SaveRoutingChoices();
+            mailPlanPhase=MailPlanReviewPhase;
+            RenderPage();
+        };
+        AddLine(page,use);
+    }
+
     private void ShowMailPlanProgress(TableLayoutPanel page)
     {
         string[] names = [
@@ -450,6 +505,7 @@ internal sealed partial class MainForm
             selectedMailTarget);
         if (phase == 4)
         {
+            AddQuickMailPlan(page);
             var choices = suggestions.Select(x => (
                 x.Code, x.Name, x.Detail, x.Status, x.Preferred, x.Enabled)).ToArray();
             AddLine(page, BuildMailFlowCards(choices, selectedMailScenario, code =>

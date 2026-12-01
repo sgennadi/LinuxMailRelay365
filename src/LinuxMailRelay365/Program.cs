@@ -92,6 +92,7 @@ internal static class Program
             ("Primary TPM Broker managed command receipt contract", PrimaryTpmBrokerManagedClient.SelfTest),
             ("Primary TPM Broker embedded package integrity contract", PrimaryTpmBrokerPackageClient.SelfTest),
             ("Recipient-aware read-only delivery recommendations", MailDeliveryAdvisor.SelfTest),
+            ("Single-action conservative mail plan recommendation", MailQuickPlan.SelfTest),
             ("Readable mail discovery overview and safe guidance", MailDiscoveryBrief.SelfTest),
             ("Mail intent and evidence-gated scenario ranking", MailFlowIntent.SelfTest),
             ("Offline sender/domain route planner rejects overlap, invalid and fake precedence", AdvancedRoutePlanner.SelfTest),
