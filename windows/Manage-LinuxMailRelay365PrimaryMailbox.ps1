@@ -1,0 +1,171 @@
+#requires -Version 7.0
+# Exchange-only mailbox preparation. Never changes tenant-wide policy or Entra grants.
+[CmdletBinding()]
+param(
+    [ValidateSet('Inspect','Create','EnableSmtp')][string]$Phase='Inspect',
+    [guid]$TenantId=[guid]::Empty,
+    [string]$Mailbox='',
+    [string]$DisplayName='Linux Mail Relay',
+    [string]$Nonce='',
+    [string]$ExpectedSha256='',
+    [string]$TypedConfirmation='',
+    [string]$ResultPath='',
+    [guid]$ClientId=[guid]::Empty,
+    [guid]$EnterpriseObjectId=[guid]::Empty,
+    [switch]$SelfTest
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference='Stop'
+$ProgressPreference='SilentlyContinue'
+function Require([bool]$ok,[string]$code) { if (-not $ok) { throw $code } }
+function ValidAddress([string]$value) {
+    return ($value.Length -le 254 -and $value -cmatch '^[a-z0-9](?:[a-z0-9._+-]{0,62}[a-z0-9])?@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$' -and $value -notmatch '\.\.')
+}
+function GuidText($value) {
+    $id=[guid]::Empty
+    Require ([guid]::TryParse([string]$value,[ref]$id) -and $id -ne [guid]::Empty) 'invalid_exchange_guid'
+    return $id.ToString('D')
+}
+function HashPlan($plan) {
+    return [Convert]::ToHexString([Security.Cryptography.SHA256]::HashData(
+        [Text.Encoding]::UTF8.GetBytes(($plan | ConvertTo-Json -Compress -Depth 5)))).ToLowerInvariant()
+}
+function AssertTenant {
+    $sessions=@(Get-ConnectionInformation -ErrorAction Stop)
+    Require ($sessions.Count -eq 1 -and (GuidText $sessions[0].TenantID) -ceq $TenantId.ToString('D')) 'wrong_exchange_tenant'
+}
+function Policy($item,[bool]$allowInherit) {
+    $p=$item.PSObject.Properties['SmtpClientAuthenticationDisabled']
+    Require ($null -ne $p) 'smtp_policy_missing'
+    if ($null -eq $p.Value) {
+        Require $allowInherit 'smtp_organization_policy_unknown'
+        return 'inherit'
+    }
+    Require ($p.Value -is [bool]) 'smtp_policy_type_unknown'
+    if ($p.Value) { return 'disabled' }
+    return 'enabled'
+}
+function PermissionState {
+    if ($ClientId -eq [guid]::Empty) { return 'not_checked' }
+    $items=@(Get-ServicePrincipal -ErrorAction Stop)
+    Require ($items.Count -le 8192) 'principal_inventory_limit'
+    $matches=@($items | Where-Object {
+        (GuidText $_.AppId) -ceq $ClientId.ToString('D') -or
+        (GuidText $_.ObjectId) -ceq $EnterpriseObjectId.ToString('D')
+    })
+    Require ($matches.Count -le 1) 'ambiguous_exchange_principal'
+    if ($matches.Count -eq 0) { return 'principal_missing' }
+    Require ((GuidText $matches[0].AppId) -ceq $ClientId.ToString('D') -and
+             (GuidText $matches[0].ObjectId) -ceq $EnterpriseObjectId.ToString('D')) 'exchange_principal_mismatch'
+    $auth=@(Test-ServicePrincipalAuthorization -Identity $EnterpriseObjectId.ToString('D') -Resource $Mailbox -ErrorAction Stop)
+    Require ($auth.Count -le 256) 'authorization_inventory_limit'
+    $smtp=@($auth | Where-Object { [string]$_.RoleName -ceq 'Application SMTP.SendAsApp' })
+    foreach ($r in $smtp) { Require ($r.InScope -is [bool]) 'authorization_unverified' }
+    if (@($smtp | Where-Object { $_.InScope }).Count -gt 0) { return 'in_scope' }
+    return 'not_in_scope'
+}
+function ReadPlan {
+    AssertTenant
+    $alias,$domain=$Mailbox.Split('@')
+    # Never interpret an arbitrary Get-Mailbox error as absence.
+    $matches=@(Get-Recipient -Filter "EmailAddresses -eq 'smtp:$Mailbox'" -ResultSize 2 -ErrorAction Stop)
+    Require ($matches.Count -le 1) 'ambiguous_recipient'
+    $status='missing'; $id=''; $kind=''; $org='not_checked'; $local='not_checked'; $effective='not_checked'
+    $permission='not_checked'; $create=$false
+    if ($matches.Count -eq 1) {
+        $recipient=$matches[0]
+        $kind=[string]$recipient.RecipientTypeDetails
+        $id=GuidText $recipient.Guid
+        if (([string]$recipient.PrimarySmtpAddress).ToLowerInvariant() -cne $Mailbox -or
+            $kind -cnotin @('SharedMailbox','UserMailbox')) { $status='conflict' }
+        else {
+            $rows=@(Get-Mailbox -Identity $id -ErrorAction Stop)
+            Require ($rows.Count -eq 1 -and (GuidText $rows[0].Guid) -ceq $id -and
+                ([string]$rows[0].PrimarySmtpAddress).ToLowerInvariant() -ceq $Mailbox -and
+                [string]$rows[0].RecipientTypeDetails -ceq $kind) 'mailbox_identity_changed'
+            $status='existing'
+            $o=@(Get-TransportConfig -ErrorAction Stop)
+            $m=@(Get-CASMailbox -Identity $id -ErrorAction Stop)
+            Require ($o.Count -eq 1 -and $m.Count -eq 1 -and (GuidText $m[0].Guid) -ceq $id) 'smtp_policy_ambiguous'
+            $org=Policy $o[0] $false
+            $local=Policy $m[0] $true
+            $effective=if ($local -ceq 'inherit') { $org } else { $local }
+            $permission=PermissionState
+        }
+    } elseif ($alias -cmatch '^[a-z0-9](?:[a-z0-9._-]{0,62}[a-z0-9])?$') {
+        $domains=@(Get-AcceptedDomain -ErrorAction Stop | Where-Object {
+            ([string]$_.DomainName).ToLowerInvariant() -ceq $domain -and [string]$_.DomainType -ceq 'Authoritative'
+        })
+        $aliases=@(Get-Recipient -Filter "Alias -eq '$alias'" -ResultSize 2 -ErrorAction Stop)
+        # New-Mailbox must still enforce server-side uniqueness. A hidden or
+        # soft-deleted object can cause a refusal; never recover/delete it here.
+        $create=($domains.Count -eq 1 -and $aliases.Count -eq 0)
+    }
+    AssertTenant
+    return [ordered]@{
+        schema='linuxmailrelay365-primary-mailbox/v1'; tenant=$TenantId.ToString('D')
+        mailbox=$Mailbox; displayName=$DisplayName; status=$status; mailboxGuid=$id; kind=$kind
+        organizationPolicy=$org; mailboxPolicy=$local; effectivePolicy=$effective
+        createAllowed=[bool]$create; permission=$permission
+        clientId=$ClientId.ToString('D'); enterpriseObjectId=$EnterpriseObjectId.ToString('D')
+    }
+}
+function Approve($plan) {
+    Require ($ExpectedSha256 -cmatch '^[a-f0-9]{64}$' -and (HashPlan $plan) -ceq $ExpectedSha256) 'mailbox_review_changed'
+    if ($Phase -ceq 'Create') {
+        Require ($TypedConfirmation -ceq 'CREATE_REVIEWED_SHARED_MAILBOX' -and $plan.status -ceq 'missing' -and $plan.createAllowed) 'create_not_authorized'
+    } elseif ($Phase -ceq 'EnableSmtp') {
+        Require ($TypedConfirmation -ceq 'ENABLE_REVIEWED_MAILBOX_SMTP' -and $plan.status -ceq 'existing' -and $plan.effectivePolicy -ceq 'disabled') 'smtp_change_not_authorized'
+    } else { throw 'unexpected_write_phase' }
+}
+if ($SelfTest) {
+    Require (ValidAddress 'relay@example.org') 'valid_address_refused'
+    foreach ($bad in @('a'' -or x@example.org','x..y@example.org','a@-bad.org','a@x','a@x.org ')) {
+        Require (-not (ValidAddress $bad)) 'invalid_address_accepted'
+    }
+    Require ((Policy ([pscustomobject]@{SmtpClientAuthenticationDisabled=$null}) $true) -ceq 'inherit') 'inherit_failed'
+    Require ((Policy ([pscustomobject]@{SmtpClientAuthenticationDisabled=$false}) $true) -ceq 'enabled') 'enabled_failed'
+    Require ((Policy ([pscustomobject]@{SmtpClientAuthenticationDisabled=$true}) $true) -ceq 'disabled') 'disabled_failed'
+    $plan=[ordered]@{status='missing';createAllowed=$true;effectivePolicy='not_checked'}
+    $Phase='Create'; $ExpectedSha256=HashPlan $plan; $TypedConfirmation='CREATE_REVIEWED_SHARED_MAILBOX'
+    Approve $plan
+    $plan.createAllowed=$false
+    $refused=$false
+    try { Approve $plan } catch { $refused=$true }
+    Require $refused 'changed_plan_accepted'
+    Write-Output 'PRIMARY_MAILBOX_CLOUD_SELF_TEST=PASS'
+    return
+}
+Require ($TenantId -ne [guid]::Empty -and (ValidAddress $Mailbox)) 'exact_tenant_and_primary_address_required'
+Require ($DisplayName.Length -ge 1 -and $DisplayName.Length -le 80 -and $DisplayName -notmatch '[\x00-\x1f\x7f]' -and -not $DisplayName.StartsWith('-')) 'invalid_display_name'
+Require (($ClientId -eq [guid]::Empty) -eq ($EnterpriseObjectId -eq [guid]::Empty)) 'exact_application_pair_required'
+Require ($Nonce -cmatch '^[a-f0-9]{64}$' -and [IO.Path]::IsPathFullyQualified($ResultPath) -and -not (Test-Path -LiteralPath $ResultPath)) 'invalid_receipt_target'
+Require ($Phase -cne 'Inspect' -or (-not $ExpectedSha256 -and -not $TypedConfirmation)) 'unexpected_inspection_approval'
+Require ([bool](Get-Module -ListAvailable -Name ExchangeOnlineManagement)) 'exchange_online_management_module_required'
+Import-Module ExchangeOnlineManagement -ErrorAction Stop
+try {
+    Connect-ExchangeOnline -Device -ShowBanner:$false -ErrorAction Stop
+    $plan=ReadPlan
+    $applied=$false
+    if ($Phase -cne 'Inspect') {
+        Approve $plan
+        AssertTenant
+        if ($Phase -ceq 'Create') {
+            $alias=$Mailbox.Split('@')[0]
+            # No password, license, delegation or tenant-wide policy changes.
+            New-Mailbox -Shared -Name $alias -Alias $alias -DisplayName $DisplayName -PrimarySmtpAddress $Mailbox -ErrorAction Stop | Out-Null
+            $after=ReadPlan
+            Require ($after.status -ceq 'existing' -and $after.kind -ceq 'SharedMailbox') 'creation_unverified_reinspect_do_not_retry'
+        } else {
+            Set-CASMailbox -Identity $plan.mailboxGuid -SmtpClientAuthenticationDisabled $false -ErrorAction Stop | Out-Null
+            $after=ReadPlan
+            Require ($after.status -ceq 'existing' -and $after.mailboxGuid -ceq $plan.mailboxGuid -and $after.mailboxPolicy -ceq 'enabled') 'smtp_write_unverified_reinspect'
+        }
+        $plan=$after; $applied=$true
+    }
+    AssertTenant
+    $receipt=[ordered]@{nonce=$Nonce;phase=$Phase;applied=$applied;planSha=(HashPlan $plan);plan=$plan}
+    $receipt | ConvertTo-Json -Depth 6 -Compress | Set-Content -LiteralPath $ResultPath -Encoding utf8 -ErrorAction Stop
+} finally {
+    Disconnect-ExchangeOnline -Confirm:$false -ErrorAction SilentlyContinue
+}

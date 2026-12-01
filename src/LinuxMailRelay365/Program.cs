@@ -85,6 +85,7 @@ internal static class Program
             ("Primary mailbox offline approvals and strict recovery receipts", PrimaryMailboxOfflineClient.SelfTest),
             ("Primary mailbox delivery probe request and trace receipts", PrimaryMailboxDeliveryClient.SelfTest),
             ("Primary mailbox SELinux read-only receipts", PrimaryMailboxSelinuxClient.SelfTest),
+            ("Primary cloud mailbox preparation receipts", PrimaryCloudMailboxReceipt.SelfTest),
             ("Primary TPM Broker read-only inventory receipts", PrimaryTpmBrokerStatusClient.SelfTest),
             ("Primary TPM Broker guided recovery path and no-write gating", PrimaryTpmBrokerWizardPlan.SelfTest),
             ("Primary TPM Broker managed command receipt contract", PrimaryTpmBrokerManagedClient.SelfTest),

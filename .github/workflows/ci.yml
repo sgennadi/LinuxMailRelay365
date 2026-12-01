@@ -634,6 +634,7 @@ jobs:
           ./windows/Inspect-LinuxMailRelay365MessageTrace.ps1 -SelfTest
           ./windows/Inspect-LinuxMailRelay365Objects.ps1 -SelfTest
           ./windows/Manage-LinuxMailRelay365MailboxScope.ps1 -SelfTest
+          ./windows/Manage-LinuxMailRelay365PrimaryMailbox.ps1 -SelfTest
           ./windows/Manage-LinuxMailRelay365Object.ps1 -SelfTest
           ./windows/Manage-LinuxMailRelay365EntraCertificate.ps1 -SelfTest
           ./scripts/Test-LinuxMailRelay365SignedRelease.ps1 -SelfTest

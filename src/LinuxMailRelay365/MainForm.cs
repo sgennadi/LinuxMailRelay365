@@ -2977,6 +2977,8 @@ internal sealed partial class MainForm : Form
                     break;
                 }
                 AddField(page, T("Общий почтовый ящик отправителя", "Shared sender mailbox", "תיבת שולח משותפת"), mailbox);
+                AddAction(page, T("Выбрать или создать Shared Mailbox...", "Select or create Shared Mailbox...", "בחירה או יצירת תיבה משותפת"),
+                    OpenPrimaryMailboxCloudWizardAsync, false, "cloud", "primary-cloud-mailbox");
                 AddField(page, T("Имя приложения Entra (можно изменить)", "Entra application display name", "שם האפליקציה"), applicationName);
                     break;
                 }
@@ -2992,6 +2994,8 @@ internal sealed partial class MainForm : Form
                 {
                 AddAction(page, T("2. Настроить Entra и Exchange Online", "2. Configure Entra and Exchange Online", "2. הגדרת Entra ו-Exchange"), SetupM365Async, false, "cloud", "entra");
                 AddAction(page, T("3. Проверить готовность Microsoft 365", "3. Verify Microsoft 365 state", "3. בדיקת מצב Microsoft 365"), VerifyM365Async, false, "check", "entra");
+                AddAction(page, T("Проверить ящик и разрешения в Exchange...", "Verify mailbox and live Exchange permissions...", "בדיקת תיבה והרשאות Exchange"),
+                    OpenPrimaryMailboxCloudWizardAsync, false, "check", "primary-cloud-mailbox");
                 AddLine(page, UiTheme.Text(T(
                     "Сначала C# / Microsoft Graph: создание App Registration и добавление только публичного сертификата. Затем Exchange Online PowerShell: отдельный Device Code и ограниченный SMTP.SendAsApp. Административное согласие и проверка Tenant обязательны.",
                     "C# / Microsoft Graph first: create an App Registration or append only a public certificate. Then Exchange Online PowerShell: separate Device Code + scoped SMTP.SendAsApp. Admin consent and exact tenant checks are required.",
