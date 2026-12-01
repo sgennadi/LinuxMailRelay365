@@ -687,6 +687,7 @@ if test "${LMR365_KVM_PRIMARY_MAILBOX_ACCEPTANCE:-false}" = "true"; then
     for expected in \
         'LMR365_PRIMARY_VM_FIXTURE_POLICY=exact_context_baseline' \
         'LMR365_PRIMARY_VM_REVIEW=native_policy_and_postconf' \
+        'LMR365_PRIMARY_VM_ENFORCING_REVIEW=native_runtime_synthetic_auth' \
         'LMR365_PRIMARY_VM_APPLY=verified_native_labels' \
         'LMR365_PRIMARY_VM_BACKUP=verified_native_private_labels' \
         'LMR365_PRIMARY_VM_RESTORE=exact_bytes_metadata_and_native' \
