@@ -216,5 +216,25 @@ class NativeBrokerInstallContractTests(unittest.TestCase):
         self.assertNotIn("setenforce", third)
 
 
+    def test_integrated_readiness_requires_mailbox_and_tpm_on_same_commit(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        workflow = (ROOT / ".github/workflows/rocky-enforcing-vm.yml").read_text()
+        branch = "feature/primary-postfix-m365-test-readiness"
+        caller = ci.split("  primary-mailbox-test-readiness-vm:", 1)[1].split(
+            "\n  primary-tpm-broker-interrupted-recovery-vm:", 1)[0]
+        self.assertIn("github.ref == 'refs/heads/" + branch + "'", caller)
+        self.assertIn("github.event.pull_request.head.ref == '" + branch + "'", caller)
+        self.assertIn("uses: ./.github/workflows/rocky-enforcing-vm.yml", caller)
+        self.assertIn("primary-mailbox-acceptance: true", caller)
+        self.assertIn("interrupted-tpm-recovery-acceptance: true", caller)
+        self.assertNotIn("continue-on-error", caller)
+        self.assertIn("LMR365_KVM_PRIMARY_MAILBOX_ACCEPTANCE: ${{ inputs.primary-mailbox-acceptance ||", workflow)
+        reboot = workflow.split("  kvm-native-tpm-broker-reboot:", 1)[1].split(
+            "\n  kvm-native-tpm-broker-managed-install:", 1)[0]
+        self.assertIn("|| inputs.interrupted-tpm-recovery-acceptance", reboot)
+        self.assertIn("LMR365_KVM_TPM_BROKER_INTERRUPTED_RECOVERY_ACCEPTANCE: ${{ inputs.interrupted-tpm-recovery-acceptance }}", reboot)
+        self.assertNotIn("continue-on-error", reboot)
+
+
 if __name__ == "__main__":
     unittest.main()

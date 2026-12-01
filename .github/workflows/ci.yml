@@ -1772,6 +1772,8 @@ jobs:
     uses: ./.github/workflows/rocky-enforcing-vm.yml
     with:
       primary-mailbox-acceptance: true
+      # Preserve full TPM interruption/reboot/resume acceptance on the integrated candidate.
+      interrupted-tpm-recovery-acceptance: true
 
   primary-tpm-broker-interrupted-recovery-vm:
     name: Same-commit Rocky Enforcing TPM interrupted recovery gate
