@@ -31,6 +31,8 @@ internal sealed partial class MainForm
         string script=Path.Combine(work,"Manage-LinuxMailRelay365PrimaryMailbox.ps1"),report=Path.Combine(work,"result.json");
         try
         {
+            await ExchangePowerShell.EnsureAvailableAsync();
+            if(PrimaryCloudTenant()!=selected)throw new InvalidOperationException("Tenant changed.");
             await File.WriteAllTextAsync(script,EmbeddedAssets.PrimaryCloudMailboxManager,new UTF8Encoding(false));
             if(PrimaryCloudTenant()!=selected) throw new InvalidOperationException("Tenant changed.");
             var psi=new ProcessStartInfo("pwsh.exe"){UseShellExecute=true,WorkingDirectory=work};
@@ -40,7 +42,7 @@ internal sealed partial class MainForm
             if(approved is not null)
                 foreach(string arg in new[]{"-ExpectedSha256",approved.PlanSha,"-TypedConfirmation",
                     phase=="Create"?"CREATE_REVIEWED_SHARED_MAILBOX":"ENABLE_REVIEWED_MAILBOX_SMTP"}) psi.ArgumentList.Add(arg);
-            using var process=Process.Start(psi)??throw new IOException("Could not start PowerShell 7.");
+            using var process=ExchangePowerShell.Start(psi);
             using var timeout=new CancellationTokenSource(TimeSpan.FromMinutes(12));
             try { await process.WaitForExitAsync(timeout.Token); }
             catch(OperationCanceledException)

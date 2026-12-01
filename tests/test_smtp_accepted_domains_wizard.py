@@ -20,7 +20,7 @@ class AcceptedDomainWizardTests(unittest.TestCase):
         self.assertIn("Read / select Accepted Domain",wizard)
 
     def test_exchange_launch_preflight(self):
-        for file in ("MainForm.cs","MainForm.CloudObjects.cs"):
+        for file in ("MainForm.cs","MainForm.CloudObjects.cs","MainForm.PrimaryCloudMailbox.cs","MainForm.CloudConnectorChanges.cs"):
             source=(CS/file).read_text()
             self.assertIn("ExchangePowerShell.EnsureAvailableAsync()",source)
             self.assertIn("ExchangePowerShell.Start(psi)",source)
@@ -28,5 +28,15 @@ class AcceptedDomainWizardTests(unittest.TestCase):
         self.assertIn("NativeErrorCode",helper)
         self.assertIn("ExchangeOnlineManagement",helper)
         self.assertNotIn("ExecutionPolicy Bypass",helper)
+
+    def test_new_wizard_requires_full_native_and_package_acceptance(self):
+        ci=(ROOT/".github/workflows/ci.yml").read_text()
+        for start,end in (("  rc14-native-transaction-fast:","  ubuntu-postfix-smoke:"),
+                          ("  primary-mailbox-test-readiness-vm:","  verified-lab-artifact:"),
+                          ("  verified-lab-artifact:","  primary-tpm-broker-interrupted-recovery-vm:")):
+            section=ci.split(start,1)[1].split(end,1)[0]
+            self.assertIn("refs/heads/feature/primary-mailbox-cloud-wizard",section)
+        self.assertIn("test_smtp_accepted_domains_wizard.py",ci)
+        self.assertIn("test_smtp_acme_identity_discovery.py",ci)
 
 if __name__=="__main__":unittest.main()

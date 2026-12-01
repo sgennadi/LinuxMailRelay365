@@ -61,6 +61,8 @@ internal sealed partial class MainForm
         string newName, string phase, string? expectedSha = null,
         ConnectorSettingsEdit? edit = null, string? backupPath = null)
     {
+        await ExchangePowerShell.EnsureAvailableAsync();
+        CheckCloudTenant(tenantId);
         string script = Path.Combine(dataDirectory, "Manage-LinuxMailRelay365Object.ps1");
         string report = Path.Combine(dataDirectory,
             "connector-action-" + Guid.NewGuid().ToString("N") + ".txt");
@@ -116,8 +118,7 @@ internal sealed partial class MainForm
         }
         try
         {
-            using var process = Process.Start(psi) ??
-                throw new IOException("Cannot start PowerShell 7.");
+            using var process = ExchangePowerShell.Start(psi);
             await process.WaitForExitAsync();
             if (process.ExitCode != 0)
                 throw new InvalidOperationException(

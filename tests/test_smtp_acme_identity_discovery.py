@@ -29,6 +29,11 @@ class IdentityTests(unittest.TestCase):
         src=ROOT/"src/LinuxMailRelay365"
         plan=(src/"SmtpAcmePlanDialog.cs").read_text()
         self.assertIn("Shown+=async",plan)
+        shown=plan.split("Shown+=async",1)[1].split("FormClosed",1)[0]
+        self.assertIn("await DiscoverNamesAsync()",shown)
+        self.assertIn("NamesReady())await DiscoverProviderAsync()",shown)
+        self.assertIn("SetReadBusy(true)",plan)
+        self.assertIn("SetReadBusy(false)",plan)
         self.assertIn("Discover names from Linux",plan)
         self.assertIn("Candidate only, never a verified Exchange domain",plan)
         self.assertIn("SmtpAcmeIdentityCandidates.Within",plan)

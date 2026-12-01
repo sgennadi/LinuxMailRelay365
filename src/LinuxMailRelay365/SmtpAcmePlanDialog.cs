@@ -36,6 +36,15 @@ internal sealed class SmtpAcmePlanDialog : Form
         var linuxNames=new ComboBox {Dock=DockStyle.Top,DropDownStyle=ComboBoxStyle.DropDownList};
         var findNames=new Button {Text="Discover names from Linux",AutoSize=true,Enabled=discoverNames is not null};
         var readDomains=new Button {Text="Read / select Accepted Domain",AutoSize=true,Enabled=chooseDomain is not null};
+        void SetReadBusy(bool value)
+        {
+            busy=value;
+            run.Enabled=discover.Enabled=close.Enabled=accepted.Enabled=name.Enabled=provider.Enabled=linuxNames.Enabled=!value;
+            findNames.Enabled=!value&&discoverNames is not null;
+            readDomains.Enabled=!value&&chooseDomain is not null;
+            choose.Enabled=!value&&recommended is not null;
+        }
+        bool NamesReady()=>SmtpAcmeIdentityCandidates.Within(name.Text.Trim().ToLowerInvariant(),accepted.Text.Trim().ToLowerInvariant());
         void InvalidateReport()
         {
             recommended = null;
@@ -67,8 +76,7 @@ internal sealed class SmtpAcmePlanDialog : Form
         async Task DiscoverNamesAsync()
         {
             if(busy||discoverNames is null)return;
-            InvalidateReport();busy=true;
-            run.Enabled=discover.Enabled=close.Enabled=accepted.Enabled=name.Enabled=provider.Enabled=findNames.Enabled=readDomains.Enabled=linuxNames.Enabled=false;
+            InvalidateReport();SetReadBusy(true);
             result.Text="Reading hostname, Postfix names and public certificate SANs from Linux...";
             try{
                 var candidates=SmtpAcmeIdentityCandidates.Parse(await discoverNames());
@@ -82,21 +90,28 @@ internal sealed class SmtpAcmePlanDialog : Form
                 result.Text="Linux observations (not Exchange authorization):\r\n"+string.Join("\r\n",candidates.Select(x=>x.ToString()))+
                     "\r\nSelect a candidate or enter a certificate name. Read Accepted Domains separately. Existing inputs are preserved. No private keys returned.";
             }catch(Exception ex){result.Text="Linux identity discovery unavailable: "+ExchangePowerShell.Guidance(ex);}
-            finally{busy=false;if(!IsDisposed){run.Enabled=discover.Enabled=close.Enabled=accepted.Enabled=name.Enabled=provider.Enabled=linuxNames.Enabled=true;findNames.Enabled=discoverNames is not null;readDomains.Enabled=chooseDomain is not null;}}
+            finally{if(!IsDisposed)SetReadBusy(false);}
         }
-        findNames.Click+=async(_,_)=>await DiscoverNamesAsync();
+        findNames.Click+=async(_,_)=>{
+            await DiscoverNamesAsync();
+            if(!IsDisposed&&NamesReady())await DiscoverProviderAsync();
+        };
         readDomains.Click+=async(_,_)=>{
             if(busy||chooseDomain is null)return;
-            InvalidateReport();busy=true;
-            run.Enabled=discover.Enabled=close.Enabled=accepted.Enabled=name.Enabled=provider.Enabled=findNames.Enabled=readDomains.Enabled=linuxNames.Enabled=false;
-            try{string? selected=await chooseDomain(this);if(selected is not null){accepted.Text=selected;SuggestName();
+            InvalidateReport();SetReadBusy(true);
+            bool selectedDomain=false;
+            try{string? selected=await chooseDomain(this);if(selected is not null){selectedDomain=true;accepted.Text=selected;SuggestName();
                 result.Text="Selected domain: "+selected+". Detect DNS provider next. Exchange certificate identity still requires exact verification.";
             }}catch(Exception ex){result.Text=ExchangePowerShell.Guidance(ex);}
-            finally{busy=false;if(!IsDisposed){run.Enabled=discover.Enabled=close.Enabled=accepted.Enabled=name.Enabled=provider.Enabled=linuxNames.Enabled=true;findNames.Enabled=discoverNames is not null;readDomains.Enabled=chooseDomain is not null;}}
+            finally{if(!IsDisposed)SetReadBusy(false);}
+            if(selectedDomain&&!IsDisposed&&NamesReady())await DiscoverProviderAsync();
         };
-        Shown+=async(_,_)=>{if(discoverNames is not null)await DiscoverNamesAsync();};
+        Shown+=async(_,_)=>{
+            if(discoverNames is not null)await DiscoverNamesAsync();
+            if(!IsDisposed&&NamesReady())await DiscoverProviderAsync();
+        };
         FormClosed+=(_,_)=>SessionCertificateName=name.Text.Trim().ToLowerInvariant();
-        discover.Click += async (_, _) =>
+        async Task DiscoverProviderAsync()
         {
             if (busy) return;
             InvalidateReport();
@@ -107,8 +122,7 @@ internal sealed class SmtpAcmePlanDialog : Form
                 result.Text = "Enter the accepted domain and certificate DNS name first.";
                 return;
             }
-            busy = true;
-            run.Enabled = discover.Enabled = close.Enabled = accepted.Enabled = name.Enabled = provider.Enabled = false;
+            SetReadBusy(true);
             result.Text = "Discovering public DNS delegation and registered Certbot authenticators from Linux...";
             try
             {
@@ -182,10 +196,10 @@ internal sealed class SmtpAcmePlanDialog : Form
             }
             finally
             {
-                busy = false;
-                if (!IsDisposed) run.Enabled = discover.Enabled = close.Enabled = accepted.Enabled = name.Enabled = provider.Enabled = true;
+                if(!IsDisposed)SetReadBusy(false);
             }
-        };
+        }
+        discover.Click += async (_, _) => await DiscoverProviderAsync();
         run.Click += async (_, _) =>
         {
             if (busy) return;
@@ -198,8 +212,7 @@ internal sealed class SmtpAcmePlanDialog : Form
                 return;
             }
             InvalidateReport();
-            busy = true;
-            run.Enabled = discover.Enabled = close.Enabled = accepted.Enabled = name.Enabled = provider.Enabled = false;
+            SetReadBusy(true);
             result.Text = "Inspecting Linux resolver and local tools...";
             try
             {
@@ -238,8 +251,7 @@ internal sealed class SmtpAcmePlanDialog : Form
             }
             finally
             {
-                busy = false;
-                if (!IsDisposed) run.Enabled = discover.Enabled = close.Enabled = accepted.Enabled = name.Enabled = provider.Enabled = true;
+                if(!IsDisposed)SetReadBusy(false);
             }
         };
         layout.Controls.Add(new Label { Text = "Exchange accepted domain (candidate, not verified)", AutoSize = true }, 0, 0);
@@ -255,13 +267,12 @@ internal sealed class SmtpAcmePlanDialog : Form
         layout.Controls.Add(identityActions,0,8);
         layout.Controls.Add(new Label{Text="Let's Encrypt no longer issues Client Authentication EKU. New production issuance is blocked for this SMTP workflow.",AutoSize=true,ForeColor=Color.DarkOrange,MaximumSize=new Size(620,0)},0,9);
         var actions = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true };
-        var review = new Button { Text = "Review certificate issuance", AutoSize = true };
+        var review = new Button { Text = "DNS staging / inspect retained certificate", AutoSize = true };
         review.Click += (_, _) =>
         {
             if (busy) return;
             string selected = provider.SelectedItem?.ToString() ?? "";
-            if (selected == "manual" || Uri.CheckHostName(accepted.Text.Trim()) != UriHostNameType.Dns ||
-                Uri.CheckHostName(name.Text.Trim()) != UriHostNameType.Dns)
+            if (selected == "manual" || !NamesReady())
             {
                 result.Text = "Select an automatic DNS plugin and enter valid DNS names first. Manual planning remains available.";
                 return;
