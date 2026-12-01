@@ -45,6 +45,22 @@ class UpdaterPreview25Contracts(unittest.TestCase):
         self.assertIn("equal_version_file_replacement_rehearsal_only", smoke)
         self.assertIn("REAL_GUI_AND_HELPER_ACCEPTANCE=NOT_TESTED", smoke)
 
+    def test_rehearsal_has_one_complete_transaction_and_hash_validation(self):
+        smoke = (ROOT / "scripts/Test-LinuxMailRelay365PreviewUpgrade.ps1").read_text(encoding="utf-8")
+        for marker in (
+            "    Assert ($asset.digest -cmatch '^sha256:[a-f0-9]{64}$') 'Missing source-reported SHA256.'",
+            "gh release download $SourceTag",
+            "PUBLISHED_PREVIEW_TO_CANDIDATE_DISPOSABLE_REPLACEMENT=PASS",
+            "CANDIDATE_TO_PUBLISHED_PREVIEW_DISPOSABLE_ROLLBACK=PASS",
+            "REAL_GUI_AND_HELPER_ACCEPTANCE=NOT_TESTED",
+            "Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue",
+        ):
+            self.assertEqual(smoke.count(marker), 1, marker)
+        self.assertIn("[System.Management.Automation.Language.Parser]::ParseFile", WORKFLOW)
+        self.assertIn("$parseError.Extent.StartLineNumber", WORKFLOW)
+        self.assertLess(WORKFLOW.index("Parse disposable updater rehearsal before build"),
+                        WORKFLOW.index("Build portable single EXE x64"))
+
     def test_pinned_rc20_to_rc21_transition(self):
         smoke = (ROOT / "scripts/Test-LinuxMailRelay365PreviewUpgrade.ps1").read_text(encoding="utf-8")
         rc20 = smoke.split("if ($SourceTag -ceq 'v0.1.1-rc.20') {", 1)[1].split("    }", 1)[0]

@@ -644,7 +644,13 @@ jobs:
           $errors = $null
           $file = (Resolve-Path ./scripts/Test-LinuxMailRelay365PreviewUpgrade.ps1).Path
           $null = [System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$errors)
-          if (@($errors).Count -ne 0) { throw 'Updater rehearsal has PowerShell parser errors.' }
+          if ($null -ne $errors -and $errors.Length -gt 0) {
+              foreach ($parseError in $errors) {
+                  Write-Host ("Updater parser error at line {0}, column {1}: {2}" -f
+                      $parseError.Extent.StartLineNumber, $parseError.Extent.StartColumnNumber, $parseError.Message)
+              }
+              throw 'Updater rehearsal has PowerShell parser errors.'
+          }
           Write-Output 'UPDATER_REHEARSAL_POWERSHELL_PARSE=PASS'
       - name: Build portable single EXE x64
         shell: pwsh
