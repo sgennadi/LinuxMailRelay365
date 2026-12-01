@@ -2,7 +2,7 @@
 # Exchange-only mailbox preparation. Never changes tenant-wide policy or Entra grants.
 [CmdletBinding()]
 param(
-    [ValidateSet('Inspect','Create','EnableSmtp','Search')][string]$Phase='Inspect',
+    [ValidateSet('Inspect','Create','CreateAndEnableSmtp','EnableSmtp','Search')][string]$Phase='Inspect',
     [guid]$TenantId=[guid]::Empty,
     [string]$Mailbox='',
     [string]$SearchPrefix='',
@@ -141,11 +141,25 @@ function SearchMailboxes {
 }
 function Approve($plan) {
     Require ($ExpectedSha256 -cmatch '^[a-f0-9]{64}$' -and (HashPlan $plan) -ceq $ExpectedSha256) 'mailbox_review_changed'
-    if ($Phase -ceq 'Create') {
-        Require ($TypedConfirmation -ceq 'CREATE_REVIEWED_SHARED_MAILBOX' -and $plan.status -ceq 'missing' -and $plan.createAllowed) 'create_not_authorized'
+    if ($Phase -cin @('Create','CreateAndEnableSmtp')) {
+        $expected=if ($Phase -ceq 'CreateAndEnableSmtp') {'CREATE_AND_PREPARE_REVIEWED_SHARED_MAILBOX'} else {'CREATE_REVIEWED_SHARED_MAILBOX'}
+        Require ($TypedConfirmation -ceq $expected -and $plan.status -ceq 'missing' -and $plan.createAllowed) 'create_not_authorized'
     } elseif ($Phase -ceq 'EnableSmtp') {
         Require ($TypedConfirmation -ceq 'ENABLE_REVIEWED_MAILBOX_SMTP' -and $plan.status -ceq 'existing' -and $plan.effectivePolicy -ceq 'disabled') 'smtp_change_not_authorized'
     } else { throw 'unexpected_write_phase' }
+}
+function ReadCreatedMailbox([string]$createdId) {
+    # Bounded read-only replication checks. Never repeat New-Mailbox or Set-CASMailbox.
+    for($i=0;$i -lt 4;$i++){
+        $after=ReadPlan
+        if($after.status -ceq 'existing'){
+            Require ($after.kind -ceq 'SharedMailbox' -and $after.mailboxGuid -ceq $createdId) 'created_mailbox_identity_mismatch'
+            return $after
+        }
+        Require ($after.status -ceq 'missing') 'created_mailbox_conflict_reinspect'
+        if($i -lt 3){Start-Sleep -Seconds 3}
+    }
+    throw 'creation_unverified_reinspect_do_not_retry'
 }
 if ($SelfTest) {
     Require (ValidAddress 'relay@example.org') 'valid_address_refused'
@@ -161,6 +175,12 @@ if ($SelfTest) {
     Require ((Policy ([pscustomobject]@{SmtpClientAuthenticationDisabled=$true}) $true) -ceq 'disabled') 'disabled_failed'
     $plan=[ordered]@{status='missing';createAllowed=$true;effectivePolicy='not_checked'}
     $Phase='Create'; $ExpectedSha256=HashPlan $plan; $TypedConfirmation='CREATE_REVIEWED_SHARED_MAILBOX'
+    Approve $plan
+    $Phase='CreateAndEnableSmtp'
+    $refused=$false
+    try { Approve $plan } catch { $refused=$true }
+    Require $refused 'ordinary_create_approval_used_for_combined_action'
+    $TypedConfirmation='CREATE_AND_PREPARE_REVIEWED_SHARED_MAILBOX'
     Approve $plan
     $plan.createAllowed=$false
     $refused=$false
@@ -178,6 +198,7 @@ if ($Phase -ceq 'Search') {
 }
 Require ($DisplayName.Length -ge 1 -and $DisplayName.Length -le 80 -and $DisplayName -notmatch '[\x00-\x1f\x7f]' -and -not $DisplayName.StartsWith('-')) 'invalid_display_name'
 Require (($ClientId -eq [guid]::Empty) -eq ($EnterpriseObjectId -eq [guid]::Empty)) 'exact_application_pair_required'
+Require ($Phase -cin @('Inspect','Search') -or $ClientId -eq [guid]::Empty) 'write_requires_unscoped_mailbox_review'
 Require ($Nonce -cmatch '^[a-f0-9]{64}$' -and [IO.Path]::IsPathFullyQualified($ResultPath) -and -not (Test-Path -LiteralPath $ResultPath)) 'invalid_receipt_target'
 Require ($Phase -cne 'Inspect' -or (-not $ExpectedSha256 -and -not $TypedConfirmation)) 'unexpected_inspection_approval'
 Require ([bool](Get-Module -ListAvailable -Name ExchangeOnlineManagement)) 'exchange_online_management_module_required'
@@ -194,12 +215,26 @@ try {
     if ($Phase -cne 'Inspect') {
         Approve $plan
         AssertTenant
-        if ($Phase -ceq 'Create') {
+        if ($Phase -cin @('Create','CreateAndEnableSmtp')) {
             $alias=$Mailbox.Split('@')[0]
             # No password, license, delegation or tenant-wide policy changes.
-            New-Mailbox -Shared -Name $alias -Alias $alias -DisplayName $DisplayName -PrimarySmtpAddress $Mailbox -ErrorAction Stop | Out-Null
-            $after=ReadPlan
-            Require ($after.status -ceq 'existing' -and $after.kind -ceq 'SharedMailbox') 'creation_unverified_reinspect_do_not_retry'
+            $created=@(New-Mailbox -Shared -Name $alias -Alias $alias -DisplayName $DisplayName -PrimarySmtpAddress $Mailbox -ErrorAction Stop)
+            Require ($created.Count -eq 1) 'creation_receipt_unverified_reinspect'
+            $createdId=GuidText $created[0].Guid
+            Require (([string]$created[0].PrimarySmtpAddress).ToLowerInvariant() -ceq $Mailbox -and
+                [string]$created[0].RecipientTypeDetails -ceq 'SharedMailbox') 'creation_receipt_mismatch_reinspect'
+            $after=ReadCreatedMailbox $createdId
+            if ($Phase -ceq 'CreateAndEnableSmtp' -and $after.effectivePolicy -ceq 'disabled') {
+                AssertTenant
+                $fresh=ReadPlan
+                Require ($fresh.status -ceq 'existing' -and $fresh.mailboxGuid -ceq $createdId -and
+                    $fresh.kind -ceq 'SharedMailbox' -and (HashPlan $fresh) -ceq (HashPlan $after)) 'new_mailbox_policy_changed_reinspect'
+                Set-CASMailbox -Identity $createdId -SmtpClientAuthenticationDisabled $false -ErrorAction Stop | Out-Null
+                $after=ReadCreatedMailbox $createdId
+            }
+            if ($Phase -ceq 'CreateAndEnableSmtp') {
+                Require ($after.effectivePolicy -ceq 'enabled') 'new_mailbox_smtp_unverified_reinspect'
+            }
         } else {
             Set-CASMailbox -Identity $plan.mailboxGuid -SmtpClientAuthenticationDisabled $false -ErrorAction Stop | Out-Null
             $after=ReadPlan

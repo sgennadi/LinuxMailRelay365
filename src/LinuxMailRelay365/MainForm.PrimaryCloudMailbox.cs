@@ -31,7 +31,8 @@ internal sealed partial class MainForm
         var args=new List<string>{"-Phase",phase,"-Mailbox",address,"-DisplayName",name,
             "-ClientId",client.ToString("D"),"-EnterpriseObjectId",enterprise.ToString("D")};
         if(approved is not null)args.AddRange(["-ExpectedSha256",approved.PlanSha,"-TypedConfirmation",
-            phase=="Create"?"CREATE_REVIEWED_SHARED_MAILBOX":"ENABLE_REVIEWED_MAILBOX_SMTP"]);
+            phase switch {"Create"=>"CREATE_REVIEWED_SHARED_MAILBOX", "CreateAndEnableSmtp"=>"CREATE_AND_PREPARE_REVIEWED_SHARED_MAILBOX",
+                "EnableSmtp"=>"ENABLE_REVIEWED_MAILBOX_SMTP",_=>throw new ArgumentException("Unknown mailbox write phase.")}]);
         string raw=await ReadPrimaryCloudExchangeAsync(selected,nonce,args);
         return PrimaryCloudMailboxReceipt.Parse(raw,selected,address,name,nonce,phase,client,enterprise,approved);
     }
@@ -83,10 +84,14 @@ internal sealed partial class MainForm
         panel.RowStyles.Add(new RowStyle(SizeType.Percent,100));
         panel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         var intro=new TextBox {Dock=DockStyle.Top,ReadOnly=true,Multiline=true,Height=66,ScrollBars=ScrollBars.Vertical,
-            Text="Tenant: "+selected+"\r\nEnter an existing primary SMTP address or a new Shared Mailbox address. Inspect first. No password or license is assigned. Each Exchange action signs in separately."};
+            Text="Tenant: "+selected+"\r\nEnter an existing primary SMTP address or a new Shared Mailbox address. Inspect first. No password or license is assigned. An existing address is inspected automatically. Creation and optional mailbox-only SMTP preparation can share one confirmed Exchange operation."};
         var fields=new TableLayoutPanel {Dock=DockStyle.Top,AutoSize=true,ColumnCount=2,RowCount=2};
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
-        var address=new TextBox {Dock=DockStyle.Fill,MaxLength=254,Text=mailbox.Text.Trim().ToLowerInvariant()};
+        string initialAddress=mailbox.Text.Trim().ToLowerInvariant();
+        string domainCandidate=acceptedDomain.Text.Trim().ToLowerInvariant();
+        if(initialAddress.Length==0 && acceptedDomainApproved.Checked && ValidAcceptedDomain(domainCandidate) &&
+            PrimaryCloudMailboxReceipt.ValidAddress("linux-relay@"+domainCandidate)) initialAddress="linux-relay@"+domainCandidate;
+        var address=new TextBox {Dock=DockStyle.Fill,MaxLength=254,Text=initialAddress};
         var name=new TextBox {Dock=DockStyle.Fill,MaxLength=80,Text="Linux Mail Relay"};
         fields.Controls.Add(new Label{Text="Primary SMTP address",AutoSize=true,Anchor=AnchorStyles.Left},0,0);fields.Controls.Add(address,1,0);
         fields.Controls.Add(new Label{Text="New mailbox display name",AutoSize=true,Anchor=AnchorStyles.Left},0,1);fields.Controls.Add(name,1,1);
@@ -94,9 +99,10 @@ internal sealed partial class MainForm
         var browse=new Button{Text="Search existing mailboxes...",AutoSize=true};
         var inspect=new Button{Text="Inspect exact address",AutoSize=true};
         var create=new Button{Text="Create Shared Mailbox",AutoSize=true};
+        var prepareSmtp=new CheckBox{Text="Prepare SMTP AUTH when creating",AutoSize=true,Checked=true};
         var enable=new Button{Text="Enable SMTP AUTH (this mailbox)",AutoSize=true};
         var verify=new Button{Text="Verify application permissions",AutoSize=true};
-        actions.Controls.AddRange([browse,inspect,create,enable,verify]);
+        actions.Controls.AddRange([browse,inspect,create,prepareSmtp,enable,verify]);
         var status=new Label{Text="Inspect the exact address first.",AutoSize=true,ForeColor=Color.DarkOrange};
         var report=new TextBox{Dock=DockStyle.Fill,ReadOnly=true,Multiline=true,ScrollBars=ScrollBars.Vertical};
         var bottom=new FlowLayoutPanel{Dock=DockStyle.Top,AutoSize=true,WrapContents=true};
@@ -115,12 +121,15 @@ internal sealed partial class MainForm
             bool reviewWrite=receipt?.CanReviewWrite==true;
             browse.Enabled=!running;
             inspect.Enabled=!running&&valid;create.Enabled=!running&&reviewWrite&&receipt?.CreateAllowed==true;
+            prepareSmtp.Enabled=create.Enabled;
+            create.Text=prepareSmtp.Checked?"Create + prepare SMTP":"Create Shared Mailbox";
             enable.Enabled=!running&&existing&&reviewWrite&&receipt?.EffectivePolicy=="disabled";
             verify.Enabled=!running&&existing&&Guid.TryParse(existingAppId.Text.Trim(),out var app)&&app!=Guid.Empty;
             use.Enabled=!running&&existing;close.Enabled=!running;address.Enabled=name.Enabled=!running;
         }
         void Invalidate(){receipt=null;status.Text="Inspect the exact address first.";status.ForeColor=Color.DarkOrange;report.Clear();Refresh();}
         address.TextChanged+=(_,_)=>{searched=null;Invalidate();};name.TextChanged+=(_,_)=>Invalidate();
+        prepareSmtp.CheckedChanged+=(_,_)=>Refresh();
         dialog.FormClosing+=(_,e)=>{if(running)e.Cancel=true;};
         void ShowReceipt(PrimaryCloudMailboxReceipt r)
         {
@@ -141,7 +150,10 @@ internal sealed partial class MainForm
             if(phase!="Inspect")
             {
                 if(approved is null||!approved.CanReviewWrite)return;
-                string operation=phase=="Create"?"Create a new Shared Mailbox":"Enable SMTP AUTH for this mailbox only";
+                string operation=phase switch {
+                    "Create"=>"Create a new Shared Mailbox",
+                    "CreateAndEnableSmtp"=>"Create a new Shared Mailbox and enable SMTP AUTH on that new mailbox only if needed",
+                    _=>"Enable SMTP AUTH for this mailbox only"};
                 if(MessageBox.Show(dialog,operation+"?\r\nTenant: "+selected+"\r\nAddress: "+target+
                     "\r\nNo automatic retry or rollback. If interrupted, inspect again.","Approve Exchange change",
                     MessageBoxButtons.YesNo,MessageBoxIcon.Warning,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)return;
@@ -230,12 +242,16 @@ internal sealed partial class MainForm
                 await Run("Inspect");
             }
         };
-        inspect.Click+=async(_,_)=>await Run("Inspect");create.Click+=async(_,_)=>await Run("Create");
+        inspect.Click+=async(_,_)=>await Run("Inspect");create.Click+=async(_,_)=>await Run(prepareSmtp.Checked?"CreateAndEnableSmtp":"Create");
         enable.Click+=async(_,_)=>await Run("EnableSmtp");verify.Click+=async(_,_)=>await Run("Inspect",true);
         use.Click+=(_,_)=>{
             if(!running&&receipt?.CanUseMailbox==true&&receipt.Address==Mail()&&PrimaryCloudTenant()==selected){
                 mailbox.Text=receipt.Address;dialog.DialogResult=DialogResult.OK;
             }
+        };
+        dialog.Shown+=async(_,_)=>{
+            if(!running && PrimaryCloudMailboxReceipt.ValidAddress(Mail()) && PrimaryCloudMailboxReceipt.ValidName(Name()))
+                await Run("Inspect");
         };
         Refresh();dialog.ShowDialog(this);
         return Task.CompletedTask;

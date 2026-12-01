@@ -52,6 +52,7 @@ internal sealed class SmtpPublicIpConnectorDialog : Form
         var status = new Label { AutoSize = true, Text = "Choose a diagnostic or a separate Exchange review." };
         var report = new TextBox { Dock = DockStyle.Fill, Multiline = true, ReadOnly = true, ScrollBars = ScrollBars.Both,
             WordWrap = false, MinimumSize = new Size(0, 120) };
+        var autoButton = new Button { Text = "Auto detect / check all", AutoSize = true };
         var observeButton = new Button { Text = "Observe public IPv4", AutoSize = true };
         var discoverButton = new Button { Text = "Discover MX", AutoSize = true };
         var tlsButton = new Button { Text = "Test SMTP 25 / STARTTLS", AutoSize = true };
@@ -60,11 +61,11 @@ internal sealed class SmtpPublicIpConnectorDialog : Form
         var use = new Button { Text = "Use IP and MX in route", AutoSize = true };
         var close = new Button { Text = "Cancel / close", AutoSize = true, DialogResult = DialogResult.Cancel };
         var actions = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = true };
-        actions.Controls.AddRange([observeButton, discoverButton, tlsButton, inspectButton, createButton, use, close]);
+        actions.Controls.AddRange([autoButton, observeButton, discoverButton, tlsButton, inspectButton, createButton, use, close]);
         bool busy = false;
         void Update()
         {
-            ip.Enabled = mxField.Enabled = observeButton.Enabled = discoverButton.Enabled = close.Enabled = !busy;
+            ip.Enabled = mxField.Enabled = autoButton.Enabled = observeButton.Enabled = discoverButton.Enabled = close.Enabled = !busy;
             tlsButton.Enabled = !busy && ValidMx(mxField.Text.Trim().ToLowerInvariant());
             inspectButton.Enabled = !busy && IsPublicIpv4(ip.Text.Trim());
             createButton.Enabled = inspectButton.Enabled && acceptedDomainVerified;
@@ -92,15 +93,13 @@ internal sealed class SmtpPublicIpConnectorDialog : Form
             foreach (string flag in flags)
                 if (root.GetProperty(flag).GetBoolean()) throw new InvalidDataException("Unexpected diagnostic claim.");
         }
-        observeButton.Click += async (_, _) =>
-        {
-            if (busy || MessageBox.Show(this,
+        bool ApproveExternalIpObservation() => !busy && MessageBox.Show(this,
                 "Make two direct HTTPS requests from Linux to api.ipify.org and checkip.amazonaws.com? " +
                 "These services will observe the server's HTTPS public IP. No mail is sent.",
                 "Confirm external IP observation", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
-                MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
-            await RunAsync("Observing HTTPS egress...", async () =>
-            {
+                MessageBoxDefaultButton.Button2) == DialogResult.Yes;
+        async Task ObserveIpCoreAsync()
+        {
                 using var doc = JsonDocument.Parse(await observe());
                 var root = doc.RootElement;
                 if (root.GetProperty("version").GetInt32() != 1) throw new InvalidDataException();
@@ -133,9 +132,12 @@ internal sealed class SmtpPublicIpConnectorDialog : Form
                 status.ForeColor = agree && ip.Text.Trim() == suggestion ? Color.SeaGreen : Color.DarkOrange;
                 status.Text = agree ? "Both sources agree: " + suggestion + (ip.Text.Trim() != suggestion ? " (entered IP differs)" : "") :
                     "No reliable HTTPS IPv4 suggestion. Enter the verified SMTP egress manually.";
-            });
+        }
+        observeButton.Click += async (_, _) =>
+        {
+            if (ApproveExternalIpObservation()) await RunAsync("Observing HTTPS egress...", ObserveIpCoreAsync);
         };
-        Task DiscoverMxAsync() => RunAsync("Checking public MX via 1.1.1.1...", async () =>
+        async Task DiscoverMxCoreAsync()
         {
             using var doc = JsonDocument.Parse(await discover());
             var root = doc.RootElement;
@@ -164,10 +166,11 @@ internal sealed class SmtpPublicIpConnectorDialog : Form
             status.Text = suggestion is not null && mxField.Text.Trim().ToLowerInvariant() == suggestion
                 ? "Public MX observed." : "Review tenant MX manually; existing input preserved.";
             status.ForeColor = suggestion is not null && mxField.Text.Trim().ToLowerInvariant() == suggestion ? Color.SeaGreen : Color.DarkOrange;
-        });
+        }
+        Task DiscoverMxAsync() => RunAsync("Checking public MX via 1.1.1.1...", DiscoverMxCoreAsync);
         discoverButton.Click += async (_, _) => await DiscoverMxAsync();
         Shown += async (_, _) => { if (!busy) await DiscoverMxAsync(); };
-        tlsButton.Click += async (_, _) => await RunAsync("Testing TCP 25 / verified STARTTLS from Linux...", async () =>
+        async Task DiagnoseTlsCoreAsync()
         {
             string target = mxField.Text.Trim().ToLowerInvariant();
             if (!ValidMx(target)) throw new ArgumentException();
@@ -201,7 +204,45 @@ internal sealed class SmtpPublicIpConnectorDialog : Form
             status.ForeColor = ipv4Verified ? Color.SeaGreen : Color.DarkOrange;
             status.Text = ipv4Verified ? "Sampled IPv4 STARTTLS verified; public SMTP source identity unverified." :
                 "No verified IPv4 STARTTLS sample. Review network or TLS settings.";
-        });
+        }
+        tlsButton.Click += async (_, _) => await RunAsync("Testing TCP 25 / verified STARTTLS from Linux...", DiagnoseTlsCoreAsync);
+        autoButton.Click += async (_, _) =>
+        {
+            if(busy)return;
+            bool externalIp = ApproveExternalIpObservation();
+            await RunAsync("Running read-only route checks from Linux...", async () =>
+            {
+                var results=new List<string>();
+                bool warning=false;
+                async Task Check(string title,Func<Task> action)
+                {
+                    status.Text=title;
+                    report.Clear();
+                    try
+                    {
+                        await action();
+                        warning |= status.ForeColor!=Color.SeaGreen;
+                        results.Add(title+Environment.NewLine+status.Text+Environment.NewLine+report.Text);
+                    }
+                    catch(Exception ex)
+                    {
+                        warning=true;
+                        results.Add(title+Environment.NewLine+ExchangePowerShell.Guidance(ex));
+                    }
+                    report.Text=string.Join(Environment.NewLine+Environment.NewLine,results);
+                }
+                await Check("1. Discover MX",DiscoverMxCoreAsync);
+                if(externalIp) await Check("2. Observe HTTPS public IPv4",ObserveIpCoreAsync);
+                else {warning=true;results.Add("2. HTTPS public IP observation skipped by operator.");}
+                if(ValidMx(mxField.Text.Trim().ToLowerInvariant()))
+                    await Check("3. Test SMTP 25 / STARTTLS",DiagnoseTlsCoreAsync);
+                else {warning=true;results.Add("3. SMTP skipped: no valid Microsoft 365 MX candidate.");}
+                report.Text=string.Join(Environment.NewLine+Environment.NewLine,results)+
+                    Environment.NewLine+Environment.NewLine+"No settings applied. Review static SMTP egress and Exchange Connector separately.";
+                status.ForeColor=warning?Color.DarkOrange:Color.SeaGreen;
+                status.Text=warning?"Checks completed; review findings.":"Read-only checks completed; Connector and delivery not verified.";
+            });
+        };
         async Task CloudAsync(bool create)
         {
             if (busy || (create && !acceptedDomainVerified)) return;

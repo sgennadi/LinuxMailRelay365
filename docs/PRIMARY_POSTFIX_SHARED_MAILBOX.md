@@ -546,3 +546,6 @@ For single-mailbox Microsoft 365 XOAUTH2, select the exact tenant, then open **S
 
 
 Use **Search existing mailboxes...** to read a bounded, tenant-checked list of UserMailbox/SharedMailbox objects by alias prefix (two or more supported ASCII characters). The search is read-only and returns at most 50 supported results; a truncated search asks for a narrower prefix. A selected object is inspected again by primary SMTP address and its immutable mailbox GUID/type must match. App-scoped RBAC observations allow selecting the verified address but never authorize mailbox writes; use a new unscoped inspection for a per-mailbox SMTP change. Real Exchange sessions, permissions, and delivery still need tenant acceptance.
+
+
+The mailbox setup automatically inspects an existing entered address on open. When there is an already verified accepted-domain selection and no address entered, `linux-relay@<domain>` is offered as a candidate only. **Create + prepare SMTP** combines explicitly approved creation and optional per-mailbox SMTP AUTH preparation in a single Exchange session. It binds the new mailbox GUID, permits only bounded read-only replication checks, and does not retry a failed write or change tenant policy. On failure inspect actual state before another action. No live tenant acceptance is claimed.

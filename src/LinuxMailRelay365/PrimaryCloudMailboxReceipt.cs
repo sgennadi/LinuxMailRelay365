@@ -22,7 +22,7 @@ internal sealed record PrimaryCloudMailboxReceipt(string Address,string DisplayN
         static string Read(JsonElement e,string k)=>PrimaryMailboxDeliveryClient.Read(e,k);
         static void Need(bool ok) { if(!ok) throw new InvalidDataException("Mailbox receipt mismatch; inspect again."); }
         bool write=phase!="Inspect";
-        Need(phase is "Inspect" or "Create" or "EnableSmtp");
+        Need(phase is "Inspect" or "Create" or "CreateAndEnableSmtp" or "EnableSmtp");
         Need(Read(root,"nonce")==nonce && PrimaryMailboxOfflineClient.IsSha(nonce) && Read(root,"phase")==phase &&
             root.GetProperty("applied").ValueKind==(write?JsonValueKind.True:JsonValueKind.False) && (write==(approved is not null)));
         string sha=Read(root,"planSha"); Need(PrimaryMailboxOfflineClient.IsSha(sha));
@@ -50,7 +50,11 @@ internal sealed record PrimaryCloudMailboxReceipt(string Address,string DisplayN
         {
             Need(approved!.CanReviewWrite && client==Guid.Empty && enterprise==Guid.Empty &&
                 approved.Address==mailbox && approved.DisplayName==name && status=="existing");
-            if(phase=="Create") Need(approved.Status=="missing" && approved.CreateAllowed && kind=="SharedMailbox");
+            if(phase is "Create" or "CreateAndEnableSmtp")
+            {
+                Need(approved.Status=="missing" && approved.CreateAllowed && kind=="SharedMailbox");
+                if(phase=="CreateAndEnableSmtp")Need(effective=="enabled");
+            }
             else Need(approved.Status=="existing" && approved.EffectivePolicy=="disabled" && id==approved.MailboxGuid && kind==approved.Kind && local=="enabled");
         }
         return new(mailbox,name,status,id,kind,org,local,effective,create,permission,sha,client,enterprise);

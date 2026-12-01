@@ -50,6 +50,17 @@ class AcceptedDomainWizardTests(unittest.TestCase):
         self.assertNotIn("outboundCertPath.Clear()",copy)
         self.assertNotIn("outboundCertKeyPath.Clear()",copy)
 
+    def test_auto_diagnostics_no_implicit_approval(self):
+        ui=(CS/"SmtpPublicIpConnectorDialog.cs").read_text()
+        auto=ui.split("autoButton.Click +=",1)[1].split("async Task CloudAsync",1)[0]
+        self.assertIn("ApproveExternalIpObservation()",auto)
+        self.assertIn('await Check("1. Discover MX",DiscoverMxCoreAsync)',auto)
+        self.assertIn('if(externalIp) await Check("2. Observe HTTPS public IPv4",ObserveIpCoreAsync)',auto)
+        self.assertIn('await Check("3. Test SMTP 25 / STARTTLS",DiagnoseTlsCoreAsync)',auto)
+        self.assertIn("No settings applied",auto)
+        self.assertNotIn("cloud(",auto)
+        self.assertNotIn("SelectionConfirmed = true",auto)
+        self.assertIn("autoButton.Enabled",ui)
     def test_new_wizard_requires_full_native_and_package_acceptance(self):
         ci=(ROOT/".github/workflows/ci.yml").read_text()
         for start,end in (("  rc14-native-transaction-fast:","  ubuntu-postfix-smoke:"),
