@@ -1766,7 +1766,9 @@ jobs:
     name: Same-commit Rocky Enforcing primary mailbox review gate
     if: >-
       github.ref == 'refs/heads/feature/primary-postfix-m365-test-readiness' ||
-      github.event.pull_request.head.ref == 'feature/primary-postfix-m365-test-readiness'
+      github.event.pull_request.head.ref == 'feature/primary-postfix-m365-test-readiness' ||
+      github.ref == 'refs/heads/feature/primary-postfix-m365-verified-lab-artifact' ||
+      github.event.pull_request.head.ref == 'feature/primary-postfix-m365-verified-lab-artifact'
     permissions:
       contents: read
     uses: ./.github/workflows/rocky-enforcing-vm.yml
@@ -1774,6 +1776,60 @@ jobs:
       primary-mailbox-acceptance: true
       # Preserve full TPM interruption/reboot/resume acceptance on the integrated candidate.
       interrupted-tpm-recovery-acceptance: true
+
+
+  verified-lab-artifact:
+    name: Assemble verified unsigned lab artifact (no release)
+    if: >-
+      github.event_name == 'push' &&
+      (github.ref == 'refs/heads/feature/primary-postfix-m365-test-readiness' ||
+      github.ref == 'refs/heads/feature/primary-postfix-m365-verified-lab-artifact')
+    needs:
+      - linux-tests
+      - windows-build
+      - primary-tpm-broker-package
+      - ubuntu-real-proof-timer-systemd
+      - ubuntu-clean-postfix-bootstrap
+      - ubuntu-native-foreign-mta-smoke
+      - ubuntu-postfix-smoke
+      - ubuntu-fresh-direct-send-smoke
+      - ubuntu-fresh-connector-smoke
+      - rhel-selinux-offline-policy-smoke
+      - rhel-native-foreign-mta-smoke
+      - rhel-native-sendmail-queues
+      - rhel-family-readonly-smoke
+      - primary-mailbox-test-readiness-vm
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - name: Test verification and ensure exact commit
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
+          python3 -B -m unittest discover -v -s tests -p test_verified_lab_artifact.py
+      - uses: actions/download-artifact@v6
+        with:
+          name: LinuxMailRelay365-preview-builds
+          path: out/lab-input
+      - name: Require actual successful same-attempt VM jobs and verify both ZIPs
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" > out/lab-jobs.json
+          python3 -B scripts/verify-lab-artifact.py --input out/lab-input --jobs out/lab-jobs.json --output out/lab-verified --sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --repository "$GITHUB_REPOSITORY"
+      - uses: actions/upload-artifact@v6
+        with:
+          name: LinuxMailRelay365-lab-verified-${{ github.sha }}
+          path: out/lab-verified/
+          if-no-files-found: error
+          retention-days: 30
 
   primary-tpm-broker-interrupted-recovery-vm:
     name: Same-commit Rocky Enforcing TPM interrupted recovery gate
