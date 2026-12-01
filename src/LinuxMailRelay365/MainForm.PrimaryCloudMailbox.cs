@@ -25,7 +25,19 @@ internal sealed partial class MainForm
         if(PrimaryCloudTenant()!=selected || !PrimaryCloudMailboxReceipt.ValidAddress(address) ||
             !PrimaryCloudMailboxReceipt.ValidName(name) || (phase!="Inspect")!=(approved is not null))
             throw new InvalidOperationException("Mailbox selection or approval changed.");
+        if(approved is not null && !approved.CanReviewWrite)
+            throw new InvalidOperationException("Reinspect the mailbox without application context before a write.");
         string nonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+        var args=new List<string>{"-Phase",phase,"-Mailbox",address,"-DisplayName",name,
+            "-ClientId",client.ToString("D"),"-EnterpriseObjectId",enterprise.ToString("D")};
+        if(approved is not null)args.AddRange(["-ExpectedSha256",approved.PlanSha,"-TypedConfirmation",
+            phase=="Create"?"CREATE_REVIEWED_SHARED_MAILBOX":"ENABLE_REVIEWED_MAILBOX_SMTP"]);
+        string raw=await ReadPrimaryCloudExchangeAsync(selected,nonce,args);
+        return PrimaryCloudMailboxReceipt.Parse(raw,selected,address,name,nonce,phase,client,enterprise,approved);
+    }
+
+    private async Task<string> ReadPrimaryCloudExchangeAsync(Guid selected,string nonce,IReadOnlyList<string> args)
+    {
         string work=Path.Combine(dataDirectory,"primary-cloud-mailbox-"+Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(work);
         string script=Path.Combine(work,"Manage-LinuxMailRelay365PrimaryMailbox.ps1"),report=Path.Combine(work,"result.json");
@@ -34,14 +46,11 @@ internal sealed partial class MainForm
             await ExchangePowerShell.EnsureAvailableAsync();
             if(PrimaryCloudTenant()!=selected)throw new InvalidOperationException("Tenant changed.");
             await File.WriteAllTextAsync(script,EmbeddedAssets.PrimaryCloudMailboxManager,new UTF8Encoding(false));
-            if(PrimaryCloudTenant()!=selected) throw new InvalidOperationException("Tenant changed.");
+            if(PrimaryCloudTenant()!=selected)throw new InvalidOperationException("Tenant changed.");
             var psi=new ProcessStartInfo("pwsh.exe"){UseShellExecute=true,WorkingDirectory=work};
-            foreach(string arg in new[]{"-NoLogo","-NoProfile","-File",script,"-Phase",phase,"-TenantId",selected.ToString("D"),
-                "-Mailbox",address,"-DisplayName",name,"-Nonce",nonce,"-ResultPath",report,
-                "-ClientId",client.ToString("D"),"-EnterpriseObjectId",enterprise.ToString("D")}) psi.ArgumentList.Add(arg);
-            if(approved is not null)
-                foreach(string arg in new[]{"-ExpectedSha256",approved.PlanSha,"-TypedConfirmation",
-                    phase=="Create"?"CREATE_REVIEWED_SHARED_MAILBOX":"ENABLE_REVIEWED_MAILBOX_SMTP"}) psi.ArgumentList.Add(arg);
+            foreach(string arg in new[]{"-NoLogo","-NoProfile","-File",script,"-TenantId",selected.ToString("D"),
+                "-Nonce",nonce,"-ResultPath",report}) psi.ArgumentList.Add(arg);
+            foreach(string arg in args)psi.ArgumentList.Add(arg);
             using var process=ExchangePowerShell.Start(psi);
             using var timeout=new CancellationTokenSource(TimeSpan.FromMinutes(12));
             try { await process.WaitForExitAsync(timeout.Token); }
@@ -50,9 +59,9 @@ internal sealed partial class MainForm
                 try { if(!process.HasExited) process.Kill(); } catch(InvalidOperationException) {} catch(System.ComponentModel.Win32Exception) {}
                 throw new IOException("Exchange session timed out; inspect again before retrying.");
             }
-            if(PrimaryCloudTenant()!=selected || process.ExitCode!=0 || !File.Exists(report) || new FileInfo(report).Length>16384)
-                throw new IOException("Exchange result unverified. Inspect actual state before retrying; a write may already have occurred.");
-            return PrimaryCloudMailboxReceipt.Parse(await File.ReadAllTextAsync(report),selected,address,name,nonce,phase,client,enterprise,approved);
+            if(PrimaryCloudTenant()!=selected || process.ExitCode!=0 || !File.Exists(report) || new FileInfo(report).Length>65536)
+                throw new IOException("Exchange result unverified. Inspect actual state before retrying; a requested write may already have occurred.");
+            return await File.ReadAllTextAsync(report);
         }
         finally
         {
@@ -82,11 +91,12 @@ internal sealed partial class MainForm
         fields.Controls.Add(new Label{Text="Primary SMTP address",AutoSize=true,Anchor=AnchorStyles.Left},0,0);fields.Controls.Add(address,1,0);
         fields.Controls.Add(new Label{Text="New mailbox display name",AutoSize=true,Anchor=AnchorStyles.Left},0,1);fields.Controls.Add(name,1,1);
         var actions=new FlowLayoutPanel{Dock=DockStyle.Top,AutoSize=true,WrapContents=true};
-        var inspect=new Button{Text="Find / inspect mailbox",AutoSize=true};
+        var browse=new Button{Text="Search existing mailboxes...",AutoSize=true};
+        var inspect=new Button{Text="Inspect exact address",AutoSize=true};
         var create=new Button{Text="Create Shared Mailbox",AutoSize=true};
         var enable=new Button{Text="Enable SMTP AUTH (this mailbox)",AutoSize=true};
         var verify=new Button{Text="Verify application permissions",AutoSize=true};
-        actions.Controls.AddRange([inspect,create,enable,verify]);
+        actions.Controls.AddRange([browse,inspect,create,enable,verify]);
         var status=new Label{Text="Inspect the exact address first.",AutoSize=true,ForeColor=Color.DarkOrange};
         var report=new TextBox{Dock=DockStyle.Fill,ReadOnly=true,Multiline=true,ScrollBars=ScrollBars.Vertical};
         var bottom=new FlowLayoutPanel{Dock=DockStyle.Top,AutoSize=true,WrapContents=true};
@@ -95,19 +105,22 @@ internal sealed partial class MainForm
         panel.Controls.Add(intro,0,0);panel.Controls.Add(fields,0,1);panel.Controls.Add(actions,0,2);panel.Controls.Add(status,0,3);
         panel.Controls.Add(report,0,4);panel.Controls.Add(bottom,0,5);dialog.Controls.Add(panel);dialog.CancelButton=close;
         PrimaryCloudMailboxReceipt? receipt=null;bool running=false;
+        PrimaryCloudMailboxCandidate? searched=null;
         string Mail()=>address.Text.Trim().ToLowerInvariant();
         string Name()=>name.Text.Trim();
         void Refresh()
         {
             bool valid=PrimaryCloudMailboxReceipt.ValidAddress(Mail()) && PrimaryCloudMailboxReceipt.ValidName(Name());
-            bool existing=receipt?.Status=="existing";
-            inspect.Enabled=!running&&valid;create.Enabled=!running&&receipt?.CreateAllowed==true;
-            enable.Enabled=!running&&existing&&receipt?.EffectivePolicy=="disabled";
+            bool existing=receipt?.CanUseMailbox==true;
+            bool reviewWrite=receipt?.CanReviewWrite==true;
+            browse.Enabled=!running;
+            inspect.Enabled=!running&&valid;create.Enabled=!running&&reviewWrite&&receipt?.CreateAllowed==true;
+            enable.Enabled=!running&&existing&&reviewWrite&&receipt?.EffectivePolicy=="disabled";
             verify.Enabled=!running&&existing&&Guid.TryParse(existingAppId.Text.Trim(),out var app)&&app!=Guid.Empty;
             use.Enabled=!running&&existing;close.Enabled=!running;address.Enabled=name.Enabled=!running;
         }
         void Invalidate(){receipt=null;status.Text="Inspect the exact address first.";status.ForeColor=Color.DarkOrange;report.Clear();Refresh();}
-        address.TextChanged+=(_,_)=>Invalidate();name.TextChanged+=(_,_)=>Invalidate();
+        address.TextChanged+=(_,_)=>{searched=null;Invalidate();};name.TextChanged+=(_,_)=>Invalidate();
         dialog.FormClosing+=(_,e)=>{if(running)e.Cancel=true;};
         void ShowReceipt(PrimaryCloudMailboxReceipt r)
         {
@@ -127,7 +140,7 @@ internal sealed partial class MainForm
             var approved=phase=="Inspect"?null:receipt;
             if(phase!="Inspect")
             {
-                if(approved is null)return;
+                if(approved is null||!approved.CanReviewWrite)return;
                 string operation=phase=="Create"?"Create a new Shared Mailbox":"Enable SMTP AUTH for this mailbox only";
                 if(MessageBox.Show(dialog,operation+"?\r\nTenant: "+selected+"\r\nAddress: "+target+
                     "\r\nNo automatic retry or rollback. If interrupted, inspect again.","Approve Exchange change",
@@ -149,9 +162,12 @@ internal sealed partial class MainForm
                         throw new InvalidDataException("Exact Enterprise Application not found.");
                     enterprise=id;
                 }
-                // Write approval must match the inspected app context. Reinspect without an app first.
-                ShowReceipt(await RunPrimaryCloudMailboxAsync(selected,target,display,phase,approved,client,enterprise));
-                if(permissions) { var observed=receipt!;receipt=null;status.Text="Live RBAC observed: "+observed.Permission+". Inspect again before any mailbox changes."; }
+                var observed=await RunPrimaryCloudMailboxAsync(selected,target,display,phase,approved,client,enterprise);
+                if(searched is not null && (observed.Status!="existing" ||
+                    observed.MailboxGuid!=searched.MailboxGuid.ToString("D") || observed.Kind!=searched.Kind))
+                    throw new InvalidDataException("Mailbox identity changed since search. Search again or explicitly enter the address.");
+                ShowReceipt(observed);
+                if(permissions) status.Text="Live RBAC observed: "+observed.Permission+". You can use this address; inspect without app context before changes.";
             }
             catch(Exception ex)
             {
@@ -160,9 +176,67 @@ internal sealed partial class MainForm
             }
             finally {running=false;Refresh();}
         }
+        browse.Click+=async(_,_)=>{
+            if(running)return;
+            using var picker=new Form{Text="Exchange Online | Search sender mailbox",StartPosition=FormStartPosition.CenterParent,
+                AutoScaleMode=AutoScaleMode.Dpi,ClientSize=PreferredDialogSize(Screen.FromControl(dialog).WorkingArea.Size,dialog.DeviceDpi,700,420),
+                MinimumSize=new Size(420,300)};
+            var searchLayout=new TableLayoutPanel{Dock=DockStyle.Fill,Padding=new Padding(12),ColumnCount=1,RowCount=5};
+            searchLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
+            for(int i=0;i<3;i++)searchLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            searchLayout.RowStyles.Add(new RowStyle(SizeType.Percent,100));searchLayout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            var prefix=new TextBox{Dock=DockStyle.Top,MaxLength=64,PlaceholderText="Alias starts with (e.g. linux)"};
+            string initial=Mail().Split('@')[0];
+            if(PrimaryCloudMailboxSearch.ValidPrefix(initial))prefix.Text=initial;
+            var searchButton=new Button{Text="Search Exchange",AutoSize=true};
+            var hint=new Label{AutoSize=true,MaximumSize=new Size(620,0),Text="Read-only search by alias prefix. At most 50 Shared/User Mailbox results. Selection must be inspected separately."};
+            var list=new ListBox{Dock=DockStyle.Fill,HorizontalScrollbar=true};
+            var pick=new Button{Text="Select and inspect",AutoSize=true,Enabled=false};
+            var cancel=new Button{Text="Cancel",AutoSize=true,DialogResult=DialogResult.Cancel};
+            var buttons=new FlowLayoutPanel{Dock=DockStyle.Top,AutoSize=true};buttons.Controls.AddRange([pick,cancel]);
+            bool searching=false;PrimaryCloudMailboxCandidate? chosen=null;
+            void UpdateSearch(){
+                searchButton.Enabled=!searching&&PrimaryCloudMailboxSearch.ValidPrefix(prefix.Text.Trim().ToLowerInvariant());
+                prefix.Enabled=list.Enabled=cancel.Enabled=!searching;
+                pick.Enabled=!searching&&list.SelectedItem is PrimaryCloudMailboxCandidate;
+            }
+            prefix.TextChanged+=(_,_)=>{list.Items.Clear();UpdateSearch();};
+            list.SelectedIndexChanged+=(_,_)=>UpdateSearch();
+            picker.FormClosing+=(_,e)=>{if(searching)e.Cancel=true;};
+            searchButton.Click+=async(_,_)=>{
+                string query=prefix.Text.Trim().ToLowerInvariant();
+                if(searching||!PrimaryCloudMailboxSearch.ValidPrefix(query))return;
+                searching=true;list.Items.Clear();UpdateSearch();hint.Text="Reading Exchange mailbox aliases...";
+                try{
+                    string nonce=Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+                    var results=PrimaryCloudMailboxSearch.Parse(await ReadPrimaryCloudExchangeAsync(selected,nonce,["-Phase","Search","-SearchPrefix",query]),selected,query,nonce);
+                    if(PrimaryCloudTenant()!=selected)throw new InvalidOperationException("Tenant changed.");
+                    list.Items.AddRange(results.Mailboxes.Cast<object>().ToArray());
+                    hint.Text=results.Mailboxes.Count+" supported mailboxes observed."+
+                        (results.Limited?" Search limited; enter a longer prefix.":"")+
+                        (results.Unsupported>0?" Unsupported address formats omitted: "+results.Unsupported+".":"");
+                }catch(Exception ex){list.Items.Clear();hint.Text=ExchangePowerShell.Guidance(ex);}
+                finally{searching=false;UpdateSearch();}
+            };
+            pick.Click+=(_,_)=>{if(pick.Enabled&&list.SelectedItem is PrimaryCloudMailboxCandidate selectedRow){chosen=selectedRow;picker.DialogResult=DialogResult.OK;}};
+            searchLayout.Controls.Add(prefix,0,0);searchLayout.Controls.Add(searchButton,0,1);searchLayout.Controls.Add(hint,0,2);
+            searchLayout.Controls.Add(list,0,3);searchLayout.Controls.Add(buttons,0,4);picker.Controls.Add(searchLayout);picker.CancelButton=cancel;
+            UpdateSearch();
+            if(picker.ShowDialog(dialog)==DialogResult.OK&&chosen is not null)
+            {
+                address.Text=chosen.Address;
+                searched=chosen;
+                Invalidate();
+                await Run("Inspect");
+            }
+        };
         inspect.Click+=async(_,_)=>await Run("Inspect");create.Click+=async(_,_)=>await Run("Create");
         enable.Click+=async(_,_)=>await Run("EnableSmtp");verify.Click+=async(_,_)=>await Run("Inspect",true);
-        use.Click+=(_,_)=>{if(receipt?.Status=="existing"&&PrimaryCloudTenant()==selected){mailbox.Text=receipt.Address;dialog.DialogResult=DialogResult.OK;}};
+        use.Click+=(_,_)=>{
+            if(!running&&receipt?.CanUseMailbox==true&&receipt.Address==Mail()&&PrimaryCloudTenant()==selected){
+                mailbox.Text=receipt.Address;dialog.DialogResult=DialogResult.OK;
+            }
+        };
         Refresh();dialog.ShowDialog(this);
         return Task.CompletedTask;
     }

@@ -4,8 +4,11 @@ using System.Text.RegularExpressions;
 namespace LinuxMailRelay365;
 
 internal sealed record PrimaryCloudMailboxReceipt(string Address,string DisplayName,string Status,string MailboxGuid,
-    string Kind,string OrganizationPolicy,string MailboxPolicy,string EffectivePolicy,bool CreateAllowed,string Permission,string PlanSha)
+    string Kind,string OrganizationPolicy,string MailboxPolicy,string EffectivePolicy,bool CreateAllowed,string Permission,string PlanSha,
+    Guid ClientId,Guid EnterpriseObjectId)
 {
+    internal bool CanUseMailbox => Status=="existing";
+    internal bool CanReviewWrite => ClientId==Guid.Empty && EnterpriseObjectId==Guid.Empty;
     internal static bool ValidAddress(string value) => value.Length<=254 && !value.Contains("..",StringComparison.Ordinal) &&
         Regex.IsMatch(value,@"\A[a-z0-9](?:[a-z0-9._+-]{0,62}[a-z0-9])?@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\z",RegexOptions.CultureInvariant);
     internal static bool ValidName(string value) => value.Length is >=1 and <=80 && !value.StartsWith('-') && !value.Any(char.IsControl);
@@ -45,11 +48,12 @@ internal sealed record PrimaryCloudMailboxReceipt(string Address,string DisplayN
         else Need((!create || status=="missing") && org=="not_checked" && local=="not_checked" && effective=="not_checked" && permission=="not_checked");
         if(write)
         {
-            Need(approved!.Address==mailbox && approved.DisplayName==name && status=="existing");
+            Need(approved!.CanReviewWrite && client==Guid.Empty && enterprise==Guid.Empty &&
+                approved.Address==mailbox && approved.DisplayName==name && status=="existing");
             if(phase=="Create") Need(approved.Status=="missing" && approved.CreateAllowed && kind=="SharedMailbox");
             else Need(approved.Status=="existing" && approved.EffectivePolicy=="disabled" && id==approved.MailboxGuid && kind==approved.Kind && local=="enabled");
         }
-        return new(mailbox,name,status,id,kind,org,local,effective,create,permission,sha);
+        return new(mailbox,name,status,id,kind,org,local,effective,create,permission,sha,client,enterprise);
     }
     internal static bool SelfTest()
     {
@@ -69,6 +73,7 @@ internal sealed record PrimaryCloudMailboxReceipt(string Address,string DisplayN
             try { Parse(bad,t,address,name,nonce,"Inspect",Guid.Empty,Guid.Empty);return false; }
             catch(InvalidDataException) {}
         }
-        return true;
+        var scoped=parsed with { Status="existing", ClientId=t, EnterpriseObjectId=Guid.NewGuid() };
+        return scoped.CanUseMailbox && !scoped.CanReviewWrite && parsed.CanReviewWrite && !parsed.CanUseMailbox && PrimaryCloudMailboxSearch.SelfTest();
     }
 }

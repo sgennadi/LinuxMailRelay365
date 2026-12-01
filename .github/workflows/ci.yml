@@ -1888,6 +1888,7 @@ jobs:
           python3 -B -m unittest discover -v -s tests -p test_rc19_release_contract.py
           python3 -B -m unittest discover -v -s tests -p test_smtp_accepted_domains_wizard.py
           python3 -B -m unittest discover -v -s tests -p test_smtp_acme_identity_discovery.py
+          python3 -B -m unittest discover -v -s tests -p test_primary_cloud_mailbox_search.py
       - uses: actions/download-artifact@v6
         with:
           name: LinuxMailRelay365-preview-builds

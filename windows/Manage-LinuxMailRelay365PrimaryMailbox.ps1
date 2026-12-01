@@ -2,9 +2,10 @@
 # Exchange-only mailbox preparation. Never changes tenant-wide policy or Entra grants.
 [CmdletBinding()]
 param(
-    [ValidateSet('Inspect','Create','EnableSmtp')][string]$Phase='Inspect',
+    [ValidateSet('Inspect','Create','EnableSmtp','Search')][string]$Phase='Inspect',
     [guid]$TenantId=[guid]::Empty,
     [string]$Mailbox='',
+    [string]$SearchPrefix='',
     [string]$DisplayName='Linux Mail Relay',
     [string]$Nonce='',
     [string]$ExpectedSha256='',
@@ -20,6 +21,9 @@ $ProgressPreference='SilentlyContinue'
 function Require([bool]$ok,[string]$code) { if (-not $ok) { throw $code } }
 function ValidAddress([string]$value) {
     return ($value.Length -le 254 -and $value -cmatch '^[a-z0-9](?:[a-z0-9._+-]{0,62}[a-z0-9])?@[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+$' -and $value -notmatch '\.\.')
+}
+function ValidPrefix([string]$value) {
+    return ($value -cmatch '^[a-z0-9][a-z0-9._-]{1,63}$' -and $value -notmatch '\.\.')
 }
 function GuidText($value) {
     $id=[guid]::Empty
@@ -110,6 +114,31 @@ function ReadPlan {
         clientId=$ClientId.ToString('D'); enterpriseObjectId=$EnterpriseObjectId.ToString('D')
     }
 }
+function SearchMailboxes {
+    AssertTenant
+    Require (ValidPrefix $SearchPrefix) 'invalid_search_prefix'
+    # Prefix only, no arbitrary OPATH or unlimited tenant enumeration.
+    $matches=@(Get-Mailbox -Filter "Alias -like '$($SearchPrefix)*'" -RecipientTypeDetails SharedMailbox,UserMailbox -ResultSize 51 -ErrorAction Stop)
+    Require ($matches.Count -le 51) 'mailbox_search_limit'
+    $addresses=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $ids=[Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
+    $unsupported=0
+    $rows=@(foreach ($item in ($matches | Select-Object -First 50)) {
+        $address=([string]$item.PrimarySmtpAddress).ToLowerInvariant()
+        $alias=([string]$item.Alias).ToLowerInvariant()
+        $kind=[string]$item.RecipientTypeDetails
+        $id=GuidText $item.Guid
+        Require ($alias.StartsWith($SearchPrefix,[StringComparison]::Ordinal) -and $kind -cin @('SharedMailbox','UserMailbox')) 'mailbox_search_filter_mismatch'
+        if (-not (ValidAddress $address) -or $alias -cnotmatch '^[a-z0-9][a-z0-9._-]{1,63}$') {
+            $unsupported++;continue
+        }
+        Require ($addresses.Add($address) -and $ids.Add($id)) 'duplicate_mailbox_search_result'
+        [ordered]@{address=$address;alias=$alias;kind=$kind;mailboxGuid=$id}
+    })
+    AssertTenant
+    return [ordered]@{schema='lmr365-mailbox-search/v1';tenant=$TenantId.ToString('D');nonce=$Nonce
+        prefix=$SearchPrefix;changesApplied=$false;limited=($matches.Count -eq 51);unsupported=$unsupported;mailboxes=$rows}
+}
 function Approve($plan) {
     Require ($ExpectedSha256 -cmatch '^[a-f0-9]{64}$' -and (HashPlan $plan) -ceq $ExpectedSha256) 'mailbox_review_changed'
     if ($Phase -ceq 'Create') {
@@ -120,6 +149,10 @@ function Approve($plan) {
 }
 if ($SelfTest) {
     Require (ValidAddress 'relay@example.org') 'valid_address_refused'
+    Require (ValidPrefix 'linux-relay') 'valid_prefix_refused'
+    foreach ($bad in @('a','*','a*','a''x','a..b','a@example.org')) {
+        Require (-not (ValidPrefix $bad)) 'invalid_prefix_accepted'
+    }
     foreach ($bad in @('a'' -or x@example.org','x..y@example.org','a@-bad.org','a@x','a@x.org ')) {
         Require (-not (ValidAddress $bad)) 'invalid_address_accepted'
     }
@@ -136,7 +169,13 @@ if ($SelfTest) {
     Write-Output 'PRIMARY_MAILBOX_CLOUD_SELF_TEST=PASS'
     return
 }
-Require ($TenantId -ne [guid]::Empty -and (ValidAddress $Mailbox)) 'exact_tenant_and_primary_address_required'
+Require ($TenantId -ne [guid]::Empty) 'exact_tenant_required'
+if ($Phase -ceq 'Search') {
+    Require ((ValidPrefix $SearchPrefix) -and -not $Mailbox -and -not $ExpectedSha256 -and -not $TypedConfirmation -and
+        $ClientId -eq [guid]::Empty -and $EnterpriseObjectId -eq [guid]::Empty) 'invalid_read_only_search'
+} else {
+    Require ((ValidAddress $Mailbox) -and -not $SearchPrefix) 'exact_primary_address_required'
+}
 Require ($DisplayName.Length -ge 1 -and $DisplayName.Length -le 80 -and $DisplayName -notmatch '[\x00-\x1f\x7f]' -and -not $DisplayName.StartsWith('-')) 'invalid_display_name'
 Require (($ClientId -eq [guid]::Empty) -eq ($EnterpriseObjectId -eq [guid]::Empty)) 'exact_application_pair_required'
 Require ($Nonce -cmatch '^[a-f0-9]{64}$' -and [IO.Path]::IsPathFullyQualified($ResultPath) -and -not (Test-Path -LiteralPath $ResultPath)) 'invalid_receipt_target'
@@ -145,6 +184,11 @@ Require ([bool](Get-Module -ListAvailable -Name ExchangeOnlineManagement)) 'exch
 Import-Module ExchangeOnlineManagement -ErrorAction Stop
 try {
     Connect-ExchangeOnline -Device -ShowBanner:$false -ErrorAction Stop
+    if ($Phase -ceq 'Search') {
+        $search=SearchMailboxes
+        $search | ConvertTo-Json -Depth 5 -Compress | Set-Content -LiteralPath $ResultPath -Encoding utf8 -ErrorAction Stop
+        return
+    }
     $plan=ReadPlan
     $applied=$false
     if ($Phase -cne 'Inspect') {
