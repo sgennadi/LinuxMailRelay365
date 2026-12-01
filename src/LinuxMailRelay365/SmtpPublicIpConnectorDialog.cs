@@ -9,6 +9,8 @@ namespace LinuxMailRelay365;
 internal sealed class SmtpPublicIpConnectorDialog : Form
 {
     internal string SessionMx { get; private set; }
+    internal string? SelectedIp { get; private set; }
+    internal bool SelectionConfirmed { get; private set; }
 
     internal static bool IsPublicIpv4(string value)
     {
@@ -22,13 +24,13 @@ internal sealed class SmtpPublicIpConnectorDialog : Form
             (b[0] == 198 && (b[1] is 18 or 19 || (b[1] == 51 && b[2] == 100))) ||
             (b[0] == 203 && b[1] == 0 && b[2] == 113));
     }
-    private static bool ValidMx(string value) =>
+    internal static bool ValidMx(string value) =>
         Regex.IsMatch(value, @"\A[a-z0-9.-]{1,253}\z") && Uri.CheckHostName(value) == UriHostNameType.Dns &&
         value.EndsWith(".mail.protection.outlook.com", StringComparison.Ordinal);
 
     internal SmtpPublicIpConnectorDialog(string domain, string name, string configuredIp, string mx,
         Func<Task<string>> observe, Func<Task<string>> discover, Func<string, Task<string>> diagnose,
-        Func<Form, string, bool, Task> cloud)
+        Func<Form, string, bool, Task> cloud, bool acceptedDomainVerified = false)
     {
         SessionMx = mx;
         Text = "Microsoft 365 | Public IP Connector";
@@ -43,7 +45,7 @@ internal sealed class SmtpPublicIpConnectorDialog : Form
         layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         var heading = new Label { AutoSize = true, MaximumSize = new Size(720, 0),
-            Text = "Accepted domain: " + domain + Environment.NewLine + "Connector: " + name +
+            Text = "Accepted domain: " + domain + (acceptedDomainVerified ? " (operator verified)" : " (candidate; creation unavailable)") + Environment.NewLine + "Connector: " + name +
                 Environment.NewLine + "Use only a static, exclusively controlled public SMTP IPv4. HTTPS discovery is a hint, not SMTP identity proof." };
         var ip = new TextBox { Dock = DockStyle.Top, Text = configuredIp, MaxLength = 15 };
         var mxField = new TextBox { Dock = DockStyle.Top, Text = mx, MaxLength = 253 };
@@ -55,15 +57,18 @@ internal sealed class SmtpPublicIpConnectorDialog : Form
         var tlsButton = new Button { Text = "Test SMTP 25 / STARTTLS", AutoSize = true };
         var inspectButton = new Button { Text = "Inspect Exchange Connector", AutoSize = true };
         var createButton = new Button { Text = "Preview / create NEW Connector", AutoSize = true };
-        var close = new Button { Text = "Close", AutoSize = true, DialogResult = DialogResult.Cancel };
+        var use = new Button { Text = "Use IP and MX in route", AutoSize = true };
+        var close = new Button { Text = "Cancel / close", AutoSize = true, DialogResult = DialogResult.Cancel };
         var actions = new FlowLayoutPanel { AutoSize = true, Dock = DockStyle.Fill, WrapContents = true };
-        actions.Controls.AddRange([observeButton, discoverButton, tlsButton, inspectButton, createButton, close]);
+        actions.Controls.AddRange([observeButton, discoverButton, tlsButton, inspectButton, createButton, use, close]);
         bool busy = false;
         void Update()
         {
             ip.Enabled = mxField.Enabled = observeButton.Enabled = discoverButton.Enabled = close.Enabled = !busy;
             tlsButton.Enabled = !busy && ValidMx(mxField.Text.Trim().ToLowerInvariant());
-            inspectButton.Enabled = createButton.Enabled = !busy && IsPublicIpv4(ip.Text.Trim());
+            inspectButton.Enabled = !busy && IsPublicIpv4(ip.Text.Trim());
+            createButton.Enabled = inspectButton.Enabled && acceptedDomainVerified;
+            use.Enabled = !busy && IsPublicIpv4(ip.Text.Trim()) && ValidMx(mxField.Text.Trim().ToLowerInvariant());
         }
         async Task RunAsync(string title, Func<Task> action)
         {
@@ -130,7 +135,7 @@ internal sealed class SmtpPublicIpConnectorDialog : Form
                     "No reliable HTTPS IPv4 suggestion. Enter the verified SMTP egress manually.";
             });
         };
-        discoverButton.Click += async (_, _) => await RunAsync("Checking public MX via 1.1.1.1...", async () =>
+        Task DiscoverMxAsync() => RunAsync("Checking public MX via 1.1.1.1...", async () =>
         {
             using var doc = JsonDocument.Parse(await discover());
             var root = doc.RootElement;
@@ -160,6 +165,8 @@ internal sealed class SmtpPublicIpConnectorDialog : Form
                 ? "Public MX observed." : "Review tenant MX manually; existing input preserved.";
             status.ForeColor = suggestion is not null && mxField.Text.Trim().ToLowerInvariant() == suggestion ? Color.SeaGreen : Color.DarkOrange;
         });
+        discoverButton.Click += async (_, _) => await DiscoverMxAsync();
+        Shown += async (_, _) => { if (!busy) await DiscoverMxAsync(); };
         tlsButton.Click += async (_, _) => await RunAsync("Testing TCP 25 / verified STARTTLS from Linux...", async () =>
         {
             string target = mxField.Text.Trim().ToLowerInvariant();
@@ -197,6 +204,7 @@ internal sealed class SmtpPublicIpConnectorDialog : Form
         });
         async Task CloudAsync(bool create)
         {
+            if (busy || (create && !acceptedDomainVerified)) return;
             await RunAsync(create ? "Reviewing new Exchange Connector..." : "Inspecting Exchange Connector...", async () =>
             {
                 string chosen = ip.Text.Trim();
@@ -208,7 +216,22 @@ internal sealed class SmtpPublicIpConnectorDialog : Form
         inspectButton.Click += async (_, _) => await CloudAsync(false);
         createButton.Click += async (_, _) => await CloudAsync(true);
         ip.TextChanged += (_, _) => Update();
-        mxField.TextChanged += (_, _) => { SessionMx = mxField.Text.Trim(); Update(); };
+        mxField.TextChanged += (_, _) => Update();
+        use.Click += (_, _) =>
+        {
+            string selectedIp = ip.Text.Trim(), selectedMx = mxField.Text.Trim().ToLowerInvariant();
+            if (busy || !IsPublicIpv4(selectedIp) || !ValidMx(selectedMx)) return;
+            if (MessageBox.Show(this,
+                "Copy these settings into the current route?\r\nIP: " + selectedIp + "\r\nMX: " + selectedMx +
+                "\r\n\r\nThese are configuration candidates only. HTTPS observations do not prove the actual static SMTP egress. " +
+                "No Connector approval, Exchange change, Postfix change or delivery is implied.",
+                "Use candidate settings", MessageBoxButtons.YesNo, MessageBoxIcon.Question,
+                MessageBoxDefaultButton.Button2) != DialogResult.Yes) return;
+            SelectedIp = selectedIp;
+            SessionMx = selectedMx;
+            SelectionConfirmed = true;
+            DialogResult = DialogResult.OK;
+        };
         FormClosing += (_, e) => { if (busy) e.Cancel = true; };
         layout.Controls.Add(heading, 0, 0);
         layout.Controls.Add(new Label { Text = "Static public IPv4 (manual or observed suggestion)", AutoSize = true }, 0, 1);

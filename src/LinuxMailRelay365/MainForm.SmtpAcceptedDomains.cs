@@ -105,6 +105,7 @@ internal sealed partial class MainForm
         if(chosen!=old){outboundMxHost.Clear();connectorApproved.Checked=false;previewedTenantConnectorSha=previewedTenantConnectorContext=null;}
         acceptedDomain.Text=chosen;
         acceptedDomainApproved.Checked=domains.Contains(chosen);
+        SaveRoutingChoices();
         return chosen;
     }
 }

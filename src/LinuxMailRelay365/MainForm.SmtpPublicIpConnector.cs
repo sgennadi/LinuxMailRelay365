@@ -38,9 +38,29 @@ internal sealed partial class MainForm
             {
                 Guard();
                 await ReviewPublicIpConnectorAsync(form, Guard, senderDomain, name, ip, create);
-            });
-        dialog.ShowDialog(owner);
-        return Task.FromResult(dialog.SessionMx);
+            }, acceptedDomainApproved.Checked);
+        if (dialog.ShowDialog(owner) != DialogResult.OK || !dialog.SelectionConfirmed)
+            return Task.FromResult(sessionMx);
+        Guard();
+        string chosenIp = dialog.SelectedIp ?? "";
+        string chosenMx = dialog.SessionMx;
+        if (!SmtpPublicIpConnectorDialog.IsPublicIpv4(chosenIp) ||
+            !SmtpPublicIpConnectorDialog.ValidMx(chosenMx))
+            throw new InvalidDataException("Public IP / MX candidate changed.");
+        // Explicit selection copies configuration only, never approval. Do not
+        // silently erase a previously configured certificate or its private key.
+        if (!string.IsNullOrWhiteSpace(outboundCertPath.Text) || !string.IsNullOrWhiteSpace(outboundCertKeyPath.Text))
+        {
+            MessageBox.Show(owner, "Existing TLS certificate settings are retained. Review the authentication mode in route configuration before applying. IP and certificate authentication must not be combined accidentally.",
+                "Review existing certificate settings", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        connectorApproved.Checked = false;
+        previewedTenantConnectorSha = previewedTenantConnectorContext = null;
+        outboundPublicIp.Text = chosenIp;
+        outboundMxHost.Text = chosenMx;
+        SaveRoutingChoices();
+        WriteLine("Public IPv4 and MX copied as unapproved route candidates; SMTP egress and delivery remain unverified.");
+        return Task.FromResult(chosenMx);
     }
 
     private async Task ReviewPublicIpConnectorAsync(Form owner, Action routeGuard,
@@ -58,7 +78,7 @@ internal sealed partial class MainForm
             routeGuard();
             CheckCloudTenant(id);
             if (owner.IsDisposed || (create && !acceptedDomainApproved.Checked))
-                throw new InvalidOperationException("Accepted domain approval or context unavailable.");
+                throw new InvalidOperationException("For creation, read and select the verified Accepted Domain in the Connector wizard first.");
         }
         static Dictionary<string, string> ParseFields(string report)
         {

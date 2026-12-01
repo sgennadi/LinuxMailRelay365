@@ -29,6 +29,27 @@ class AcceptedDomainWizardTests(unittest.TestCase):
         self.assertIn("ExchangeOnlineManagement",helper)
         self.assertNotIn("ExecutionPolicy Bypass",helper)
 
+    def test_public_ip_selection_is_explicit_and_unapproved(self):
+        ui=(CS/"SmtpPublicIpConnectorDialog.cs").read_text()
+        main=(CS/"MainForm.SmtpPublicIpConnector.cs").read_text()
+        self.assertIn("Shown += async (_, _) => { if (!busy) await DiscoverMxAsync(); }",ui)
+        self.assertIn("if (mxField.Text.Trim().Length == 0) mxField.Text = suggestion!",ui)
+        self.assertIn("createButton.Enabled = inspectButton.Enabled && acceptedDomainVerified",ui)
+        self.assertIn("if (busy || (create && !acceptedDomainVerified)) return;",ui)
+        self.assertIn("Use IP and MX in route",ui)
+        self.assertIn("SelectionConfirmed = true",ui)
+        self.assertNotIn("SessionMx = mxField.Text.Trim();",ui)
+        copy=main.split("if (dialog.ShowDialog(owner)",1)[1].split("private async Task ReviewPublicIpConnectorAsync",1)[0]
+        self.assertIn("!dialog.SelectionConfirmed",copy)
+        self.assertIn("return Task.FromResult(sessionMx)",copy)
+        self.assertIn("Guard();",copy)
+        self.assertLess(copy.index("connectorApproved.Checked = false"),copy.index("outboundPublicIp.Text = chosenIp"))
+        self.assertIn("outboundMxHost.Text = chosenMx",copy)
+        self.assertIn("SaveRoutingChoices();",copy)
+        self.assertNotIn("connectorApproved.Checked = true",copy)
+        self.assertNotIn("outboundCertPath.Clear()",copy)
+        self.assertNotIn("outboundCertKeyPath.Clear()",copy)
+
     def test_new_wizard_requires_full_native_and_package_acceptance(self):
         ci=(ROOT/".github/workflows/ci.yml").read_text()
         for start,end in (("  rc14-native-transaction-fast:","  ubuntu-postfix-smoke:"),
