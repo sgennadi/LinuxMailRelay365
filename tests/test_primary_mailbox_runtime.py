@@ -193,7 +193,8 @@ class ManagedTpmRuntimeTests(unittest.TestCase):
              patch.object(A.R.E,"trusted_directory"), \
              patch.object(A,"read_active",return_value=(raw,self.identity)), \
              patch.object(A.R.E,"active_inventory",return_value=inventory), \
-             patch.object(A,"managed_tpm_snapshot",return_value=credentials), \
+             patch.object(A,"managed_tpm_snapshot",return_value=credentials) as managed, \
+             patch.object(A,"refuse_known_tpm_sandbox") as sandbox, \
              patch.object(A,"check_service_tpm_access") as access, \
              patch.object(A.C,"current",side_effect=AssertionError("no PEM fallback")), \
              patch.object(A.R.E,"secure_read",return_value=b"same installed code"), \
@@ -201,6 +202,7 @@ class ManagedTpmRuntimeTests(unittest.TestCase):
              patch.object(A,"system_executable",return_value=["trusted"]):
             state=A.installed_snapshot(MAIL,TENANT,CLIENT)
             self.assertEqual(state["version"],2)
+            self.assertEqual(sandbox.call_count,2)
             access.assert_called_once_with(998,998,[998],self.public["device"])
             self.assertEqual(state["hardware"]["provider"],"tpm2")
             self.assertNotIn("key_sha256",state)
@@ -212,9 +214,38 @@ class ManagedTpmRuntimeTests(unittest.TestCase):
             with self.assertRaisesRegex(A.Refused,"tpm_service_device_access_requires_review"):
                 A.installed_snapshot(MAIL,TENANT,CLIENT)
             access.side_effect=None
+            managed.reset_mock()
+            access.reset_mock()
+            sandbox.side_effect=A.Refused("tpm_pipe_private_devices_blocked")
+            with self.assertRaisesRegex(A.Refused,"tpm_pipe_private_devices_blocked"):
+                A.installed_snapshot(MAIL,TENANT,CLIENT)
+            managed.assert_not_called()
+            access.assert_not_called()
+            sandbox.side_effect=[None,A.Refused("tpm_pipe_private_devices_blocked")]
+            with self.assertRaisesRegex(A.Refused,"tpm_pipe_private_devices_blocked"):
+                A.installed_snapshot(MAIL,TENANT,CLIENT)
+            sandbox.side_effect=None
             credentials["certificate_sha256"]="f"*64
             with self.assertRaises(A.Refused):
                 A.installed_snapshot(MAIL,TENANT,CLIENT)
+
+    def test_known_private_devices_refuses_but_other_states_are_not_pipe_proof(self):
+        observer=Mock(return_value="private_devices_without_bind")
+        with self.assertRaisesRegex(A.Refused,"tpm_pipe_private_devices_blocked"):
+            A.refuse_known_tpm_sandbox(observer)
+        observer.assert_called_once_with()
+        for state in ("manual_pipe_review_required","unverified"):
+            A.refuse_known_tpm_sandbox(Mock(return_value=state))
+        with self.assertRaisesRegex(A.Refused,"tpm_pipe_sandbox_observation_invalid"):
+            A.refuse_known_tpm_sandbox(Mock(return_value="ready"))
+        auth=Mock(side_effect=AssertionError("must refuse before AUTH"))
+        snapshot=Mock(side_effect=A.Refused("tpm_pipe_private_devices_blocked"))
+        guard=A.RuntimeGuard(TENANT,CLIENT,A.CONFIRM,snapshot=snapshot,auth=auth)
+        with self.assertRaisesRegex(A.Refused,"tpm_pipe_private_devices_blocked"):
+            guard(MAIL)
+        auth.assert_not_called()
+        with self.assertRaisesRegex(A.Refused,"runtime_guard_requires_fresh_review"):
+            guard(MAIL)
 
     def test_tpm_access_checks_exact_credentials_without_tpm_command(self):
         import stat
@@ -284,7 +315,7 @@ class ManagedTpmRuntimeTests(unittest.TestCase):
                     st_mode=stat.S_IFCHR|0o660)
         with patch.object(A.T,"check_hardware"), \
              patch.object(A.T,"DEVICE",Mock(lstat=Mock(return_value=device))), \
-             patch.object(A,"system_executable",return_value=["trusted"]), \
+             patch.object(A.T,"trusted_runtime_tool",return_value=["trusted"]) as tool, \
              patch.object(A.tempfile,"TemporaryDirectory") as temporary, \
              patch.object(A.T,"run_command") as runner, \
              patch.object(A.R.E,"secure_read",return_value=b"public key\n"), \
@@ -298,6 +329,18 @@ class ManagedTpmRuntimeTests(unittest.TestCase):
             openssl.side_effect=[b"different public key",b""]
             with self.assertRaises(A.Refused):
                 A.tpm_public_evidence("0x81010001",self.identity["certificate"])
+
+
+            tool.assert_called_with(A.T.COMMANDS["readpublic"])
+            openssl.side_effect=[b"public key\n",b""]
+            tool.side_effect=[["original-alias-and-target"],["changed-alias-and-target"]]
+            with self.assertRaisesRegex(A.Refused,"tpm_readpublic_changed"):
+                A.tpm_public_evidence("0x81010001",self.identity["certificate"])
+            runner.reset_mock()
+            tool.side_effect=A.T.Refused("unsafe_tpm2_or_openssl_utility")
+            with self.assertRaisesRegex(A.Refused,"tpm_readpublic_utility_unverified"):
+                A.tpm_public_evidence("0x81010001",self.identity["certificate"])
+            runner.assert_not_called()
 
 
 class PrimarySelinuxReadinessTests(unittest.TestCase):
@@ -344,6 +387,54 @@ class PrimarySelinuxReadinessTests(unittest.TestCase):
         self.assertEqual(S.credential_paths(hardware)[0],"managed_tpm2_reference")
         hardware["signer"]["provider"]="pkcs11"
         self.assertEqual(S.credential_paths(hardware)[0],"custom_hardware")
+
+    def test_tpm_pipe_sandbox_reports_only_bounded_unit_observation(self):
+        S=self.S
+        values=dict.fromkeys(S.P.TPM_UNIT_SCALARS,"")
+        values.update(LoadState="loaded",PrivateDevices="yes",DevicePolicy="closed")
+        def run(overrides=None,arrays=None):
+            effective=dict(values,**(overrides or {}))
+            replies={name:signature+" 0\n" for name,(signature,width) in S.P.TPM_UNIT_ARRAYS.items()}
+            replies.update(arrays or {})
+            def command(tool,args):
+                if tool=="systemctl":
+                    self.assertEqual(args,["show","--all","postfix.service"]+
+                                     ["--property="+k for k in S.P.TPM_UNIT_SCALARS])
+                    return "".join(k+"="+v+"\n" for k,v in effective.items())
+                self.assertEqual(tool,"busctl")
+                self.assertEqual(args[:-1],["--system","--no-pager","get-property",
+                                 "org.freedesktop.systemd1",
+                                 "/org/freedesktop/systemd1/unit/postfix_2eservice",
+                                 "org.freedesktop.systemd1.Service"])
+                return replies[args[-1]]
+            return Mock(side_effect=command)
+        command=run()
+        self.assertEqual(S.P.tpm_pipe_sandbox(command),"private_devices_without_bind")
+        self.assertEqual(command.call_count,10)
+        for overrides in ({"PrivateDevices":"no"},{"RootImage":"/private/image"}):
+            self.assertEqual(S.P.tpm_pipe_sandbox(run(overrides)),"manual_pipe_review_required")
+        for arrays in (
+                {"BindPaths":'a(ssbt) 1 "/dev/tpmrm0" "/dev/tpmrm0" false 16384\n'},
+                {"TemporaryFileSystem":'a(ss) 1 "/dev" "mode=755"\n'}):
+            self.assertEqual(S.P.tpm_pipe_sandbox(run(arrays=arrays)),"manual_pipe_review_required")
+        # DeviceAllow alone cannot make a device visible in a private /dev.
+        self.assertEqual(S.P.tpm_pipe_sandbox(run(arrays={"DeviceAllow":
+                         'a(ss) 1 "/dev/tpmrm0" "rw"\n'})),"private_devices_without_bind")
+        for overrides in ({"LoadState":"not-found"},{"DevicePolicy":"unexpected"}):
+            self.assertEqual(S.P.tpm_pipe_sandbox(run(overrides)),"unverified")
+        for raw in ("","as 0\n","a(ssbt) 1\n",'a(ssbt) 1 "a" "b" maybe 0\n',
+                    'a(ssbt) 1 "a" "b" false 18446744073709551616\n',
+                    'a(ssbt) 0\nextra\n','a(ssbt) 1 "a\\n" "b" false 0\n'):
+            self.assertEqual(S.P.tpm_pipe_sandbox(run(arrays={"BindPaths":raw})),"unverified")
+        good=run()
+        changed=run({"PrivateDevices":"no"})
+        calls=0
+        def drift(tool,args):
+            nonlocal calls
+            calls+=1
+            return (good if calls<=5 else changed)(tool,args)
+        self.assertEqual(S.P.tpm_pipe_sandbox(drift),"unverified")
+        self.assertEqual(S.P.tpm_pipe_sandbox(Mock(side_effect=S.P.Refused("private detail"))),"unverified")
 
     def test_report_is_read_only_and_fails_on_observed_drift(self):
         S=self.S
