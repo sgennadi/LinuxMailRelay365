@@ -302,7 +302,9 @@ jobs:
       github.ref == 'refs/heads/feature/post-rc17-sendmail-v2' ||
       github.event.pull_request.head.ref == 'feature/post-rc17-sendmail-v2' ||
       github.ref == 'refs/heads/release/v0.1.1-rc.19' ||
-      github.event.pull_request.head.ref == 'release/v0.1.1-rc.19'
+      github.event.pull_request.head.ref == 'release/v0.1.1-rc.19' ||
+      github.ref == 'refs/heads/feature/rc21-integrated-candidate' ||
+      github.event.pull_request.head.ref == 'feature/rc21-integrated-candidate'
     runs-on: ubuntu-24.04
     timeout-minutes: 8
     steps:
@@ -1828,6 +1830,9 @@ jobs:
     uses: ./.github/workflows/rocky-enforcing-vm.yml
     with:
       primary-mailbox-acceptance: true
+      queue-acceptance: true
+      client-tls-acceptance: true
+      native-tpm-provider-acceptance: true
       # Preserve full TPM interruption/reboot/resume acceptance on the integrated candidate.
       interrupted-tpm-recovery-acceptance: true
 
@@ -1836,11 +1841,10 @@ jobs:
     name: Assemble verified unsigned lab artifact (no release)
     if: >-
       github.event_name == 'push' &&
-      (github.ref == 'refs/heads/feature/primary-postfix-m365-test-readiness' ||
-      github.ref == 'refs/heads/feature/primary-postfix-m365-verified-lab-artifact' ||
-      github.ref == 'refs/heads/feature/rc21-integrated-candidate')
+      github.ref == 'refs/heads/feature/rc21-integrated-candidate'
     needs:
       - linux-tests
+      - rc14-native-transaction-fast
       - windows-build
       - primary-tpm-broker-package
       - ubuntu-real-proof-timer-systemd
@@ -1867,6 +1871,8 @@ jobs:
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
           python3 -B -m unittest discover -v -s tests -p test_verified_lab_artifact.py
+          python3 -B -m unittest discover -v -s tests -p test_updater_preview17.py
+          python3 -B -m unittest discover -v -s tests -p test_rc19_release_contract.py
       - uses: actions/download-artifact@v6
         with:
           name: LinuxMailRelay365-preview-builds

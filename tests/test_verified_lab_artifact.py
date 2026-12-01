@@ -115,12 +115,33 @@ class LabArtifactTests(unittest.TestCase):
                     L.assemble(root, Path(d) / "refused", pages(), SHA, 10, 1, "owner/repo", proof)
                 self.assertFalse((Path(d) / "refused").exists())
 
+    def test_full_rc21_native_gate_inherits_rc20_checks(self):
+        ci = (ROOT / ".github/workflows/ci.yml").read_text()
+        vm = (ROOT / ".github/workflows/rocky-enforcing-vm.yml").read_text()
+        caller = ci.split("  primary-mailbox-test-readiness-vm:", 1)[1].split(
+            "  verified-lab-artifact:", 1)[0]
+        for name in ("queue-acceptance", "client-tls-acceptance",
+                     "native-tpm-provider-acceptance", "primary-mailbox-acceptance",
+                     "interrupted-tpm-recovery-acceptance"):
+            self.assertIn(name + ": true", caller)
+        self.assertIn("inputs.native-tpm-provider-acceptance ||", vm)
+        self.assertIn("rc14-native-transaction-fast", L.REQUIRED)
+        provider = L.GATE + "Rocky 10.3 native OpenSSL TPM2 provider acceptance (swtpm)"
+        bad = pages()
+        job = next(j for j in bad[0]["jobs"] if j["name"] == provider)
+        job["conclusion"] = "skipped"
+        with self.assertRaises(ValueError):
+            L.verify_jobs(bad, SHA, 10, 1)
+        boot = (ROOT / "tests/rocky_vm_boot_enforcing.sh").read_text()
+        self.assertIn("LMR365_VM_VTPM_NATIVE_SANDBOX=private_devices_without_bind", boot)
+
     def test_workflow_gates_upload(self):
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
         job = ci.split("  verified-lab-artifact:", 1)[1].split(
             "\n  primary-tpm-broker-interrupted-recovery-vm:", 1)[0]
         self.assertIn("      - primary-mailbox-test-readiness-vm", job)
         self.assertIn("      - windows-build", job)
+        self.assertIn("      - rc14-native-transaction-fast", job)
         self.assertIn("--upgrade-receipt out/upgrade-proof/rc21-upgrade-receipt.json", job)
         self.assertIn("      - primary-tpm-broker-package", job)
         self.assertIn("/attempts/$GITHUB_RUN_ATTEMPT/jobs", job)

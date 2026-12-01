@@ -10,9 +10,10 @@ from zipfile import ZipFile
 
 GATE = "Same-commit Rocky Enforcing primary mailbox review gate / "
 REQUIRED = (
-    "linux-tests", "windows-build", "primary-tpm-broker-package",
+    "linux-tests", "windows-build", "primary-tpm-broker-package", "rc14-native-transaction-fast",
     GATE + "Verify nested KVM availability on GitHub-hosted Ubuntu",
     GATE + "Rocky 10.3 TPM Broker real reboot and conditional recovery (swtpm)",
+    GATE + "Rocky 10.3 native OpenSSL TPM2 provider acceptance (swtpm)",
 )
 ARCHES = ("win-x64", "win-arm64")
 STATUS = "STATUS=preview_unsigned_not_for_production"
@@ -142,7 +143,7 @@ def assemble(root, output, pages, sha, run_id, attempt, repository, upgrade_rece
         "candidate_version": CANDIDATE_VERSION, "upgrade_rehearsal": upgrade,
         "unsigned": True, "production_ready": False, "live_m365_verified": False,
         "physical_tpm_verified": False, "hardware_gui_verified": False,
-        "scope": "disposable lab; native Postfix Enforcing and virtual TPM recovery",
+        "scope": "disposable lab; native Postfix Enforcing, queue/TLS, native virtual TPM provider and broker recovery",
     }
     (output / "lab-acceptance.json").write_text(
         json.dumps(receipt, sort_keys=True, indent=2) + "\n", encoding="utf-8")
@@ -150,8 +151,8 @@ def assemble(root, output, pages, sha, run_id, attempt, repository, upgrade_rece
         "UNSIGNED LAB CANDIDATE - NOT STABLE\n"
         "Commit: " + sha + "\nCI: " + url + " (attempt " + str(attempt) + ")\n"
         "Extract the ZIP for your architecture into a separate test directory.\n"
-        "Do not use the in-app Preview/RC updater during this test; the embedded\n"
-        "version may be older than the published release catalog.\n"
+        "RC21: disposable x64 RC20 replacement and rollback verified.\n"
+        "Interactive updater helper is not tested; this is not a published release.\n"
         "Use a disposable Linux lab with an independent backup. SELinux Enforcing\n"
         "primary offline transaction is experimental and PEM-only.\n"
         "No live tenant AUTH, Microsoft 365 delivery, physical TPM or hardware GUI\n"

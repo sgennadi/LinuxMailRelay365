@@ -78,6 +78,10 @@ on:
         description: Verify native primary mailbox review, restore and pipe-domain behavior under Enforcing
         type: boolean
         default: false
+      native-tpm-provider-acceptance:
+        description: Require an independent native Rocky 10 TPM2 OpenSSL provider acceptance
+        type: boolean
+        default: false
       client-tls-acceptance:
         description: Verify outbound Postfix TLS client certificate in a disposable VM
         type: boolean
@@ -126,7 +130,7 @@ jobs:
 
   kvm-native-tpm-provider:
     name: Rocky 10.3 native OpenSSL TPM2 provider acceptance (swtpm)
-    if: github.ref_name == 'feature/primary-tpm-virtual-device' || github.ref_name == 'feature/primary-tpm-provider-isolated' || github.ref_name == 'feature/primary-tpm-pipe-enforcing' || github.ref_name == 'feature/primary-tpm-broker-fixture' || github.ref_name == 'feature/primary-tpm-broker-protocol' || github.ref_name == 'feature/primary-tpm-broker-native-cutover' || github.ref_name == 'feature/primary-tpm-broker-integrated-acceptance'
+    if: inputs.native-tpm-provider-acceptance || github.ref_name == 'feature/primary-tpm-virtual-device' || github.ref_name == 'feature/primary-tpm-provider-isolated' || github.ref_name == 'feature/primary-tpm-pipe-enforcing' || github.ref_name == 'feature/primary-tpm-broker-fixture' || github.ref_name == 'feature/primary-tpm-broker-protocol' || github.ref_name == 'feature/primary-tpm-broker-native-cutover' || github.ref_name == 'feature/primary-tpm-broker-integrated-acceptance'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:

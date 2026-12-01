@@ -281,6 +281,9 @@ VTPM_SETUP
         'LMR365_VM_VTPM_CLOUD_OR_MAIL_TESTED=no'; do
         grep -Fxq "$expected" "$work/vtpm-receipt"
     done
+    if test "$expected_version" = 10.3; then
+        grep -Fxq 'LMR365_VM_VTPM_NATIVE_SANDBOX=private_devices_without_bind' "$work/vtpm-receipt"
+    fi
     # BEGIN VTPM_PROVIDER_RECEIPT_CHECK
     if test "${LMR365_KVM_VTPM_PROVIDER_REQUIRED:-false}" = true; then
         grep -Fxq 'LMR365_VM_VTPM_PROVIDER=native_openssl3_provider' "$work/vtpm-receipt"
