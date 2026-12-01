@@ -314,10 +314,35 @@ def bound_enforcing_plan(config,mailbox,runtime,policy,guard,identity_reader):
     return revision,info,files
 
 
+def enforcing_runtime_evidence():
+    probe=load("primary_enforcing_review_labels","inspect-primary-mailbox-selinux.py")
+    try:
+        return probe.enforcing_review_evidence()
+    except (OSError,ValueError,RuntimeError,TypeError,KeyError,
+            probe.P.Refused,probe.T.Refused,subprocess.SubprocessError):
+        raise X.Refused("enforcing_review_policy_unverified") from None
+
+
 def enforcing_review_host(config,queue,parent,mailbox,tenant,client,confirmation):
     A.need(confirmation==ENFORCING_REVIEW,"explicit_enforcing_review_required")
+    policy,guard=native_selinux_offline(config,queue,parent)
+    guard()
+    labels=enforcing_runtime_evidence()
+    guard()
     runtime=A.RuntimeGuard(tenant,client,A.CONFIRM)
-    revision,info,_=native_enforcing_plan(config,queue,parent,mailbox,runtime)
+
+    def checked_runtime(selected):
+        guard()
+        X.need(enforcing_runtime_evidence()==labels,"enforcing_review_policy_changed")
+        guard()
+        return runtime(selected)
+
+    revision,info,_=bound_enforcing_plan(config,mailbox,checked_runtime,policy,guard,
+                                          X.R.identity_snapshot)
+    X.need(info["identity_sha256"]==labels["identity_sha256"] and
+           info["selinux"]==policy.initial and enforcing_runtime_evidence()==labels,
+           "enforcing_review_evidence_unverified")
+    guard()
     # Separate diagnostic namespace. Never return an actionable backup SHA.
     return X.digest({"diagnostic":"primary_enforcing_review_only","plan":revision}),info["runtime_sha256"]
 
@@ -528,6 +553,11 @@ def parse_request(args):
 REVIEW_GUIDANCE={
     "unsupported_service_account_or_groups":"service_account_review",
     "tpm_service_device_access_requires_review":"tpm_device_access_review",
+    "tpm_pipe_private_devices_blocked":"tpm_pipe_sandbox_blocked",
+    "tpm_readpublic_utility_unverified":"tpm_tool_review",
+    "enforcing_review_policy_unverified":"enforcing_label_review",
+    "enforcing_review_policy_changed":"enforcing_label_review",
+    "enforcing_review_evidence_unverified":"enforcing_label_review",
     "tpm_resource_manager_changed":"tpm_device_changed",
     "invalid_tpm_resource_manager_fingerprint":"tpm_device_metadata_review",
     "selinux_metadata_restore_not_implemented":"selinux_offline_blocked",

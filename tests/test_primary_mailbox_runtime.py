@@ -676,6 +676,31 @@ class NativePrimarySelinuxAdapterTests(unittest.TestCase):
             with self.assertRaises(CLI.X.Refused):
                 CLI.native_enforcing_plan(7,8,9,MAIL,runtime,identity)
 
+    def test_enforcing_product_review_pins_policy_and_does_not_export_apply_revision(self):
+        revision="a"*64
+        labels={"identity_sha256":"c"*64}
+        policy,guard=Mock(),Mock()
+        info={"identity_sha256":"c"*64,"selinux":policy.initial,"runtime_sha256":"b"*64}
+        runtime=Mock(return_value="b"*64)
+        def plan(config,mailbox,checked,selected_policy,maintenance,reader):
+            self.assertEqual(checked(mailbox),"b"*64)
+            return revision,info,{}
+        with patch.object(CLI,"native_selinux_offline",return_value=(policy,guard)), \
+             patch.object(CLI,"enforcing_runtime_evidence",return_value=labels) as observed, \
+             patch.object(A,"RuntimeGuard",return_value=runtime), \
+             patch.object(CLI,"bound_enforcing_plan",side_effect=plan), \
+             patch.object(CLI.X,"apply",side_effect=AssertionError("no Apply")), \
+             patch.object(CLI.X,"restore",side_effect=AssertionError("no Restore")), \
+             patch.object(CLI.X,"save_backup",side_effect=AssertionError("no backup")):
+            diagnostic,auth=CLI.enforcing_review_host(7,8,9,MAIL,TENANT,CLIENT,CLI.ENFORCING_REVIEW)
+            self.assertNotEqual(diagnostic,revision)
+            self.assertEqual(auth,"b"*64)
+            runtime.reset_mock()
+            observed.side_effect=[labels,{"identity_sha256":"d"*64}]
+            with self.assertRaisesRegex(CLI.X.Refused,"enforcing_review_policy_changed"):
+                CLI.enforcing_review_host(7,8,9,MAIL,TENANT,CLIENT,CLI.ENFORCING_REVIEW)
+            runtime.assert_not_called()
+
     def test_only_exact_config_and_recovery_policy_paths(self):
         command=Mock(return_value="system_u:object_r:postfix_etc_t:s0\n")
         expected=CLI.X.T.checked_label(b"system_u:object_r:postfix_etc_t:s0\0")
@@ -937,6 +962,8 @@ class OfflineReviewIntegrationTests(unittest.TestCase):
             for kind,reason,code in (
                     (A.Refused,"unsupported_service_account_or_groups","service_account_review"),
                     (A.Refused,"tpm_service_device_access_requires_review","tpm_device_access_review"),
+                    (A.Refused,"tpm_pipe_private_devices_blocked","tpm_pipe_sandbox_blocked"),
+                    (A.Refused,"tpm_readpublic_utility_unverified","tpm_tool_review"),
                     (A.Refused,"tpm_resource_manager_changed","tpm_device_changed"),
                     (A.Refused,"invalid_tpm_resource_manager_fingerprint","tpm_device_metadata_review"),
                     (CLI.O.Refused,"selinux_metadata_restore_not_implemented","selinux_offline_blocked"),

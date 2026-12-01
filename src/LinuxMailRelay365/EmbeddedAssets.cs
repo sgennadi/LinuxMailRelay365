@@ -501,7 +501,12 @@ internal static class EmbeddedAssets
     internal static string BuildPrimaryMailboxEnforcingReview(string mailbox,Guid tenant,Guid client,string nonce,string confirmation)
     {
         string args=PrimaryMailboxOfflineClient.EnforcingReviewArguments(mailbox,tenant,client,nonce,confirmation);
-        return PrimaryMailboxBundle(false).Append("/usr/bin/python3 -I -B \"$work/manage-primary-mailbox-offline.py\" ")
+        var script=PrimaryMailboxBundle(false);
+        const string file="inspect-primary-mailbox-selinux.py";
+        script.Append("base64 -d > \"$work/").Append(file).Append("\" <<'LMR365_PRIMARY_SELINUX_ASSET'\n")
+            .Append(Encode(Text("LinuxMailRelay365.linux."+file)))
+            .Append("\nLMR365_PRIMARY_SELINUX_ASSET\n");
+        return script.Append("/usr/bin/python3 -I -B \"$work/manage-primary-mailbox-offline.py\" ")
             .Append(args).Append('\n').ToString();
     }
 
