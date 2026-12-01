@@ -77,7 +77,8 @@ internal sealed class SmtpPublicIpConnectorDialog : Form
             catch (Exception ex)
             {
                 status.ForeColor = Color.DarkOrange;
-                status.Text = "Unavailable or uncertain: " + ex.GetType().Name + ". Reinspect before retrying.";
+                status.Text = "Unavailable or uncertain. Reinspect before retrying.";
+                report.Text = ExchangePowerShell.Guidance(ex);
             }
             finally { busy = false; Update(); }
         }

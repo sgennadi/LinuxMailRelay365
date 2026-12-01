@@ -475,6 +475,7 @@ internal static class EmbeddedAssets
     internal static string CloudSecurityProbe => Text("LinuxMailRelay365.windows.cloud-security-probe.ps1");
     internal static string ExchangeMessageTrace => Text("LinuxMailRelay365.windows.exchange-message-trace.ps1");
     internal static string TenantConnectorManager => Text("LinuxMailRelay365.windows.tenant-connector-manager.ps1");
+    internal static string AcceptedDomainsInspector => Text("LinuxMailRelay365.windows.accepted-domains.ps1");
     internal static string CloudObjectsInspector => Text("LinuxMailRelay365.windows.cloud-objects-inspector.ps1");
     internal static string MultiMailboxSmtpScopeManager => Text("LinuxMailRelay365.windows.multi-mailbox-smtp-scope.ps1");
     internal static string PrimaryCloudMailboxManager => Text("LinuxMailRelay365.windows.primary-cloud-mailbox.ps1");

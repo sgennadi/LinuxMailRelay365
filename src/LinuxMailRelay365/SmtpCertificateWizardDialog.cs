@@ -12,16 +12,16 @@ internal sealed class SmtpCertificateWizardDialog : Form
     internal SmtpConnectorIdentity Identity => (SmtpConnectorIdentity)identity.SelectedIndex;
     internal SmtpCertificateSource Source => (SmtpCertificateSource)source.SelectedIndex;
 
-    internal SmtpCertificateWizardDialog(Func<Task<string>> discover, Func<string, string, string, string, Task<string>> validate, Func<System.Security.Cryptography.X509Certificates.X509Certificate2, System.Security.Cryptography.X509Certificates.X509Certificate2Collection, string, Task<string>> transfer, Func<string, Task<string>> inspectAcme, Func<string, string, Task<string>> discoverAcmeProvider, Func<string, string, Task<string>> reviewAcmeIssuance, string acceptedDomain, Func<Task<string>> inspectRenewal, Func<string?, Task<string>> dryRun, Func<string, string?, string?, string?, Task<string>> rotateTls, Func<string, string?, Task<string>> systemd, Func<Form, string, Task> bindExchange, Action<Form, string> deliveryProbe, string configuredMx = "", Func<Form, string, string, bool, Task>? stagedConnector = null, Func<Form, Task>? manageConnectors = null, Func<Form, string, Task<string>>? publicIpConnector = null, Func<Form, string, Task>? primaryAudit = null, Func<Form, string, Task>? primaryOffline = null)
+    internal SmtpCertificateWizardDialog(Func<Task<string>> discover, Func<string, string, string, string, Task<string>> validate, Func<System.Security.Cryptography.X509Certificates.X509Certificate2, System.Security.Cryptography.X509Certificates.X509Certificate2Collection, string, Task<string>> transfer, Func<string, Task<string>> inspectAcme, Func<string, string, Task<string>> discoverAcmeProvider, Func<string, string, Task<string>> reviewAcmeIssuance, string acceptedDomain, Func<Task<string>> inspectRenewal, Func<string?, Task<string>> dryRun, Func<string, string?, string?, string?, Task<string>> rotateTls, Func<string, string?, Task<string>> systemd, Func<Form, string, Task> bindExchange, Action<Form, string> deliveryProbe, string configuredMx = "", Func<Form, string, string, bool, Task>? stagedConnector = null, Func<Form, Task>? manageConnectors = null, Func<Form, string, Task<string>>? publicIpConnector = null, Func<Form, string, Task>? primaryAudit = null, Func<Form, string, Task>? primaryOffline = null, Func<Form, Task<string?>>? chooseDomain = null)
     {
         Text = "SMTP Relay Connector | Setup plan";
         StartPosition = FormStartPosition.CenterParent;
         AutoScaleMode = AutoScaleMode.Dpi;
         ClientSize = new Size(740, 520);
         MinimumSize = new Size(460, 350);
-        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 20, Padding = new Padding(16), AutoScroll = true };
+        var layout = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 1, RowCount = 21, Padding = new Padding(16), AutoScroll = true };
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        for (int i = 0; i < 20; i++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        for (int i = 0; i < 21; i++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         bool working = false;
         // Event handlers are registered before all controls exist. Assign the
         // complete refresh delegate only after every captured control is initialized.
@@ -212,7 +212,7 @@ internal sealed class SmtpCertificateWizardDialog : Form
             if (working || manageConnectors is null) return;
             SetWorking(true);
             try { await manageConnectors(this); }
-            catch (Exception ex) { if (!IsDisposed) MessageBox.Show(this, "Connector inventory refused: " + ex.GetType().Name); }
+            catch (Exception ex) { if (!IsDisposed) MessageBox.Show(this, ExchangePowerShell.Guidance(ex), "Exchange Connector inventory"); }
             finally { if (!IsDisposed) SetWorking(false); }
         };
         layout.Controls.Add(manage, 0, 15);
@@ -221,8 +221,11 @@ internal sealed class SmtpCertificateWizardDialog : Form
         {
             if (working || publicIpConnector is null || Identity != SmtpConnectorIdentity.PublicIp) return;
             SetWorking(true);
-            try { sessionMx = await publicIpConnector(this, sessionMx); }
-            catch (Exception ex) { if (!IsDisposed) MessageBox.Show(this, "Public IP Connector workflow refused: " + ex.GetType().Name); }
+            try {
+                if(Uri.CheckHostName(acceptedDomain)!=UriHostNameType.Dns && !await SelectDomainAsync())return;
+                sessionMx = await publicIpConnector(this, sessionMx);
+            }
+            catch (Exception ex) { if (!IsDisposed) MessageBox.Show(this, ExchangePowerShell.Guidance(ex), "Public IP Connector"); }
             finally { if (!IsDisposed) SetWorking(false); }
         };
         layout.Controls.Add(publicIp, 0, 16);
@@ -246,12 +249,29 @@ internal sealed class SmtpCertificateWizardDialog : Form
             finally { if (!IsDisposed) SetWorking(false); }
         };
         layout.Controls.Add(offline, 0, 18);
+        var selectDomain = new Button { Text = "Read / select Accepted Domain", AutoSize = true };
+        async Task<bool> SelectDomainAsync()
+        {
+            if(chooseDomain is null)return false;
+            string? selected=await chooseDomain(this);
+            if(selected is null)return false;
+            if(acceptedDomain!=selected){acceptedDomain=selected;sessionMx="";}
+            return true;
+        }
+        selectDomain.Click+=async (_,_)=>{
+            if(working)return;
+            SetWorking(true);
+            try{await SelectDomainAsync();}
+            catch(Exception ex){MessageBox.Show(this,ExchangePowerShell.Guidance(ex),"Accepted Domains");}
+            finally{if(!IsDisposed)SetWorking(false);}
+        };
+        layout.Controls.Add(selectDomain,0,19);
         var close = new Button { Text = "Close", AutoSize = true, DialogResult = DialogResult.Cancel };
         var back = new Button { Text = "Back", AutoSize = true };
         var next = new Button { Text = "Next", AutoSize = true };
         var navigation = new FlowLayoutPanel { Dock = DockStyle.Fill, AutoSize = true, WrapContents = true };
         navigation.Controls.AddRange([back, next, close]);
-        layout.Controls.Add(navigation, 0, 19);
+        layout.Controls.Add(navigation, 0, 20);
         Controls.Add(layout);
         CancelButton = close;
 
@@ -282,6 +302,8 @@ internal sealed class SmtpCertificateWizardDialog : Form
                 audit.Visible = primaryAudit is not null && (first || deployment || stage == SmtpWorkflowStage.Delivery);
                 offline.Visible = primaryOffline is not null && !certificate && stage == SmtpWorkflowStage.Delivery;
                 renewal.Visible = scheduler.Visible = maintenance;
+                selectDomain.Visible = chooseDomain is not null && (first || material || deployment || exchange);
+                selectDomain.Enabled = !working;
                 manage.Visible = manageConnectors is not null && (first || deployment || exchange);
                 publicIp.Visible = publicIpConnector is not null && first && !certificate;
                 foreach (Control control in new Control[] { identity, source, domain, scan, check, import,

@@ -5229,6 +5229,7 @@ internal sealed partial class MainForm : Form
     {
         if (action is not ("Inspect" or "Preview" or "Apply"))
             throw new ArgumentException("Unsupported tenant Connector action.");
+        await ExchangePowerShell.EnsureAvailableAsync();
         var scriptPath = Path.Combine(dataDirectory, "Manage-LinuxMailRelay365Connector.ps1");
         var reportPath = Path.Combine(dataDirectory, "connector-result-" +
             Guid.NewGuid().ToString("N") + ".txt");
@@ -5267,8 +5268,7 @@ internal sealed partial class MainForm : Form
         }
         try
         {
-            using var process = Process.Start(psi) ??
-                throw new InvalidOperationException("PowerShell 7 did not start.");
+            using var process = ExchangePowerShell.Start(psi);
             await process.WaitForExitAsync();
             if (process.ExitCode != 0)
                 throw new InvalidOperationException("Exchange Online Connector command failed. Review the PowerShell 7 console; no success claimed.");

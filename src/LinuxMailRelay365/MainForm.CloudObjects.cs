@@ -116,6 +116,7 @@ internal sealed partial class MainForm
             auditMailbox = requestedMailbox;
             auditEnterprise = enterprise;
         }
+        await ExchangePowerShell.EnsureAvailableAsync();
         Directory.CreateDirectory(dataDirectory);
         string script = Path.Combine(dataDirectory, "Inspect-LinuxMailRelay365Objects.ps1");
         string report = Path.Combine(dataDirectory,
@@ -152,8 +153,7 @@ internal sealed partial class MainForm
         WriteLine("Microsoft 365 object audit: interactive admin sign-in; exact tenant-bound and read-only.");
         try
         {
-            using var process = Process.Start(psi) ??
-                throw new InvalidOperationException("PowerShell 7 did not start.");
+            using var process = ExchangePowerShell.Start(psi);
             await process.WaitForExitAsync();
             if (process.ExitCode != 0)
                 throw new InvalidOperationException(

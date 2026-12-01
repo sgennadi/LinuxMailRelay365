@@ -287,7 +287,8 @@ internal sealed partial class MainForm
                     owner => InspectWizardConnectorsAsync(owner, context),
                     (owner, mx) => OpenPublicIpConnectorAsync(owner, context, mx),
                     (owner, mx) => OpenPrimaryPostfixAuditAsync(owner, context, mx),
-                    (owner, mx) => OpenPrimaryEopOfflineAsync(owner, context, mx));
+                    (owner, mx) => OpenPrimaryEopOfflineAsync(owner, context, mx),
+                    owner => SelectSmtpAcceptedDomainAsync(owner, context));
                 dialog.ShowDialog(this);
             };
             AddLine(page, smtp);
