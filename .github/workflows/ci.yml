@@ -1768,7 +1768,9 @@ jobs:
       github.ref == 'refs/heads/feature/primary-postfix-m365-test-readiness' ||
       github.event.pull_request.head.ref == 'feature/primary-postfix-m365-test-readiness' ||
       github.ref == 'refs/heads/feature/primary-postfix-m365-verified-lab-artifact' ||
-      github.event.pull_request.head.ref == 'feature/primary-postfix-m365-verified-lab-artifact'
+      github.event.pull_request.head.ref == 'feature/primary-postfix-m365-verified-lab-artifact' ||
+      github.ref == 'refs/heads/feature/rc21-integrated-candidate' ||
+      github.event.pull_request.head.ref == 'feature/rc21-integrated-candidate'
     permissions:
       contents: read
     uses: ./.github/workflows/rocky-enforcing-vm.yml
@@ -1783,7 +1785,8 @@ jobs:
     if: >-
       github.event_name == 'push' &&
       (github.ref == 'refs/heads/feature/primary-postfix-m365-test-readiness' ||
-      github.ref == 'refs/heads/feature/primary-postfix-m365-verified-lab-artifact')
+      github.ref == 'refs/heads/feature/primary-postfix-m365-verified-lab-artifact' ||
+      github.ref == 'refs/heads/feature/rc21-integrated-candidate')
     needs:
       - linux-tests
       - windows-build

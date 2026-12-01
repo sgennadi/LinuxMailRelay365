@@ -409,23 +409,23 @@ class PrimarySelinuxReadinessTests(unittest.TestCase):
                 return replies[args[-1]]
             return Mock(side_effect=command)
         command=run()
-        self.assertEqual(S.P.tpm_pipe_sandbox(command),"private_devices_without_bind")
+        self.assertEqual(S.tpm_pipe_sandbox(command),"private_devices_without_bind")
         self.assertEqual(command.call_count,10)
         for overrides in ({"PrivateDevices":"no"},{"RootImage":"/private/image"}):
-            self.assertEqual(S.P.tpm_pipe_sandbox(run(overrides)),"manual_pipe_review_required")
+            self.assertEqual(S.tpm_pipe_sandbox(run(overrides)),"manual_pipe_review_required")
         for arrays in (
                 {"BindPaths":'a(ssbt) 1 "/dev/tpmrm0" "/dev/tpmrm0" false 16384\n'},
                 {"TemporaryFileSystem":'a(ss) 1 "/dev" "mode=755"\n'}):
-            self.assertEqual(S.P.tpm_pipe_sandbox(run(arrays=arrays)),"manual_pipe_review_required")
+            self.assertEqual(S.tpm_pipe_sandbox(run(arrays=arrays)),"manual_pipe_review_required")
         # DeviceAllow alone cannot make a device visible in a private /dev.
-        self.assertEqual(S.P.tpm_pipe_sandbox(run(arrays={"DeviceAllow":
+        self.assertEqual(S.tpm_pipe_sandbox(run(arrays={"DeviceAllow":
                          'a(ss) 1 "/dev/tpmrm0" "rw"\n'})),"private_devices_without_bind")
         for overrides in ({"LoadState":"not-found"},{"DevicePolicy":"unexpected"}):
-            self.assertEqual(S.P.tpm_pipe_sandbox(run(overrides)),"unverified")
+            self.assertEqual(S.tpm_pipe_sandbox(run(overrides)),"unverified")
         for raw in ("","as 0\n","a(ssbt) 1\n",'a(ssbt) 1 "a" "b" maybe 0\n',
                     'a(ssbt) 1 "a" "b" false 18446744073709551616\n',
                     'a(ssbt) 0\nextra\n','a(ssbt) 1 "a\\n" "b" false 0\n'):
-            self.assertEqual(S.P.tpm_pipe_sandbox(run(arrays={"BindPaths":raw})),"unverified")
+            self.assertEqual(S.tpm_pipe_sandbox(run(arrays={"BindPaths":raw})),"unverified")
         good=run()
         changed=run({"PrivateDevices":"no"})
         calls=0
@@ -433,8 +433,8 @@ class PrimarySelinuxReadinessTests(unittest.TestCase):
             nonlocal calls
             calls+=1
             return (good if calls<=5 else changed)(tool,args)
-        self.assertEqual(S.P.tpm_pipe_sandbox(drift),"unverified")
-        self.assertEqual(S.P.tpm_pipe_sandbox(Mock(side_effect=S.P.Refused("private detail"))),"unverified")
+        self.assertEqual(S.tpm_pipe_sandbox(drift),"unverified")
+        self.assertEqual(S.tpm_pipe_sandbox(Mock(side_effect=S.P.Refused("private detail"))),"unverified")
 
     def test_report_is_read_only_and_fails_on_observed_drift(self):
         S=self.S
@@ -446,21 +446,124 @@ class PrimarySelinuxReadinessTests(unittest.TestCase):
              patch.object(S.A.pwd,"getpwnam",return_value=Mock(pw_uid=999)), \
              patch.object(S.os,"lstat",return_value=Mock(st_uid=999)):
             result=S.collect("a"*64,lambda:"enforcing",Mock(return_value=raw),sample,
-                             Mock(return_value=(b"private config",identity)))
+                             Mock(return_value=(b"private config",identity)),lambda:S.DATA)
             self.assertEqual(result["status"],"manual_runtime_review_required")
+            self.assertEqual(result["version"],3)
+            self.assertEqual(result["tpm_pipe_sandbox"],"not_checked")
             self.assertRegex(result["config_metadata_sha256"],r"^[a-f0-9]{64}$")
             for flag in ("write_allowed","runtime_verified","changes_applied","mail_sent","network_attempted"):
                 self.assertFalse(result[flag])
             self.assertNotIn("private config",str(result))
             self.assertNotIn(S.ROOT,str(result))
+            hardware=dict(identity)
+            del hardware["private_key"]
+            hardware["certificate"]=S.ROOT+"/hardware-app.crt"
+            hardware["signer"]={"type":"openssl-provider","provider":"tpm2",
+                "key_ref":"handle:0x81010001","provider_config":S.ROOT+"/tpm2.cnf"}
+            with patch.object(S,"tpm_pipe_sandbox",return_value="private_devices_without_bind") as sandbox:
+                observed=S.collect("a"*64,lambda:"enforcing",Mock(return_value=raw),sample,
+                                   Mock(return_value=(b"private hardware config",hardware)),lambda:S.DATA)
+                self.assertEqual(observed["tpm_pipe_sandbox"],"private_devices_without_bind")
+                self.assertFalse(observed["write_allowed"])
+                self.assertFalse(observed["runtime_verified"])
+                sandbox.assert_called_once()
             sample.side_effect=[("policy_match",{"label":"one"})]*len(result["labels"])+[("policy_mismatch",None)]*len(result["labels"])
             with self.assertRaises(ValueError):
                 S.collect("a"*64,lambda:"enforcing",Mock(return_value=raw),sample,
-                          Mock(return_value=(b"private config",identity)))
+                          Mock(return_value=(b"private config",identity)),lambda:S.DATA)
         inactive=S.collect("a"*64,lambda:"inactive_or_unavailable",Mock(side_effect=AssertionError("no commands")),
                            Mock(side_effect=AssertionError("no files")))
         self.assertFalse(inactive["write_allowed"])
         self.assertIsNone(inactive["config_metadata_sha256"])
+
+    def test_enforcing_evidence_pins_runtime_paths_and_ports(self):
+        S=self.S
+        identity=dict(tenant_id=TENANT,client_id=CLIENT,mailbox=MAIL,
+                      certificate=S.ROOT+"/app.crt",private_key=S.ROOT+"/app.key")
+        raw="SELinux Port Type Proto Port Number\nhttp_port_t tcp 443\nsmtp_port_t tcp 587\n"
+        sample=Mock(return_value=("policy_match",{"label":"test","metadata":[1,2]}))
+        cmd=Mock(return_value=raw)
+        read=Mock(return_value=(b"private config",identity))
+        with patch.object(S.A.grp,"getgrnam",return_value=Mock(gr_gid=998)), \
+             patch.object(S.A.pwd,"getpwnam",return_value=Mock(pw_uid=999)), \
+             patch.object(S.os,"lstat",return_value=Mock(st_uid=999)):
+            def observe():
+                return S.enforcing_review_evidence(lambda:"enforcing",cmd,sample,read,lambda:S.DATA)
+            evidence=observe()
+            self.assertEqual(set(evidence["paths"]),set(S.FIXED)|set(S.DYNAMIC))
+            self.assertEqual(evidence["identity_sha256"],S.A.C.sha(b"private config"))
+            self.assertNotIn("private config",str(evidence))
+            sample.return_value=("policy_mismatch",None)
+            with self.assertRaises(ValueError):
+                observe()
+            sample.return_value=("policy_match",{"label":"test","metadata":[1,2]})
+            cmd.return_value=raw+"other_t tcp 587\n"
+            with self.assertRaises(ValueError):
+                observe()
+            cmd.return_value=raw
+            count=len(evidence["paths"])
+            sample.side_effect=[("policy_match",{"label":"first"})]*count+[
+                ("policy_match",{"label":"second"})]*count
+            with self.assertRaisesRegex(ValueError,"policy_changed"):
+                observe()
+
+    def test_native_data_directory_scope_and_owner_permissions(self):
+        S=self.S
+        import stat
+        from types import SimpleNamespace
+        scope=b"mail_owner = postfix\nqueue_directory = /var/spool/postfix\n"
+        native=Mock(return_value=Mock(returncode=0,stderr=b"",
+                                    stdout=b"data_directory = /var/lib/postfix\n"+scope))
+        self.assertEqual(S.native_data_directory(native),S.DATA)
+        native.assert_called_once_with("postconf",("-c","/etc/postfix","-x","data_directory",
+                                                   "mail_owner","queue_directory"))
+        native.return_value.stdout=b"data_directory = /custom/postfix\n"+scope
+        self.assertEqual(S.native_data_directory(native),"/custom/postfix")
+        for output in (b"",b"data_directory = /var/lib/postfix\nmail_owner = postfix\n",
+                       b"data_directory = /var/lib/postfix\ndata_directory = /other\n"+scope,
+                       b"data_directory = /var/lib/postfix\n"+scope.replace(b"mail_owner = postfix",b"mail_owner = other"),
+                       b"data_directory = /var/lib/postfix\n"+scope.replace(b"/var/spool/postfix",b"/custom/queue"),
+                       b"data_directory = /var/lib/postfix\n"+scope+b"mail_owner = postfix\n",
+                       b"data_directory = /var/lib/postfix\n"+scope+b"extra = unexpected\n"):
+            native.return_value.stdout=output
+            with self.assertRaises((ValueError,S.A.R.E.Refused)):
+                S.native_data_directory(native)
+        native.return_value.stdout=b"data_directory = /var/lib/postfix\n"+scope
+        native.return_value.stderr=b"warning: fixture"
+        with self.assertRaises(ValueError):
+            S.native_data_directory(native)
+        native.return_value.stderr=b""
+        native.return_value.returncode=1
+        with self.assertRaises(ValueError):
+            S.native_data_directory(native)
+        for owner,mode,ok in ((999,0o700,True),(999,0o755,True),(0,0o755,False),
+                              (999,0o500,False),(999,0o600,False),
+                              (999,0o770,False),(999,0o777,False)):
+            meta=SimpleNamespace(st_uid=owner,st_mode=stat.S_IFDIR|mode)
+            self.assertEqual(S.data_directory_mode_ok(meta,999),ok)
+        identity=dict(tenant_id=TENANT,client_id=CLIENT,mailbox=MAIL,
+                      certificate=S.ROOT+"/app.crt",private_key=S.ROOT+"/app.key")
+        raw="SELinux Port Type Proto Port Number\nhttp_port_t tcp 443\nsmtp_port_t tcp 587\n"
+        sample=Mock(return_value=("policy_match",{"label":"fixture","metadata":[1,2]}))
+        reader=Mock(return_value=(b"identity",identity))
+        cmd=Mock(return_value=raw)
+        with patch.object(S.A.grp,"getgrnam",return_value=Mock(gr_gid=998)), \
+             patch.object(S.A.pwd,"getpwnam",return_value=Mock(pw_uid=999)), \
+             patch.object(S.os,"lstat",return_value=Mock(st_uid=999)):
+            state=S.collect("a"*64,lambda:"enforcing",cmd,sample,reader,lambda:"/custom/postfix")
+            self.assertEqual(state["labels"]["data_directory"],"unsupported_path")
+            self.assertEqual(state["status"],"policy_or_mode_review_required")
+            self.assertFalse(any(c[0][0] in (S.DATA,"/custom/postfix") for c in sample.call_args_list))
+            sample.reset_mock()
+            evidence=S.enforcing_review_evidence(lambda:"enforcing",cmd,sample,reader,lambda:S.DATA)
+            self.assertIn("data_directory",evidence["paths"])
+            sample.assert_any_call(S.DATA,"dir",cmd,999)
+            def deny(path,kind,command,uid):
+                return ("data_directory_permissions_review",None) if path==S.DATA else (
+                    "policy_match",{"label":"fixture","metadata":[1,2]})
+            sample.side_effect=deny
+            with self.assertRaisesRegex(ValueError,"policy_unverified"):
+                S.enforcing_review_evidence(lambda:"enforcing",cmd,sample,reader,lambda:S.DATA)
 
     def test_gui_bundle_does_not_unlock_enforcing_apply(self):
         src=ROOT/"src/LinuxMailRelay365"
