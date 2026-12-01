@@ -11,8 +11,61 @@ internal sealed partial class MainForm
 {
     private CloudObjectsInventory? lastReadOnlyCloudInventory;
     private string? lastReadOnlyCloudLinuxIdentity;
+    // Display-only evidence. Never use it to authorize a cloud write or SMTP cutover.
+    private sealed record CloudSnapshotSelection(string Linux, Guid Tenant, Guid? Client,
+        string Connector, string Bootstrap, string Mailbox, int Transport, string Scenario);
+    private CloudSnapshotSelection? cloudSnapshotSelection;
+    private DateTimeOffset cloudSnapshotTime;
+    private CloudSnapshotSelection? CurrentCloudSnapshotSelection()
+    {
+        if (!HasMailDiscovery() || selectedMailTarget != MailFlowIntent.TargetM365 ||
+            selectedMailScenario is MailScenarioPlanner.Choose or MailScenarioPlanner.Keep ||
+            TryCurrentIdentity() is not string linux ||
+            !Guid.TryParse(tenant.Text.Trim(), out var id) || id == Guid.Empty ||
+            (tenantSelector.SelectedItem is TenantOption option && option.Id != id) ||
+            (discoveredTenants.Count > 1 && tenantSelector.SelectedItem is not TenantOption))
+            return null;
+        Guid? client = null;
+        string field = existingAppId.Text.Trim();
+        if (field.Length > 0)
+        {
+            if (!Guid.TryParse(field, out var chosen) || chosen == Guid.Empty) return null;
+            client = chosen;
+        }
+        else if (File.Exists(StatePath(id)))
+        {
+            // An implicit application hint can change outside this view.
+            // Reuse only exact explicit apps or truly connector-only selections.
+            return null;
+        }
+        return new(linux, id, client, outboundConnectorName.Text.Trim(),
+            entraSignInClientId.Text.Trim(), mailbox.Text.Trim().ToLowerInvariant(),
+            mailTransport.SelectedIndex, selectedMailScenario);
+    }
+    private bool TryGetCloudSnapshot(out CloudObjectsInventory inventory)
+    {
+        inventory = null!;
+        var now = DateTimeOffset.UtcNow;
+        if (lastReadOnlyCloudInventory is not { } cached ||
+            cloudSnapshotSelection is not { } selection ||
+            now < cloudSnapshotTime || now - cloudSnapshotTime > TimeSpan.FromMinutes(10) ||
+            CurrentCloudSnapshotSelection() != selection ||
+            cached.Tenant != selection.Tenant || cached.Client != selection.Client)
+            return false;
+        inventory = cached;
+        return true;
+    }
+    private Task OpenCloudSnapshotAsync()
+    {
+        if (!TryGetCloudSnapshot(out var cached))
+            throw new InvalidOperationException("Cloud observation expired or selection changed. Refresh Microsoft 365 inventory.");
+        ShowCloudObjectInventory(cached, cloudSnapshotTime);
+        if (!IsDisposed) RenderPage();
+        return Task.CompletedTask;
+    }
     private async Task InspectCloudObjectsAsync()
     {
+        cloudSnapshotSelection = null;
         if (selectedMailTarget != MailFlowIntent.TargetM365 ||
             selectedMailScenario is MailScenarioPlanner.Choose or MailScenarioPlanner.Keep)
             throw new InvalidOperationException("Microsoft 365 object inspection is available only for a selected Microsoft 365 route. Gmail and Custom SMTP do not require a Tenant ID.");
@@ -25,6 +78,8 @@ internal sealed partial class MainForm
         if (tenantSelector.SelectedItem is TenantOption selected && selected.Id != tenantId)
             throw new InvalidOperationException("The Entra tenant selection changed.");
 
+        var snapshotSelection = CurrentCloudSnapshotSelection();
+        string? requestedLinuxIdentity = TryCurrentIdentity();
         // An app ID is optional: Exchange Connectors can be inspected on their own.
         // Never find/edit an application based on a display-name collision.
         Guid? clientId = null;
@@ -60,8 +115,16 @@ internal sealed partial class MainForm
             }
         }
         var output = await QueryCloudObjectsAsync(tenantId, clientId);
+        if (requestedLinuxIdentity is null || requestedLinuxIdentity != TryCurrentIdentity() || !HasMailDiscovery())
+            throw new InvalidOperationException("Linux connection changed during cloud inspection. Inspect again.");
         lastReadOnlyCloudInventory = output;
-        lastReadOnlyCloudLinuxIdentity = TryCurrentIdentity();
+        lastReadOnlyCloudLinuxIdentity = requestedLinuxIdentity;
+        if (snapshotSelection is not null && snapshotSelection == CurrentCloudSnapshotSelection() &&
+            output.Tenant == snapshotSelection.Tenant && output.Client == snapshotSelection.Client)
+        {
+            cloudSnapshotSelection = snapshotSelection;
+            cloudSnapshotTime = DateTimeOffset.UtcNow;
+        }
         ShowCloudObjectInventory(output);
         if (!IsDisposed) RenderPage();
     }
@@ -226,8 +289,9 @@ internal sealed partial class MainForm
                 "Connector name is not a safe exact-match selection.");
     }
 
-    private void ShowCloudObjectInventory(CloudObjectsInventory inventory)
+    private void ShowCloudObjectInventory(CloudObjectsInventory inventory, DateTimeOffset? snapshotTime = null)
     {
+        bool snapshotOnly = snapshotTime.HasValue;
         var screen = Screen.FromControl(this).WorkingArea.Size;
         using var modal = new Form
         {
@@ -260,6 +324,11 @@ internal sealed partial class MainForm
                 "לקריאה בלבד: שמות אינם מוכיחים בעלות"),
             Margin = new Padding(0, 0, 0, 8)
         };
+        if (snapshotTime is { } observed)
+            heading.Text = T("Сохранённый обзор (только чтение). Для изменений обновите аудит.",
+                "Cached observation (read-only). Refresh before changes.",
+                "תצפית שמורה לקריאה בלבד. יש לרענן לפני שינויים.") +
+                " | " + observed.ToLocalTime().ToString("g");
         main.Controls.Add(heading, 0, 0);
         var content = new TableLayoutPanel { Dock = DockStyle.Fill, ColumnCount = 2 };
         content.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 38));
@@ -404,7 +473,7 @@ internal sealed partial class MainForm
         change.Enabled = false;
         tree.AfterSelect += (_, _) =>
         {
-            bool managed = tree.SelectedNode?.Tag is CloudConnectorObject connector &&
+            bool managed = !snapshotOnly && tree.SelectedNode?.Tag is CloudConnectorObject connector &&
                 connector.Ownership == "verified";
             operation.Enabled = managed;
             change.Enabled = managed;
@@ -412,13 +481,14 @@ internal sealed partial class MainForm
         };
         change.Click += async (_, _) =>
         {
-            if (tree.SelectedNode?.Tag is not CloudConnectorObject connector ||
+            if (snapshotOnly || tree.SelectedNode?.Tag is not CloudConnectorObject connector ||
                 connector.Ownership != "verified" || operation.SelectedIndex < 0)
                 return;
             string selectedOperation = operation.SelectedItem?.ToString() ?? "";
             change.Enabled = false;
             try
             {
+                cloudSnapshotSelection = null;
                 bool applied = await ExecuteCloudConnectorOperationAsync(
                     modal, inventory, connector, selectedOperation, newName.Text.Trim());
                 if (applied) modal.Close();
@@ -433,7 +503,7 @@ internal sealed partial class MainForm
             }
             finally
             {
-                change.Enabled = tree.SelectedNode?.Tag is CloudConnectorObject c &&
+                change.Enabled = !snapshotOnly && tree.SelectedNode?.Tag is CloudConnectorObject c &&
                                  c.Ownership == "verified";
             }
         };
@@ -441,13 +511,13 @@ internal sealed partial class MainForm
         bool comparing = false;
         string? SelectedIdentity() => tree.SelectedNode == primaryIdentity ? "primary" :
             tree.SelectedNode == sidecarIdentity ? "sidecar" : null;
-        void UpdateCompare() => compare.Enabled = !comparing && SelectedIdentity() is not null &&
+        void UpdateCompare() => compare.Enabled = !snapshotOnly && !comparing && SelectedIdentity() is not null &&
             inventory.MailboxAudit is not null && inventory.Client.HasValue &&
             inventory.ApplicationStatus == "found";
         tree.AfterSelect += (_, _) => UpdateCompare();
         compare.Click += async (_, _) =>
         {
-            if (!compare.Enabled || SelectedIdentity() is not string target ||
+            if (snapshotOnly || !compare.Enabled || SelectedIdentity() is not string target ||
                 tree.SelectedNode is not TreeNode node || inventory.Client is not Guid exactClient ||
                 inventory.MailboxAudit is not { } selectedMailboxAudit) return;
             comparing = true;
@@ -509,10 +579,13 @@ internal sealed partial class MainForm
         UpdateCompare();
         footer.Controls.Add(close);
         footer.Controls.Add(copy);
-        footer.Controls.Add(compare);
-        footer.Controls.Add(change);
-        footer.Controls.Add(operation);
-        footer.Controls.Add(newName);
+        if (!snapshotOnly)
+        {
+            footer.Controls.Add(compare);
+            footer.Controls.Add(change);
+            footer.Controls.Add(operation);
+            footer.Controls.Add(newName);
+        }
         main.Controls.Add(footer, 0, 2);
         modal.Controls.Add(main);
         modal.AcceptButton = close;

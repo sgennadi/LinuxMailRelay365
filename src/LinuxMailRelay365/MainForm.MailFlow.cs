@@ -587,18 +587,17 @@ internal sealed partial class MainForm
             "Microsoft 365 — что реально подтверждено?",
             "Microsoft 365 — what has actually been verified?",
             "Microsoft 365 — מה אומת בפועל?"), true));
-        if (lastReadOnlyCloudInventory is { } cloud &&
-            lastReadOnlyCloudLinuxIdentity == TryCurrentIdentity() &&
-            Guid.TryParse(tenant.Text.Trim(), out var selectedTenant) &&
-            cloud.Tenant == selectedTenant)
+        bool hasSnapshot = TryGetCloudSnapshot(out var cloud);
+        if (hasSnapshot)
         {
             int enabledConnectors = cloud.Connectors.Count(x => x.Enabled);
             int validCertificates = cloud.Certificates.Count(x =>
                 x.ValidFrom <= DateTimeOffset.UtcNow && x.ValidUntil > DateTimeOffset.UtcNow);
             AddLine(page, MailFlowText(TranslateMailFlow(l,
-                "Аудит tenant завершён (только чтение): ",
-                "Tenant inventory read (no changes): ",
-                "בדיקת tenant הושלמה: ") +
+                "Сохранённый обзор tenant (только чтение): ",
+                "Cached tenant observation (read-only): ",
+                "תצפית tenant שמורה לקריאה בלבד: ") +
+                cloudSnapshotTime.ToLocalTime().ToString("g") + Environment.NewLine +
                 "Entra app: " + cloud.ApplicationStatus +
                 " · cert(s): " + validCertificates +
                 " · enabled Connector(s): " + enabledConnectors +
@@ -610,16 +609,25 @@ internal sealed partial class MainForm
         }
         else
             AddLine(page, MailFlowText(TranslateMailFlow(l,
-                "Проверка Microsoft 365 в этом tenant ещё не выполнена.",
-                "No read-only inventory has been completed for this tenant.",
-                "טרם בוצעה בדיקה של tenant זה."), width));
+                "Нет актуального обзора Microsoft 365 для выбранной конфигурации.",
+                "No reusable Microsoft 365 observation for this exact selection.",
+                "אין תצפית עדכנית עבור הבחירה הנוכחית."), width));
+        if (hasSnapshot)
+            AddAction(page, TranslateMailFlow(l,
+                "Открыть сохранённый обзор (без входа)",
+                "Open cached inventory (no sign-in)",
+                "פתח מלאי שמור ללא כניסה"),
+                OpenCloudSnapshotAsync, false, "cloud", "mail-flow-cloud-cached");
 
         AddLine(page, MailFlowText(TranslateMailFlow(l,
             "XOAUTH2: проверить разрешения приложения и mailbox, SMTP AUTH и TCP 587. Connector: проверить действующий Inbound Connector и IP/TLS, TCP 25. Direct Send: проверить accepted domain, MX и исходящий TCP 25; только внутренние получатели. Ни один режим не считается доступным по одному обнаружению объектов.",
             "XOAUTH2: verify app/mailbox grants, SMTP AUTH and outbound 587. Connector: verify enabled inbound connector, public IP/TLS identity and outbound 25. Direct Send: check accepted domain, MX and outbound 25; internal recipients only. Inventory alone cannot prove route readiness.",
             "יש לאמת הרשאות XOAUTH2, Connector או Direct Send בנפרד מבדיקת Linux."),
             width, warning: true));
-        AddAction(page, TranslateMailFlow(l,
+        AddAction(page, hasSnapshot ? TranslateMailFlow(l,
+            "Обновить объекты Microsoft 365 (вход администратора)",
+            "Refresh Microsoft 365 objects (admin sign-in)",
+            "רענן אובייקטים של Microsoft 365 עם כניסת מנהל") : TranslateMailFlow(l,
             "Проверить объекты Microsoft 365 (вход администратора)",
             "Inspect Microsoft 365 objects (admin sign-in)",
             "בדיקת Microsoft 365 עם כניסת מנהל"),

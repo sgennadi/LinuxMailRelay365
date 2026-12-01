@@ -28,6 +28,30 @@ class CloudObjectsIdentityContracts(unittest.TestCase):
         self.assertIn("psi.ArgumentList.Add(requestedConnectorName);", source)
         self.assertNotIn("Guid nowClient", source)
 
+    def test_cached_inventory_is_exact_context_and_display_only(self):
+        source = FORM.read_text(encoding="utf-8")
+        flow = (FORM.parent / "MainForm.MailFlow.cs").read_text(encoding="utf-8")
+        capture = source.split("private CloudSnapshotSelection? CurrentCloudSnapshotSelection()", 1)[1].split("private bool TryGetCloudSnapshot", 1)[0]
+        for guard in ("HasMailDiscovery()", "TryCurrentIdentity()", "tenantSelector.SelectedItem",
+                      "existingAppId.Text.Trim()", "File.Exists(StatePath(id))",
+                      "outboundConnectorName.Text.Trim()", "entraSignInClientId.Text.Trim()",
+                      "mailbox.Text.Trim().ToLowerInvariant()", "mailTransport.SelectedIndex", "selectedMailScenario"):
+            self.assertIn(guard, capture)
+        for guard in ("now < cloudSnapshotTime", "TimeSpan.FromMinutes(10)",
+                      "CurrentCloudSnapshotSelection() != selection", "cached.Client != selection.Client",
+                      "requestedLinuxIdentity != TryCurrentIdentity()",
+                      "snapshotSelection == CurrentCloudSnapshotSelection()", "output.Client == snapshotSelection.Client",
+                      "cloudSnapshotSelection = null;", "if (snapshotOnly || tree.SelectedNode",
+                      "if (snapshotOnly || !compare.Enabled", "if (!snapshotOnly)"):
+            self.assertIn(guard, source)
+        opener = source.split("private Task OpenCloudSnapshotAsync()", 1)[1].split("private async Task InspectCloudObjectsAsync()", 1)[0]
+        self.assertIn("TryGetCloudSnapshot(out var cached)", opener)
+        self.assertIn("ShowCloudObjectInventory(cached, cloudSnapshotTime)", opener)
+        self.assertNotIn("QueryCloudObjectsAsync(", opener)
+        self.assertIn("bool hasSnapshot = TryGetCloudSnapshot(out var cloud)", flow)
+        self.assertIn("OpenCloudSnapshotAsync, false", flow)
+        self.assertIn("Refresh Microsoft 365 objects (admin sign-in)", flow)
+
     def test_smtp_mailbox_audit_exact_identity_and_no_mutation(self):
         source = FORM.read_text(encoding="utf-8")
         shell = SHELL.read_text(encoding="utf-8")
