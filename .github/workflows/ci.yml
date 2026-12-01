@@ -635,6 +635,15 @@ jobs:
           ./windows/Manage-LinuxMailRelay365Object.ps1 -SelfTest
           ./windows/Manage-LinuxMailRelay365EntraCertificate.ps1 -SelfTest
           ./scripts/Test-LinuxMailRelay365SignedRelease.ps1 -SelfTest
+      - name: Parse disposable updater rehearsal before build
+        shell: pwsh
+        run: |
+          $tokens = $null
+          $errors = $null
+          $file = (Resolve-Path ./scripts/Test-LinuxMailRelay365PreviewUpgrade.ps1).Path
+          $null = [System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$errors)
+          if (@($errors).Count -ne 0) { throw 'Updater rehearsal has PowerShell parser errors.' }
+          Write-Output 'UPDATER_REHEARSAL_POWERSHELL_PARSE=PASS'
       - name: Build portable single EXE x64
         shell: pwsh
         run: dotnet publish src/LinuxMailRelay365/LinuxMailRelay365.csproj -c Release -r win-x64 --self-contained true -p:UseSharedUpdater=false -o out/win-x64
@@ -657,15 +666,58 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           $binary = (Resolve-Path ./out/win-x64/LinuxMailRelay365.exe).Path
-          ./scripts/Test-LinuxMailRelay365PreviewUpgrade.ps1 -CandidateExe $binary -ExpectedCandidateVersion '0.1.1-rc.19'
-      - name: Test published RC18 to RC19 binary replacement and rollback (disposable)
+          ./scripts/Test-LinuxMailRelay365PreviewUpgrade.ps1 -CandidateExe $binary -ExpectedCandidateVersion '0.1.1-rc.21'
+      - name: Test published RC18 to candidate binary replacement and rollback (disposable)
         shell: pwsh
         timeout-minutes: 8
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $binary = (Resolve-Path ./out/win-x64/LinuxMailRelay365.exe).Path
-          ./scripts/Test-LinuxMailRelay365PreviewUpgrade.ps1 -CandidateExe $binary -ExpectedCandidateVersion '0.1.1-rc.19' -SourceTag 'v0.1.1-rc.18'
+          ./scripts/Test-LinuxMailRelay365PreviewUpgrade.ps1 -CandidateExe $binary -ExpectedCandidateVersion '0.1.1-rc.21' -SourceTag 'v0.1.1-rc.18'
+      - name: Verify pinned RC20 to RC21 replacement and rollback
+        shell: pwsh
+        timeout-minutes: 8
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $binary = (Resolve-Path ./out/win-x64/LinuxMailRelay365.exe).Path
+          $before = (Get-FileHash -Algorithm SHA256 -LiteralPath $binary).Hash.ToLowerInvariant()
+          $report = @(./scripts/Test-LinuxMailRelay365PreviewUpgrade.ps1 -CandidateExe $binary -ExpectedCandidateVersion '0.1.1-rc.21' -SourceTag 'v0.1.1-rc.20')
+          $report | Write-Output
+          foreach ($marker in @('PUBLISHED_SOURCE_TAG=v0.1.1-rc.20',
+              'UPDATE_VERSION_TRANSITION=0.1.1-rc.20->0.1.1-rc.21',
+              'PUBLISHED_PREVIEW_TO_CANDIDATE_DISPOSABLE_REPLACEMENT=PASS',
+              'CANDIDATE_TO_PUBLISHED_PREVIEW_DISPOSABLE_ROLLBACK=PASS',
+              'REAL_GUI_AND_HELPER_ACCEPTANCE=NOT_TESTED')) {
+              if (@($report | Where-Object { $_ -ceq $marker }).Count -ne 1) {
+                  throw "Required exact updater receipt missing or duplicated: $marker"
+              }
+          }
+          if ((Get-FileHash -Algorithm SHA256 -LiteralPath $binary).Hash.ToLowerInvariant() -cne $before) {
+              throw 'Candidate changed during updater rehearsal.'
+          }
+          [ordered]@{
+              schema = 1
+              commit = $env:GITHUB_SHA
+              run_id = [long]$env:GITHUB_RUN_ID
+              run_attempt = [int]$env:GITHUB_RUN_ATTEMPT
+              candidate_version = '0.1.1-rc.21'
+              candidate_sha256 = $before
+              source_tag = 'v0.1.1-rc.20'
+              source_zip_sha256 = '4f0cc4d5f670d6189eae59acaf22f86ef997ec406c018ae378b746fd196085ba'
+              transition = '0.1.1-rc.20->0.1.1-rc.21'
+              replacement = 'PASS'
+              rollback = 'PASS'
+              interactive_helper = 'NOT_TESTED'
+          } | ConvertTo-Json -Compress | Set-Content -LiteralPath ./out/rc21-upgrade-receipt.json -Encoding utf8
+      - name: Upload pinned RC21 updater evidence
+        uses: actions/upload-artifact@v6
+        with:
+          name: LinuxMailRelay365-rc21-upgrade-receipt
+          path: out/rc21-upgrade-receipt.json
+          if-no-files-found: error
       - name: Validate actual Windows Wizard geometry without screenshots
         shell: pwsh
         timeout-minutes: 3
@@ -1819,6 +1871,10 @@ jobs:
         with:
           name: LinuxMailRelay365-preview-builds
           path: out/lab-input
+      - uses: actions/download-artifact@v6
+        with:
+          name: LinuxMailRelay365-rc21-upgrade-receipt
+          path: out/upgrade-proof
       - name: Require actual successful same-attempt VM jobs and verify both ZIPs
         shell: bash
         env:
@@ -1826,7 +1882,7 @@ jobs:
         run: |
           set -euo pipefail
           gh api --paginate --slurp "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=100" > out/lab-jobs.json
-          python3 -B scripts/verify-lab-artifact.py --input out/lab-input --jobs out/lab-jobs.json --output out/lab-verified --sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --repository "$GITHUB_REPOSITORY"
+          python3 -B scripts/verify-lab-artifact.py --input out/lab-input --upgrade-receipt out/upgrade-proof/rc21-upgrade-receipt.json --jobs out/lab-jobs.json --output out/lab-verified --sha "$GITHUB_SHA" --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT" --repository "$GITHUB_REPOSITORY"
       - uses: actions/upload-artifact@v6
         with:
           name: LinuxMailRelay365-lab-verified-${{ github.sha }}

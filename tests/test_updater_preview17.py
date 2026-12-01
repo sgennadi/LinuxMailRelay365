@@ -40,10 +40,20 @@ class UpdaterPreview25Contracts(unittest.TestCase):
     def test_published_rc18_baseline_rehearsal(self):
         smoke = (ROOT / "scripts/Test-LinuxMailRelay365PreviewUpgrade.ps1").read_text(encoding="utf-8")
         self.assertIn("-SourceTag 'v0.1.1-rc.18'", WORKFLOW)
-        self.assertIn("[ValidateSet('v0.1.0-preview.24', 'v0.1.1-rc.18')]", smoke)
+        self.assertIn("[ValidateSet('v0.1.0-preview.24', 'v0.1.1-rc.18', 'v0.1.1-rc.19', 'v0.1.1-rc.20')]", smoke)
         self.assertIn("d778c2107c88eb5dadfb1b2a105be09bd034843e8f7b9c9bae21c0ad9669ae67", smoke)
         self.assertIn("equal_version_file_replacement_rehearsal_only", smoke)
         self.assertIn("REAL_GUI_AND_HELPER_ACCEPTANCE=NOT_TESTED", smoke)
+
+    def test_pinned_rc20_to_rc21_transition(self):
+        smoke = (ROOT / "scripts/Test-LinuxMailRelay365PreviewUpgrade.ps1").read_text(encoding="utf-8")
+        rc20 = smoke.split("if ($SourceTag -ceq 'v0.1.1-rc.20') {", 1)[1].split("    }", 1)[0]
+        self.assertIn("sha256:4f0cc4d5f670d6189eae59acaf22f86ef997ec406c018ae378b746fd196085ba", rc20)
+        self.assertIn("$ExpectedCandidateVersion -ceq '0.1.1-rc.21'", rc20)
+        self.assertLess(smoke.index(rc20), smoke.index("gh release download $SourceTag"))
+        self.assertIn("-ExpectedCandidateVersion '0.1.1-rc.21' -SourceTag 'v0.1.1-rc.20'", WORKFLOW)
+        self.assertIn("UPDATE_VERSION_TRANSITION=0.1.1-rc.20->0.1.1-rc.21", WORKFLOW)
+        self.assertIn("rc21-upgrade-receipt.json", WORKFLOW)
 
     def test_transaction_owns_lock_and_rollback_evidence(self):
         helper = UPDATER.split("internal static int ApplyFromHelper(", 1)[1].split(

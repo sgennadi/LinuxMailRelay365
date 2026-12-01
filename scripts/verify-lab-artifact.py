@@ -17,6 +17,8 @@ REQUIRED = (
 ARCHES = ("win-x64", "win-arm64")
 STATUS = "STATUS=preview_unsigned_not_for_production"
 MAX_EXE = 256 * 1024 * 1024
+RC21_SOURCE_SHA = "4f0cc4d5f670d6189eae59acaf22f86ef997ec406c018ae378b746fd196085ba"
+CANDIDATE_VERSION = "0.1.1-rc.21"
 
 
 def need(condition, message):
@@ -94,11 +96,38 @@ def verify_payload(root):
     return result
 
 
-def assemble(root, output, pages, sha, run_id, attempt, repository):
+def unique_fields(pairs):
+    result = {}
+    for key, value in pairs:
+        need(key not in result, "duplicate upgrade receipt field")
+        result[key] = value
+    return result
+
+
+def verify_upgrade_receipt(path, sha, run_id, attempt, payload):
+    need(path.is_file() and not path.is_symlink() and 0 < path.stat().st_size <= 8192,
+         "invalid RC21 upgrade receipt")
+    row = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_fields)
+    expected = {
+        "schema": 1, "commit": sha, "run_id": run_id, "run_attempt": attempt,
+        "candidate_version": CANDIDATE_VERSION,
+        "candidate_sha256": payload["LinuxMailRelay365-win-x64.zip"]["exe_sha256"],
+        "source_tag": "v0.1.1-rc.20", "source_zip_sha256": RC21_SOURCE_SHA,
+        "transition": "0.1.1-rc.20->0.1.1-rc.21",
+        "replacement": "PASS", "rollback": "PASS", "interactive_helper": "NOT_TESTED",
+    }
+    need(type(row) is dict and set(row) == set(expected) and
+         all(type(row[key]) is type(value) and row[key] == value
+             for key, value in expected.items()), "RC21 upgrade receipt mismatch")
+    return row
+
+
+def assemble(root, output, pages, sha, run_id, attempt, repository, upgrade_receipt):
     need(re.fullmatch(r"[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+", repository),
          "invalid repository")
     evidence = verify_jobs(pages, sha, run_id, attempt)
     payload = verify_payload(root)
+    upgrade = verify_upgrade_receipt(upgrade_receipt, sha, run_id, attempt, payload)
     need(not output.exists() and not output.is_symlink(), "output already exists")
     output.mkdir(parents=True, exist_ok=False)
     for name, record in payload.items():
@@ -110,6 +139,7 @@ def assemble(root, output, pages, sha, run_id, attempt, repository):
     receipt = {
         "schema": 1, "commit": sha, "run_id": run_id, "run_attempt": attempt,
         "run_url": url, "successful_job_ids": evidence, "archives": payload,
+        "candidate_version": CANDIDATE_VERSION, "upgrade_rehearsal": upgrade,
         "unsigned": True, "production_ready": False, "live_m365_verified": False,
         "physical_tpm_verified": False, "hardware_gui_verified": False,
         "scope": "disposable lab; native Postfix Enforcing and virtual TPM recovery",
@@ -132,7 +162,7 @@ def assemble(root, output, pages, sha, run_id, attempt, repository):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
-    for arg in ("input", "output", "jobs"):
+    for arg in ("input", "output", "jobs", "upgrade-receipt"):
         p.add_argument("--" + arg, type=Path, required=True)
     p.add_argument("--sha", required=True)
     p.add_argument("--run-id", type=int, required=True)
@@ -140,7 +170,7 @@ def main():
     p.add_argument("--repository", required=True)
     a = p.parse_args()
     assemble(a.input, a.output, json.loads(a.jobs.read_text(encoding="utf-8")),
-             a.sha, a.run_id, a.attempt, a.repository)
+             a.sha, a.run_id, a.attempt, a.repository, a.upgrade_receipt)
     print("VERIFIED_UNSIGNED_LAB_ARTIFACT=PASS")
 
 

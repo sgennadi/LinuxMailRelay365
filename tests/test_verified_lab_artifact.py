@@ -36,6 +36,19 @@ def build(root):
     (root / "preview-artifact-digests.txt").write_text("\n".join(lines) + "\n")
 
 
+def upgrade(root):
+    proof = root / "rc21-upgrade-receipt.json"
+    proof.write_text(json.dumps({
+        "schema": 1, "commit": SHA, "run_id": 10, "run_attempt": 1,
+        "candidate_version": L.CANDIDATE_VERSION,
+        "candidate_sha256": hashlib.sha256((root / "win-x64/LinuxMailRelay365.exe").read_bytes()).hexdigest(),
+        "source_tag": "v0.1.1-rc.20", "source_zip_sha256": L.RC21_SOURCE_SHA,
+        "transition": "0.1.1-rc.20->0.1.1-rc.21",
+        "replacement": "PASS", "rollback": "PASS", "interactive_helper": "NOT_TESTED",
+    }))
+    return proof
+
+
 class LabArtifactTests(unittest.TestCase):
     def test_exact_vm_jobs_required(self):
         self.assertEqual(len(L.verify_jobs(pages(), SHA, 10, 1)), len(L.REQUIRED))
@@ -57,7 +70,8 @@ class LabArtifactTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             root, out = Path(d) / "input", Path(d) / "output"
             build(root)
-            record = L.assemble(root, out, pages(), SHA, 10, 1, "owner/repo")
+            proof = upgrade(root)
+            record = L.assemble(root, out, pages(), SHA, 10, 1, "owner/repo", proof)
             self.assertEqual(json.loads((out / "lab-acceptance.json").read_text()), record)
             for key in ("production_ready", "live_m365_verified", "physical_tpm_verified",
                         "hardware_gui_verified"):
@@ -66,7 +80,7 @@ class LabArtifactTests(unittest.TestCase):
             bad = root / "win-x64" / "LinuxMailRelay365.exe"
             bad.write_bytes(b"changed")
             with self.assertRaises(ValueError):
-                L.assemble(root, Path(d) / "refused", pages(), SHA, 10, 1, "owner/repo")
+                L.assemble(root, Path(d) / "refused", pages(), SHA, 10, 1, "owner/repo", proof)
             self.assertFalse((Path(d) / "refused").exists())
 
     def test_recomputed_zip_digest_cannot_hide_foreign_payload(self):
@@ -83,12 +97,31 @@ class LabArtifactTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 L.verify_payload(root)
 
+    def test_rc21_upgrade_receipt_binds_exact_binary_and_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d) / "input"
+            build(root)
+            proof = upgrade(root)
+            good = json.loads(proof.read_text())
+            for key, value in (("candidate_sha256", "b"*64),
+                               ("source_zip_sha256", "c"*64),
+                               ("run_attempt", 2), ("run_id", 11),
+                               ("candidate_version", "0.1.1-rc.20"),
+                               ("transition", "equal_version_file_replacement_rehearsal_only"),
+                               ("rollback", "FAIL"), ("interactive_helper", "PASS"),
+                               ("commit", "d"*40), ("schema", True)):
+                proof.write_text(json.dumps(dict(good, **{key:value})))
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    L.assemble(root, Path(d) / "refused", pages(), SHA, 10, 1, "owner/repo", proof)
+                self.assertFalse((Path(d) / "refused").exists())
+
     def test_workflow_gates_upload(self):
         ci = (ROOT / ".github/workflows/ci.yml").read_text()
         job = ci.split("  verified-lab-artifact:", 1)[1].split(
             "\n  primary-tpm-broker-interrupted-recovery-vm:", 1)[0]
         self.assertIn("      - primary-mailbox-test-readiness-vm", job)
         self.assertIn("      - windows-build", job)
+        self.assertIn("--upgrade-receipt out/upgrade-proof/rc21-upgrade-receipt.json", job)
         self.assertIn("      - primary-tpm-broker-package", job)
         self.assertIn("/attempts/$GITHUB_RUN_ATTEMPT/jobs", job)
         self.assertLess(job.index("scripts/verify-lab-artifact.py"), job.index("actions/upload-artifact"))
