@@ -52,6 +52,24 @@ class CloudObjectsIdentityContracts(unittest.TestCase):
         self.assertIn("OpenCloudSnapshotAsync, false", flow)
         self.assertIn("Refresh Microsoft 365 objects (admin sign-in)", flow)
 
+    def test_linux_identity_reuse_is_explicit_and_never_provisions(self):
+        flow = (FORM.parent / "MainForm.MailFlow.cs").read_text(encoding="utf-8")
+        main = (FORM.parent / "MainForm.cs").read_text(encoding="utf-8")
+        model = (FORM.parent / "ActiveOAuthCertificateAudit.cs").read_text(encoding="utf-8")
+        action = flow.split("private async Task ReadConfiguredOAuthIdentityAsync()", 1)[1].split("private void ShowMailPlanProgress", 1)[0]
+        for marker in ("BuildActiveOAuthCertificateBundle(target)", "RequireSameArchiveConnection(endpoint",
+                       "ActiveOAuthCertificateAudit.Discover", "oldTenantSelection", "choices.Length != 1",
+                       "oldClient.Length > 0", "oldMailbox.Length > 0", "MessageBoxDefaultButton.Button2",
+                       "tenant.Text = found.Tenant", "existingAppId.Text = found.Client", "mailbox.Text = certificate.Mailbox"):
+            self.assertIn(marker, action)
+        self.assertEqual(action.count("if (!SameSelection())"), 2)
+        self.assertLess(action.index("DialogResult.Yes"), action.index("tenant.Text = found.Tenant"))
+        for forbidden in ("SetupM365Async(", "PrepareAsync(", "Apply", "mailTransport.SelectedIndex =", "File.Write"):
+            self.assertNotIn(forbidden, action)
+        self.assertIn("ReadConfiguredOAuthIdentityAsync, false", main)
+        self.assertIn("Array.Empty<CloudCredentialObject>(), now", model)
+        self.assertIn("var discovered = Discover(receipt", model)
+
     def test_smtp_mailbox_audit_exact_identity_and_no_mutation(self):
         source = FORM.read_text(encoding="utf-8")
         shell = SHELL.read_text(encoding="utf-8")

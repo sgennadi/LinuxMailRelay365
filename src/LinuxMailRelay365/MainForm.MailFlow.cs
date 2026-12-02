@@ -267,6 +267,69 @@ internal sealed partial class MainForm
         AddLine(page,use);
     }
 
+    private string? ConfiguredOAuthTarget()
+    {
+        if (!HasMailDiscovery() || inspectedMail?.Mta != "postfix" ||
+            selectedMailTarget != MailFlowIntent.TargetM365 || mailTransport.SelectedIndex != 0 ||
+            oauthSenderMode.SelectedIndex != 0) return null;
+        return selectedMailScenario switch
+        {
+            MailScenarioPlanner.ReplaceRelay => "primary",
+            MailScenarioPlanner.Isolated when discoveredIsolatedRelay == true => "sidecar",
+            _ => null
+        };
+    }
+
+    private async Task ReadConfiguredOAuthIdentityAsync()
+    {
+        string target = ConfiguredOAuthTarget() ??
+            throw new InvalidOperationException("Select a discovered existing Postfix single-mailbox XOAUTH2 route first.");
+        string context = TryCurrentIdentity() ?? throw new InvalidOperationException("Discover Linux first.");
+        string oldTenant = tenant.Text.Trim(), oldClient = existingAppId.Text.Trim(), oldMailbox = mailbox.Text.Trim();
+        object? oldTenantSelection = tenantSelector.SelectedItem;
+        bool SameSelection() => TryCurrentIdentity() == context && ConfiguredOAuthTarget() == target &&
+            tenant.Text.Trim() == oldTenant && existingAppId.Text.Trim() == oldClient &&
+            mailbox.Text.Trim() == oldMailbox && Equals(tenantSelector.SelectedItem, oldTenantSelection);
+        var endpoint = Endpoint();
+        var reply = await SshRemote.RunRootScriptAsync(endpoint,
+            EmbeddedAssets.BuildActiveOAuthCertificateBundle(target), TimeSpan.FromSeconds(150));
+        reply.EnsureSuccess();
+        RequireSameArchiveConnection(endpoint, allowFirstPin: true);
+        if (!SameSelection()) throw new InvalidOperationException("Linux or mail selection changed. Read again.");
+        var found = ActiveOAuthCertificateAudit.Discover(reply.StdOut, target, DateTimeOffset.UtcNow);
+        // Never silently replace a manually entered or previously selected identity.
+        if ((oldTenant.Length > 0 && (!Guid.TryParse(oldTenant, out var t) || t != found.Tenant)) ||
+            (oldClient.Length > 0 && (!Guid.TryParse(oldClient, out var c) || c != found.Client)) ||
+            (oldMailbox.Length > 0 && !string.Equals(oldMailbox, found.Certificate.Mailbox, StringComparison.OrdinalIgnoreCase)) ||
+            (oldTenantSelection is TenantOption chosen && chosen.Id != found.Tenant))
+            throw new InvalidOperationException("Linux identity conflicts with the selected tenant, app or mailbox. Review and clear the conflicting fields explicitly.");
+        var choices = discoveredTenants.Where(x => x.Id == found.Tenant).ToArray();
+        if (discoveredTenants.Count > 0 && choices.Length != 1)
+            throw new InvalidOperationException("The configured Linux tenant is not an exact match in the discovered tenant list.");
+        var certificate = found.Certificate;
+        string summary = "Source: " + target + " app.json" + Environment.NewLine +
+            "Tenant ID: " + found.Tenant + Environment.NewLine +
+            "Client ID: " + found.Client + Environment.NewLine +
+            "Mailbox: " + certificate.Mailbox + Environment.NewLine +
+            "Certificate valid until (UTC): " + certificate.ValidUntil.ToString("u") + Environment.NewLine +
+            "Postfix pipe configuration: " + (certificate.Route.ExpectedConfiguration ? "expected" : "review required") +
+            Environment.NewLine + Environment.NewLine +
+            T("Использовать эти значения только в мастере? Microsoft 365, подпись, SMTP AUTH и доставка ещё не проверены.",
+              "Use these values in the wizard only? Microsoft 365 permissions, signing, SMTP AUTH and delivery remain unverified.",
+              "להשתמש בערכים באשף בלבד? הרשאות, חתימה, SMTP ומסירה טרם אומתו.");
+        if (MessageBox.Show(this, summary, "LinuxMailRelay365 | Linux OAuth identity",
+                MessageBoxButtons.YesNo, MessageBoxIcon.Question, MessageBoxDefaultButton.Button2) != DialogResult.Yes)
+            return;
+        if (!SameSelection()) throw new InvalidOperationException("Selection changed. Read again.");
+        cloudSnapshotSelection = null;
+        if (choices.Length == 1) tenantSelector.SelectedItem = choices[0];
+        tenant.Text = found.Tenant.ToString("D");
+        existingAppId.Text = found.Client.ToString("D");
+        mailbox.Text = certificate.Mailbox;
+        WriteLine("Configured Linux OAuth identity copied to wizard fields. No key export, cloud write, mail or configuration change.");
+        RenderPage();
+    }
+
     private void ShowMailPlanProgress(TableLayoutPanel page)
     {
         string[] names = [

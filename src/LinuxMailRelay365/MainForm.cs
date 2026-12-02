@@ -2977,6 +2977,9 @@ internal sealed partial class MainForm : Form
                     break;
                 }
                 AddField(page, T("Общий почтовый ящик отправителя", "Shared sender mailbox", "תיבת שולח משותפת"), mailbox);
+                if (ConfiguredOAuthTarget() is not null)
+                    AddAction(page, T("Прочитать существующий OAuth из Linux...", "Read existing OAuth identity from Linux...", "קרא זהות OAuth קיימת מלינוקס"),
+                        ReadConfiguredOAuthIdentityAsync, false, "check", "linux-oauth-identity");
                 AddAction(page, T("Выбрать или создать Shared Mailbox...", "Select or create Shared Mailbox...", "בחירה או יצירת תיבה משותפת"),
                     OpenPrimaryMailboxCloudWizardAsync, false, "cloud", "primary-cloud-mailbox");
                 AddField(page, T("Имя приложения Entra (можно изменить)", "Entra application display name", "שם האפליקציה"), applicationName);

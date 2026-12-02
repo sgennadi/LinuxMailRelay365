@@ -25,10 +25,37 @@ internal sealed record OAuthPostfixRouteEvidence(string DefaultTransport, string
         Environment.NewLine + "Local/virtual address classes, map keys and running process state not verified.";
 }
 
+internal sealed record ConfiguredOAuthIdentity(Guid Tenant, Guid Client, ActiveOAuthCertificateAudit Certificate);
+
 internal sealed record ActiveOAuthCertificateAudit(string Target, string Mailbox,
     string Sha256, DateTimeOffset ValidFrom, DateTimeOffset ValidUntil,
     string Status, DateTimeOffset ObservedAt, OAuthPostfixRouteEvidence Route)
 {
+    internal static ConfiguredOAuthIdentity Discover(string raw, string target, DateTimeOffset now)
+    {
+        if (raw.Length > 50000 || raw.Contains('\0'))
+            throw new InvalidDataException("Invalid configured OAuth identity.");
+        // Extract only the three candidate identifiers. The full existing
+        // receipt parser then independently checks all fields, uniqueness,
+        // exact scope, safety flags, public certificate and route evidence.
+        string Field(string key)
+        {
+            string prefix = "ACTIVE_OAUTH_" + key + "=";
+            var matches = raw.Split('\n').Select(x => x.TrimEnd('\r'))
+                .Where(x => x.StartsWith(prefix, StringComparison.Ordinal)).ToArray();
+            if (matches.Length != 1) throw new InvalidDataException("Ambiguous configured OAuth identity.");
+            return matches[0][prefix.Length..];
+        }
+        if (!Guid.TryParseExact(Field("TENANT_ID"), "D", out Guid tenant) || tenant == Guid.Empty ||
+            !Guid.TryParseExact(Field("CLIENT_ID"), "D", out Guid client) || client == Guid.Empty)
+            throw new InvalidDataException("Invalid configured OAuth identifiers.");
+        string mailbox = Field("MAILBOX");
+        if (mailbox.Length > 254 || mailbox != mailbox.ToLowerInvariant() || !SshRemote.IsEmail(mailbox))
+            throw new InvalidDataException("Invalid configured OAuth mailbox.");
+        return new(tenant, client, Parse(raw, target, tenant, client, mailbox,
+            Array.Empty<CloudCredentialObject>(), now));
+    }
+
     internal static ActiveOAuthCertificateAudit Parse(string raw, string target,
         Guid tenant, Guid client, string mailbox, IReadOnlyList<CloudCredentialObject> credentials,
         DateTimeOffset now)
@@ -118,6 +145,20 @@ internal sealed record ActiveOAuthCertificateAudit(string Target, string Mailbox
             now.AddDays(-1), now.AddDays(1), sha);
         ActiveOAuthCertificateAudit Check(IReadOnlyList<CloudCredentialObject> keys, string? input = null) =>
             Parse(input ?? receipt, "primary", tenant, client, mailbox, keys, now);
+        var discovered = Discover(receipt, "primary", now);
+        if (discovered.Tenant != tenant || discovered.Client != client ||
+            discovered.Certificate.Mailbox != mailbox || discovered.Certificate.Sha256 != sha ||
+            !discovered.Certificate.Route.ExpectedConfiguration) return false;
+        foreach (string bad in new[] {
+            receipt + "ACTIVE_OAUTH_TENANT_ID=" + tenant + "\n",
+            receipt.Replace(tenant.ToString(), Guid.Empty.ToString()),
+            receipt.Replace("PRIVATE_KEY_EXPORTED=no", "PRIVATE_KEY_EXPORTED=yes"),
+            receipt.Replace("TARGET=primary", "TARGET=sidecar"),
+            receipt.Replace(mailbox, "invalid") })
+        {
+            try { Discover(bad, "primary", now); return false; }
+            catch (InvalidDataException) { }
+        }
         if (!Check([valid]).Route.ExpectedConfiguration ||
             Check([valid], receipt.Replace("ROUTING_OVERRIDES=absent", "ROUTING_OVERRIDES=declared")).Route.ExpectedConfiguration ||
             Check([valid], receipt.Replace("MASTER_PIPE=expected", "MASTER_PIPE=unverified")).Route.ExpectedConfiguration ||
