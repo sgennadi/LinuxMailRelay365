@@ -56,7 +56,7 @@ class CloudObjectsIdentityContracts(unittest.TestCase):
         flow = (FORM.parent / "MainForm.MailFlow.cs").read_text(encoding="utf-8")
         main = (FORM.parent / "MainForm.cs").read_text(encoding="utf-8")
         model = (FORM.parent / "ActiveOAuthCertificateAudit.cs").read_text(encoding="utf-8")
-        action = flow.split("private async Task ReadConfiguredOAuthIdentityAsync()", 1)[1].split("private void ShowMailPlanProgress", 1)[0]
+        action = flow.split("private async Task ReadConfiguredOAuthIdentityAsync()", 1)[1].split("private async Task TestChosenPrimaryOAuthAsync()", 1)[0]
         for marker in ("BuildActiveOAuthCertificateBundle(target)", "RequireSameArchiveConnection(endpoint",
                        "ActiveOAuthCertificateAudit.Discover", "oldTenantSelection", "choices.Length != 1",
                        "oldClient.Length > 0", "oldMailbox.Length > 0", "MessageBoxDefaultButton.Button2",
@@ -79,7 +79,7 @@ class CloudObjectsIdentityContracts(unittest.TestCase):
                       "tenantSelector.SelectedItem", "TimeSpan.FromMinutes(10)"):
             self.assertIn(guard, check)
         self.assertIn("chosenConfiguredOAuth = found;", flow)
-        self.assertIn("CurrentChosenConfiguredOAuth() is null &&", main)
+        self.assertIn("!ExistingOAuthReuseRequested() &&", main)
         certificate = main.split("if (CurrentChosenConfiguredOAuth() is { } existingOAuth)", 1)[1].split("ShowCertificateProtection(page);", 1)[0]
         self.assertIn("ChooseNewOAuthCertificateAsync", certificate)
         self.assertNotIn("PrepareAsync,", certificate)
@@ -87,6 +87,26 @@ class CloudObjectsIdentityContracts(unittest.TestCase):
         self.assertIn("InspectCloudObjectsAsync", cloud)
         self.assertNotIn("SetupM365Async", cloud)
         self.assertNotIn("VerifyM365Async", cloud)
+
+    def test_existing_identity_review_compares_and_tests_without_provisioning(self):
+        flow = (FORM.parent / "MainForm.MailFlow.cs").read_text(encoding="utf-8")
+        main = (FORM.parent / "MainForm.cs").read_text(encoding="utf-8")
+        cloud = FORM.read_text(encoding="utf-8")
+        for guard in ("CurrentChosenConfiguredOAuth() != reuse", "output.Client != reuse.Client",
+                      "observed.Sha256 != reuse.Certificate.Sha256",
+                      "readOnlyReview: reuseReview", "snapshotTime.HasValue || readOnlyReview"):
+            self.assertIn(guard, cloud)
+        auth = flow.split("private async Task TestChosenPrimaryOAuthAsync()", 1)[1].split("private void ShowMailPlanProgress", 1)[0]
+        for guard in ('chosen.Certificate.Target != "primary"', "ConfirmDestructive(",
+                      "current.Certificate.Sha256 != chosen.Certificate.Sha256",
+                      "BuildPrimaryMailboxAuthOnly(", "PrimaryMailboxOfflineClient.ParseAuthOnly(result.StdOut, nonce)",
+                      "RequireSameArchiveConnection(endpoint)"):
+            self.assertIn(guard, auth)
+        self.assertLess(auth.index("ConfirmDestructive("), auth.index("BuildPrimaryMailboxAuthOnly("))
+        for forbidden in ("SetupM365Async(", "PrepareAsync(", "BuildLinuxBundle(", "ReadyStateAsync("):
+            self.assertNotIn(forbidden, auth)
+        self.assertEqual(main.count("ShowExpiredOAuthReuse(page);"), 2)
+        self.assertIn("TestChosenPrimaryOAuthAsync, false", main)
 
     def test_initial_linux_scan_observes_only_fixed_oauth_sources(self):
         flow = (FORM.parent / "MainForm.MailFlow.cs").read_text(encoding="utf-8")

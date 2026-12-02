@@ -21,7 +21,7 @@ class QuickPlanTests(unittest.TestCase):
         self.assertIn('!HasMailDiscovery() || !mailPlanProviderConfirmed',ui)
         self.assertIn('inspectedHost!.MtaState!="active"',ui)
         self.assertIn('AddQuickMailPlan(page);',ui)
-        choose=ui.split('private void AddQuickMailPlan(',1)[1].split('private void ShowMailPlanProgress',1)[0]
+        choose=ui.split('private void AddQuickMailPlan(',1)[1].split('private readonly Dictionary<string, ConfiguredOAuthIdentity>',1)[0]
         self.assertIn('CurrentQuickMailPlan()!=recommendation',choose)
         self.assertIn('TryCurrentIdentity()!=context',choose)
         self.assertIn('selectedMailScenario=recommendation.Scenario',choose)

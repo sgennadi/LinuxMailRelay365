@@ -79,6 +79,10 @@ internal sealed partial class MainForm
             throw new InvalidOperationException("The Entra tenant selection changed.");
 
         var snapshotSelection = CurrentCloudSnapshotSelection();
+        var reuse = CurrentChosenConfiguredOAuth();
+        bool reuseReview = step == 2 && deliveryPhase == 3 && ExistingOAuthReuseRequested();
+        if (reuseReview && reuse is null)
+            throw new InvalidOperationException("Refresh the existing Linux OAuth identity before cloud inspection.");
         string? requestedLinuxIdentity = TryCurrentIdentity();
         // An app ID is optional: Exchange Connectors can be inspected on their own.
         // Never find/edit an application based on a display-name collision.
@@ -125,7 +129,37 @@ internal sealed partial class MainForm
             cloudSnapshotSelection = snapshotSelection;
             cloudSnapshotTime = DateTimeOffset.UtcNow;
         }
-        ShowCloudObjectInventory(output);
+        ActiveOAuthCertificateAudit? automaticComparison = null;
+        if (reuseReview && reuse is not null)
+        {
+            // Fresh cloud read, exact app/mailbox and an independent fresh
+            // public certificate read. Never turn this into a provisioning receipt.
+            try
+            {
+                if (CurrentChosenConfiguredOAuth() != reuse || output.Tenant != reuse.Tenant ||
+                    output.Client != reuse.Client || output.ApplicationStatus != "found")
+                    throw new InvalidOperationException("OAuth selection or cloud application changed.");
+                var endpoint = Endpoint();
+                var result = await SshRemote.RunRootScriptAsync(endpoint,
+                    EmbeddedAssets.BuildActiveOAuthCertificateBundle(reuse.Certificate.Target), TimeSpan.FromSeconds(150));
+                RequireSameArchiveConnection(endpoint);
+                if (result.ExitCode != 0 || CurrentChosenConfiguredOAuth() != reuse)
+                    throw new InvalidOperationException("OAuth identity could not be re-read.");
+                var observed = ActiveOAuthCertificateAudit.Parse(result.StdOut, reuse.Certificate.Target,
+                    reuse.Tenant, reuse.Client, reuse.Certificate.Mailbox, output.Certificates, DateTimeOffset.UtcNow);
+                if (observed.Sha256 != reuse.Certificate.Sha256)
+                    throw new InvalidOperationException("Active certificate changed; refresh the selected identity.");
+                automaticComparison = observed;
+                WriteLine("Selected Linux/Entra certificate comparison: " + observed.Status +
+                    ". No signing, SMTP AUTH or delivery test.");
+            }
+            catch (Exception)
+            {
+                WriteLine("Automatic Linux/Entra certificate comparison unverified. No changes requested.");
+            }
+        }
+        ShowCloudObjectInventory(output, readOnlyReview: reuseReview, automaticComparison: automaticComparison,
+            comparisonTarget: reuseReview ? reuse?.Certificate.Target : null);
         if (!IsDisposed) RenderPage();
     }
 
@@ -289,9 +323,10 @@ internal sealed partial class MainForm
                 "Connector name is not a safe exact-match selection.");
     }
 
-    private void ShowCloudObjectInventory(CloudObjectsInventory inventory, DateTimeOffset? snapshotTime = null)
+    private void ShowCloudObjectInventory(CloudObjectsInventory inventory, DateTimeOffset? snapshotTime = null,
+        bool readOnlyReview = false, ActiveOAuthCertificateAudit? automaticComparison = null, string? comparisonTarget = null)
     {
-        bool snapshotOnly = snapshotTime.HasValue;
+        bool snapshotOnly = snapshotTime.HasValue || readOnlyReview;
         var screen = Screen.FromControl(this).WorkingArea.Size;
         using var modal = new Form
         {
@@ -368,6 +403,18 @@ internal sealed partial class MainForm
         var sidecarIdentity = activeIdentities.Nodes.Add("Isolated Postfix / Sidecar");
         primaryIdentity.Tag = "primary";
         sidecarIdentity.Tag = "sidecar";
+        TreeNode? autoNode = comparisonTarget == "primary" ? primaryIdentity :
+            comparisonTarget == "sidecar" ? sidecarIdentity : null;
+        if (autoNode is not null)
+        {
+            autoNode.Tag = automaticComparison;
+            autoNode.Text += automaticComparison is null ? " | UNVERIFIED" :
+                " | " + automaticComparison.Status + " | " +
+                (automaticComparison.Route.ExpectedConfiguration ? "PIPE CONFIG OK" : "ROUTE REVIEW");
+            if (!SystemInformation.HighContrast)
+                autoNode.ForeColor = automaticComparison is { Status: "match_current" } &&
+                    automaticComparison.Route.ExpectedConfiguration ? Color.DarkGreen : UiTheme.WarningInk;
+        }
         var certificates = tree.Nodes.Add("OAuth certificates (" + inventory.Certificates.Count + ")");
         foreach (var certificate in inventory.Certificates)
             AddChild(certificates, certificate.Name + " | " + certificate.ValidUntil.ToString("yyyy-MM-dd"), certificate);
@@ -399,6 +446,7 @@ internal sealed partial class MainForm
                       "Exchange configuration only, not SMTP login. Separate Entra grants, Conditional Access and delivery are not verified.",
                       "בדיקת תצורה בלבד, לא כניסת SMTP. הרשאות Entra נפרדות, גישה מותנית ומסירה לא אומתו."),
                 ActiveOAuthCertificateAudit a => a.Describe(),
+                _ when tree.SelectedNode == autoNode => "Automatic comparison unverified. Refresh the exact Linux identity and cloud inventory. No SMTP or signing test.",
                 string target when target is "primary" or "sidecar" => T(
                     "Выбран источник app.json. Нажмите Compare active certificate. Только чтение; SMTP и подпись не проверяются.",
                     "Selected app.json source. Choose Compare active certificate. Read-only; SMTP and signing are not tested.",
@@ -437,7 +485,7 @@ internal sealed partial class MainForm
             };
         };
         tree.ExpandAll();
-        tree.SelectedNode = app;
+        tree.SelectedNode = autoNode ?? app;
         content.Controls.Add(tree, 0, 0);
         content.Controls.Add(details, 1, 0);
         main.Controls.Add(content, 0, 1);

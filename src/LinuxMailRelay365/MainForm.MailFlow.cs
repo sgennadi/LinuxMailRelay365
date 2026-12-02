@@ -303,6 +303,28 @@ internal sealed partial class MainForm
             ? chosen : null;
     }
 
+    private bool ExistingOAuthReuseRequested() =>
+        chosenConfiguredOAuth is not null && ConfiguredOAuthTarget() is not null;
+
+    private void ShowExpiredOAuthReuse(TableLayoutPanel page)
+    {
+        int width = Math.Max(260, pageHost.ClientSize.Width - 90);
+        AddLine(page, MailFlowText(T(
+            "Выбран существующий OAuth, но данные устарели или изменились. Повторите чтение Linux. Новый сертификат автоматически не предлагается.",
+            "Existing OAuth reuse was selected, but the observation expired or changed. Read Linux again. New certificate provisioning is not selected automatically.",
+            "נבחר שימוש חוזר אך התצפית השתנתה או פגה. קראו שוב מלינוקס."), width, warning: true));
+        AddAction(page, T("Обновить существующий OAuth...", "Refresh existing OAuth identity...", "רענן זהות OAuth קיימת"),
+            ReadConfiguredOAuthIdentityAsync, true, "refresh", "linux-oauth-identity");
+        AddAction(page, T("Перейти к созданию нового сертификата...", "Switch to new certificate setup...", "מעבר להגדרת אישור חדש"),
+            async () =>
+            {
+                ClearChosenConfiguredOAuth();
+                deliveryPhase = 2;
+                RenderPage();
+                await AutoProbeCertificateHardwareAsync();
+            }, false, "shield", "certificate-new");
+    }
+
     private Task ChooseNewOAuthCertificateAsync()
     {
         ClearChosenConfiguredOAuth();
@@ -460,6 +482,59 @@ internal sealed partial class MainForm
         chosenConfiguredOAuthHostKey = Endpoint().HostKeySha256;
         WriteLine("Configured Linux OAuth identity copied to wizard fields. No key export, cloud write, mail or configuration change.");
         RenderPage();
+    }
+
+    private async Task TestChosenPrimaryOAuthAsync()
+    {
+        var chosen = CurrentChosenConfiguredOAuth();
+        if (chosen is null || chosen.Certificate.Target != "primary" ||
+            !PrimaryMailboxRoutePreview.ValidMailbox(chosen.Certificate.Mailbox))
+            throw new InvalidOperationException("Refresh the exact primary OAuth identity before testing.");
+        var endpoint = Endpoint();
+        void Guard()
+        {
+            RequireSameArchiveConnection(endpoint);
+            if (CurrentChosenConfiguredOAuth() != chosen)
+                throw new InvalidOperationException("Selected OAuth identity expired or changed. Reinspect.");
+        }
+        Guard();
+        if (!ConfirmDestructive("Test Microsoft 365 SMTP AUTH (no mail)",
+            "Host: " + endpoint.Host + ":" + endpoint.Port + Environment.NewLine +
+            "Tenant: " + chosen.Tenant + Environment.NewLine +
+            "Application: " + chosen.Client + Environment.NewLine +
+            "Mailbox: " + chosen.Certificate.Mailbox + Environment.NewLine +
+            "Authenticate as m365mailer with the installed primary identity. No message, route, service or queue changes. Do not rotate credentials concurrently.",
+            PrimaryMailboxOfflineClient.AuthOnly)) return;
+        Guard();
+        // Re-read and compare the chosen public certificate before the live
+        // request; the native diagnostic independently validates the runtime.
+        var observation = await SshRemote.RunRootScriptAsync(endpoint,
+            EmbeddedAssets.BuildActiveOAuthCertificateBundle("primary"), TimeSpan.FromSeconds(150));
+        Guard();
+        if (observation.ExitCode != 0)
+            throw new InvalidOperationException("Active OAuth identity could not be re-read.");
+        var current = ActiveOAuthCertificateAudit.Discover(observation.StdOut, "primary", DateTimeOffset.UtcNow);
+        if (current.Tenant != chosen.Tenant || current.Client != chosen.Client ||
+            current.Certificate.Mailbox != chosen.Certificate.Mailbox ||
+            current.Certificate.Sha256 != chosen.Certificate.Sha256)
+            throw new InvalidOperationException("Active Linux OAuth identity changed. Refresh the selection.");
+        string nonce = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+        string script = EmbeddedAssets.BuildPrimaryMailboxAuthOnly(chosen.Certificate.Mailbox,
+            chosen.Tenant, chosen.Client, nonce, PrimaryMailboxOfflineClient.AuthOnly);
+        var result = endpoint.Username == "root"
+            ? await SshRemote.ExecuteAsync(endpoint, "bash -s", script, TimeSpan.FromMinutes(9))
+            : await SshRemote.RunRootScriptAsync(endpoint, script, TimeSpan.FromMinutes(9));
+        Guard();
+        if (result.ExitCode != 0)
+            throw new InvalidOperationException(result.ExitCode == 2
+                ? PrimaryMailboxOfflineClient.ReviewFailureGuidance(result.StdOut) ?? "SMTP AUTH not verified."
+                : "SMTP AUTH not verified.");
+        string runtime = PrimaryMailboxOfflineClient.ParseAuthOnly(result.StdOut, nonce);
+        WriteLine("Primary no-mail SMTP AUTH verified. No route or service change requested.");
+        MessageBox.Show(this, "SMTP AUTH observed; no mail submitted." + Environment.NewLine +
+            "Runtime SHA-256: " + runtime + Environment.NewLine +
+            "Not a Postfix pipe or recipient delivery test, or an Apply approval.",
+            "LinuxMailRelay365 | SMTP AUTH", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
     private void ShowMailPlanProgress(TableLayoutPanel page)

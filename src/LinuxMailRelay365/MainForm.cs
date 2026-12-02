@@ -2699,7 +2699,7 @@ internal sealed partial class MainForm : Form
     private Task ProbeOnCertificateEntryAsync()
     {
         if (!pageRenderFailed && step == 2 && deliveryPhase == 2 &&
-            RequiresOAuthCertificate() && CurrentChosenConfiguredOAuth() is null &&
+            RequiresOAuthCertificate() && !ExistingOAuthReuseRequested() &&
             !CertificateHardwareProbeCurrent())
             return RunBusyAsync("linux-security", AutoProbeCertificateHardwareAsync);
         return Task.CompletedTask;
@@ -3014,6 +3014,11 @@ internal sealed partial class MainForm : Form
                             ChooseNewOAuthCertificateAsync, false, "shield", "certificate-new");
                         break;
                     }
+                    if (ExistingOAuthReuseRequested())
+                    {
+                        ShowExpiredOAuthReuse(page);
+                        break;
+                    }
                     ShowCertificateProtection(page);
                 AddField(page, T("Срок действия нового сертификата, дней (1–365)",
                                  "New certificate validity (days, 1–365)", "תוקף האישור בימים"), certificateDays);
@@ -3033,6 +3038,9 @@ internal sealed partial class MainForm : Form
                           "אין יצירה של יישום, אישור או תפקיד חדש. בדקו הרשאות ואישור; אימות SMTP נפרד."), width, warning: true));
                     AddAction(page, T("Проверить существующую конфигурацию (только чтение)", "Inspect existing configuration (read-only)", "בדיקת תצורה קיימת לקריאה בלבד"),
                         InspectCloudObjectsAsync, true, "cloud", "cloud-objects");
+                    if (existingIdentity.Certificate.Target == "primary")
+                        AddAction(page, T("Проверить SMTP AUTH без письма...", "Test SMTP AUTH (no mail)...", "בדיקת SMTP AUTH ללא שליחה"),
+                            TestChosenPrimaryOAuthAsync, false, "check", "primary-mailbox-auth-only");
                     AddAction(page, T("Перейти к настройке нового сертификата...", "Switch to new certificate setup...", "מעבר להגדרת אישור חדש"),
                         async () =>
                         {
@@ -3041,6 +3049,11 @@ internal sealed partial class MainForm : Form
                             RenderPage();
                             await AutoProbeCertificateHardwareAsync();
                         }, false, "shield", "certificate-new");
+                    break;
+                }
+                if (ExistingOAuthReuseRequested())
+                {
+                    ShowExpiredOAuthReuse(page);
                     break;
                 }
                 AddAction(page, T("2. Настроить Entra и Exchange Online", "2. Configure Entra and Exchange Online", "2. הגדרת Entra ו-Exchange"), SetupM365Async, false, "cloud", "entra");

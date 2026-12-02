@@ -25,7 +25,8 @@ class DeliveryMiniWizardTests(unittest.TestCase):
         entry = FORM.split("private Task ProbeOnCertificateEntryAsync()", 1)[1].split(
             "private bool CanAdvanceWizard()", 1)[0]
         self.assertIn("!pageRenderFailed && step == 2 && deliveryPhase == 2", entry)
-        self.assertIn("RequiresOAuthCertificate() && !CertificateHardwareProbeCurrent()", entry)
+        self.assertIn("RequiresOAuthCertificate() && !ExistingOAuthReuseRequested()", entry)
+        self.assertIn("!CertificateHardwareProbeCurrent()", entry)
         self.assertIn("return RunBusyAsync(\"linux-security\", AutoProbeCertificateHardwareAsync);", entry)
         for signature, end in (
             ("private async Task MoveWizardBackAsync()", "private Task ProbeOnCertificateEntryAsync()"),
