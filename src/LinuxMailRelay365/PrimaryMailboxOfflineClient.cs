@@ -9,6 +9,7 @@ internal static class PrimaryMailboxOfflineClient
     internal const string Maintenance = "I_HAVE_PREVENTED_CONCURRENT_MAIL_AND_CONFIG_CHANGES";
     internal const string Auth = "VERIFY_PRIMARY_MAILBOX_SMTP_AUTH";
     internal const string AuthOnly = "CHECK_PRIMARY_MAILBOX_SMTP_AUTH_WITHOUT_MAIL";
+    internal const string SidecarAuthOnly = "CHECK_SIDECAR_MAILBOX_SMTP_AUTH_WITHOUT_MAIL";
     internal const string EnforcingReview = "REVIEW_PRIMARY_MAILBOX_ENFORCING_WITHOUT_APPLY";
     internal const string EnforcingPlan = "REVIEW_STOPPED_ENFORCING_PEM_ROUTE";
     internal const string EnforcingApply = "APPLY_STOPPED_ENFORCING_PEM_ROUTE";
@@ -144,6 +145,30 @@ internal static class PrimaryMailboxOfflineClient
             Read("SERVICE_STARTED")!="no" || Read("MAIL_SUBMITTED")!="no" || Read("QUEUE_MODIFIED")!="no")
             throw new InvalidDataException("Unverified AUTH-only receipt.");
         return sha!;
+    }
+
+    internal static string ParseSidecarAuthOnly(string output, string nonce, string certificateSha)
+    {
+        const string prefix = "SIDECAR_OAUTH_";
+        if (!IsSha(nonce) || !IsSha(certificateSha) || output.Length > 4096 || output.Contains('\0'))
+            throw new InvalidDataException("Invalid sidecar AUTH receipt.");
+        var fields = new Dictionary<string, string>(StringComparer.Ordinal);
+        foreach (string line in output.Replace("\r\n", "\n", StringComparison.Ordinal).Split('\n'))
+        {
+            if (line.Length == 0) continue;
+            int at = line.IndexOf('=');
+            if (at <= prefix.Length || !line.StartsWith(prefix, StringComparison.Ordinal) ||
+                !fields.TryAdd(line[prefix.Length..at], line[(at + 1)..]))
+                throw new InvalidDataException("Invalid sidecar AUTH field.");
+        }
+        string? Read(string name) => fields.GetValueOrDefault(name);
+        if (fields.Count != 9 || Read("STATUS") != "auth_only_observed" ||
+            Read("NONCE") != nonce || Read("CERT_SHA256") != certificateSha ||
+            !IsSha(Read("RUNTIME_SHA256")) || Read("SMTP_AUTH") != "observed" ||
+            Read("POSTFIX_CHANGED") != "no" || Read("SERVICE_STARTED") != "no" ||
+            Read("MAIL_SUBMITTED") != "no" || Read("QUEUE_MODIFIED") != "no")
+            throw new InvalidDataException("Unverified sidecar AUTH receipt.");
+        return Read("RUNTIME_SHA256")!;
     }
 
     internal static PrimaryMailboxOfflineReceipt Parse(string output,string action,string? expectedSha)

@@ -96,7 +96,7 @@ class CloudObjectsIdentityContracts(unittest.TestCase):
                       "observed.Sha256 != reuse.Certificate.Sha256",
                       "readOnlyReview: reuseReview", "snapshotTime.HasValue || readOnlyReview"):
             self.assertIn(guard, cloud)
-        auth = flow.split("private async Task TestChosenPrimaryOAuthAsync()", 1)[1].split("private void ShowExistingOAuthReview", 1)[0]
+        auth = flow.split("private async Task TestChosenPrimaryOAuthAsync()", 1)[1].split("private async Task TestChosenSidecarOAuthAsync()", 1)[0]
         for guard in ('chosen.Certificate.Target != "primary"', "ConfirmDestructive(",
                       "current.Certificate.Sha256 != chosen.Certificate.Sha256",
                       "BuildPrimaryMailboxAuthOnly(", "PrimaryMailboxOfflineClient.ParseAuthOnly(result.StdOut, nonce)",
@@ -107,6 +107,22 @@ class CloudObjectsIdentityContracts(unittest.TestCase):
             self.assertNotIn(forbidden, auth)
         self.assertEqual(main.count("ShowExpiredOAuthReuse(page);"), 2)
         self.assertIn("TestChosenPrimaryOAuthAsync, false", main)
+
+    def test_sidecar_auth_binds_expected_certificate_and_separate_receipt(self):
+        flow = (FORM.parent / "MainForm.MailFlow.cs").read_text(encoding="utf-8")
+        main = (FORM.parent / "MainForm.cs").read_text(encoding="utf-8")
+        client = (FORM.parent / "PrimaryMailboxOfflineClient.cs").read_text(encoding="utf-8")
+        section = flow.split("private async Task TestChosenSidecarOAuthAsync()", 1)[1].split("private void ShowExistingOAuthReview", 1)[0]
+        for marker in ('chosen.Certificate.Target != "sidecar"', "ConfirmDestructive(",
+                       "BuildSidecarOAuthAuthOnly", "chosen.Certificate.Sha256", "ParseSidecarAuthOnly",
+                       "RequireSameArchiveConnection(endpoint)", "SidecarAuthOnly"):
+            self.assertIn(marker, section)
+        self.assertLess(section.index("ConfirmDestructive("), section.index("BuildSidecarOAuthAuthOnly"))
+        self.assertIn("TestChosenSidecarOAuthAsync, false", main)
+        for guard in ('"SIDECAR_OAUTH_"', 'fields.Count != 9',
+                      'Read("CERT_SHA256") != certificateSha', 'Read("NONCE") != nonce',
+                      'Read("MAIL_SUBMITTED") != "no"'):
+            self.assertIn(guard, client)
 
     def test_existing_oauth_review_remains_observation_not_apply_authority(self):
         flow = (FORM.parent / "MainForm.MailFlow.cs").read_text(encoding="utf-8")

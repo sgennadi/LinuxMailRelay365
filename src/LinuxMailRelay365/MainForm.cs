@@ -3046,6 +3046,9 @@ internal sealed partial class MainForm : Form
                     if (existingIdentity.Certificate.Target == "primary")
                         AddAction(page, T("Проверить SMTP AUTH без письма...", "Test SMTP AUTH (no mail)...", "בדיקת SMTP AUTH ללא שליחה"),
                             TestChosenPrimaryOAuthAsync, false, "check", "primary-mailbox-auth-only");
+                    else if (existingIdentity.Certificate.Target == "sidecar")
+                        AddAction(page, T("Проверить SMTP AUTH Sidecar (PEM, без письма)...", "Test Sidecar SMTP AUTH (PEM, no mail)...", "בדיקת SMTP AUTH של Sidecar ללא שליחה"),
+                            TestChosenSidecarOAuthAsync, false, "check", "primary-mailbox-auth-only");
                     AddAction(page, T("Перейти к настройке нового сертификата...", "Switch to new certificate setup...", "מעבר להגדרת אישור חדש"),
                         async () =>
                         {

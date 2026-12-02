@@ -555,6 +555,47 @@ internal sealed partial class MainForm
             "LinuxMailRelay365 | SMTP AUTH", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
+    private async Task TestChosenSidecarOAuthAsync()
+    {
+        var chosen = CurrentChosenConfiguredOAuth();
+        if (chosen is null || chosen.Certificate.Target != "sidecar" ||
+            !PrimaryMailboxRoutePreview.ValidMailbox(chosen.Certificate.Mailbox))
+            throw new InvalidOperationException("Refresh the exact sidecar OAuth identity before testing.");
+        var endpoint = Endpoint();
+        void Guard()
+        {
+            RequireSameArchiveConnection(endpoint);
+            if (CurrentChosenConfiguredOAuth() != chosen)
+                throw new InvalidOperationException("Selected sidecar identity expired or changed. Reinspect.");
+        }
+        Guard();
+        if (!ConfirmDestructive("Test Sidecar Microsoft 365 SMTP AUTH (no mail)",
+            "Host: " + endpoint.Host + ":" + endpoint.Port + Environment.NewLine +
+            "Mailbox: " + chosen.Certificate.Mailbox + Environment.NewLine +
+            "Tenant: " + chosen.Tenant + Environment.NewLine +
+            "Application: " + chosen.Client + Environment.NewLine +
+            "Authenticate as m365mailer using the exact installed Sidecar PEM identity. TPM/HSM is not supported by this diagnostic. No mail, route, service or queue changes. Do not rotate credentials concurrently.",
+            PrimaryMailboxOfflineClient.SidecarAuthOnly)) return;
+        Guard();
+        existingOAuthAuthReview = null;
+        string nonce = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+        string script = EmbeddedAssets.BuildSidecarOAuthAuthOnly(chosen.Certificate.Mailbox, chosen.Tenant,
+            chosen.Client, chosen.Certificate.Sha256, nonce, PrimaryMailboxOfflineClient.SidecarAuthOnly);
+        var result = endpoint.Username == "root"
+            ? await SshRemote.ExecuteAsync(endpoint, "bash -s", script, TimeSpan.FromMinutes(5))
+            : await SshRemote.RunRootScriptAsync(endpoint, script, TimeSpan.FromMinutes(5));
+        Guard();
+        if (result.ExitCode != 0)
+            throw new InvalidOperationException("Sidecar SMTP AUTH not verified. Check the installed PEM identity, exact runtime version, Exchange permissions and connectivity. Hardware identities are not supported by this diagnostic.");
+        string runtime = PrimaryMailboxOfflineClient.ParseSidecarAuthOnly(result.StdOut, nonce, chosen.Certificate.Sha256);
+        existingOAuthAuthReview = new(chosen, DateTimeOffset.UtcNow, runtime);
+        WriteLine("Sidecar no-mail SMTP AUTH verified. No route or service change requested.");
+        MessageBox.Show(this, "Sidecar SMTP AUTH observed; no mail submitted." + Environment.NewLine +
+            "Runtime SHA-256: " + runtime + Environment.NewLine +
+            "Not a Postfix pipe or inbox delivery test.",
+            "LinuxMailRelay365 | SMTP AUTH", MessageBoxButtons.OK, MessageBoxIcon.Information);
+    }
+
     private void ShowExistingOAuthReview(TableLayoutPanel page)
     {
         if (!ExistingOAuthReuseRequested()) return;
@@ -600,8 +641,7 @@ internal sealed partial class MainForm
             now >= auth.ObservedAt && now - auth.ObservedAt <= TimeSpan.FromMinutes(10);
         Row("SMTP AUTH (no mail)", authObserved ?
             T("Наблюдалось", "Observed", "נצפה") :
-            chosen.Certificate.Target == "primary" ? unknown :
-                T("Здесь не поддерживается", "Not supported here", "לא נתמך כאן"), authObserved);
+            unknown, authObserved);
         if (comparisonCurrent)
             Row("Postfix pipe configuration", comparison!.Route.ExpectedConfiguration ?
                 "expected (configuration only)" : "review required", false, !comparison.Route.ExpectedConfiguration);
