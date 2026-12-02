@@ -70,6 +70,24 @@ class CloudObjectsIdentityContracts(unittest.TestCase):
         self.assertIn("Array.Empty<CloudCredentialObject>(), now", model)
         self.assertIn("var discovered = Discover(receipt", model)
 
+    def test_reuse_existing_certificate_does_not_provision(self):
+        flow = (FORM.parent / "MainForm.MailFlow.cs").read_text(encoding="utf-8")
+        main = (FORM.parent / "MainForm.cs").read_text(encoding="utf-8")
+        check = flow.split("private ConfiguredOAuthIdentity? CurrentChosenConfiguredOAuth()", 1)[1].split("private Task ChooseNewOAuthCertificateAsync()", 1)[0]
+        for guard in ("ConfiguredOAuthTarget()", "TryCurrentIdentity()", "Endpoint().HostKeySha256",
+                      "t != chosen.Tenant", "c != chosen.Client", "chosen.Certificate.Mailbox",
+                      "tenantSelector.SelectedItem", "TimeSpan.FromMinutes(10)"):
+            self.assertIn(guard, check)
+        self.assertIn("chosenConfiguredOAuth = found;", flow)
+        self.assertIn("CurrentChosenConfiguredOAuth() is null &&", main)
+        certificate = main.split("if (CurrentChosenConfiguredOAuth() is { } existingOAuth)", 1)[1].split("ShowCertificateProtection(page);", 1)[0]
+        self.assertIn("ChooseNewOAuthCertificateAsync", certificate)
+        self.assertNotIn("PrepareAsync,", certificate)
+        cloud = main.split("if (CurrentChosenConfiguredOAuth() is { } existingIdentity)", 1)[1].split("AddAction(page, T(\"2. ", 1)[0]
+        self.assertIn("InspectCloudObjectsAsync", cloud)
+        self.assertNotIn("SetupM365Async", cloud)
+        self.assertNotIn("VerifyM365Async", cloud)
+
     def test_initial_linux_scan_observes_only_fixed_oauth_sources(self):
         flow = (FORM.parent / "MainForm.MailFlow.cs").read_text(encoding="utf-8")
         main = (FORM.parent / "MainForm.cs").read_text(encoding="utf-8")

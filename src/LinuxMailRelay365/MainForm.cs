@@ -2699,7 +2699,8 @@ internal sealed partial class MainForm : Form
     private Task ProbeOnCertificateEntryAsync()
     {
         if (!pageRenderFailed && step == 2 && deliveryPhase == 2 &&
-            RequiresOAuthCertificate() && !CertificateHardwareProbeCurrent())
+            RequiresOAuthCertificate() && CurrentChosenConfiguredOAuth() is null &&
+            !CertificateHardwareProbeCurrent())
             return RunBusyAsync("linux-security", AutoProbeCertificateHardwareAsync);
         return Task.CompletedTask;
     }
@@ -2997,6 +2998,22 @@ internal sealed partial class MainForm : Form
                 }
                 if (deliveryPhase == 2)
                 {
+                    if (CurrentChosenConfiguredOAuth() is { } existingOAuth)
+                    {
+                        int width = Math.Max(260, pageHost.ClientSize.Width - 90);
+                        AddLine(page, UiTheme.Emphasis(T("Использовать существующий сертификат Linux",
+                            "Reuse existing Linux certificate", "שימוש חוזר באישור Linux קיים"), width));
+                        AddLine(page, MailFlowText(existingOAuth.Certificate.Mailbox + Environment.NewLine +
+                            "SHA-256: " + existingOAuth.Certificate.Sha256 + Environment.NewLine +
+                            "Valid until (UTC): " + existingOAuth.Certificate.ValidUntil.ToString("u"), width));
+                        AddLine(page, MailFlowText(T(
+                            "Новый ключ не создаётся. Нажмите Далее для проверки Entra и Exchange. Совпадение сертификата, подпись и SMTP AUTH ещё не подтверждены.",
+                            "No new key is created. Click Next to inspect Entra and Exchange. Certificate match, signing and SMTP AUTH are not yet verified.",
+                            "לא נוצר מפתח חדש. המשיכו לבדיקה; התאמת אישור, חתימה ו-SMTP טרם אומתו."), width, warning: true));
+                        AddAction(page, T("Вместо этого создать новый сертификат...", "Prepare a new certificate instead...", "הכנת אישור חדש במקום זאת"),
+                            ChooseNewOAuthCertificateAsync, false, "shield", "certificate-new");
+                        break;
+                    }
                     ShowCertificateProtection(page);
                 AddField(page, T("Срок действия нового сертификата, дней (1–365)",
                                  "New certificate validity (days, 1–365)", "תוקף האישור בימים"), certificateDays);
@@ -3005,6 +3022,27 @@ internal sealed partial class MainForm : Form
                 }
                 if (deliveryPhase == 3)
                 {
+                if (CurrentChosenConfiguredOAuth() is { } existingIdentity)
+                {
+                    int width = Math.Max(260, pageHost.ClientSize.Width - 90);
+                    AddLine(page, UiTheme.Emphasis(T("Проверить существующие Entra и Exchange",
+                        "Inspect existing Entra and Exchange", "בדיקת Entra ו-Exchange קיימים"), width));
+                    AddLine(page, MailFlowText(existingIdentity.Certificate.Mailbox + Environment.NewLine +
+                        T("Используется существующая конфигурация. Новые приложения, сертификаты и роли не создаются. Проверьте разрешения и сравните активный сертификат в отчёте. Проверка SMTP AUTH выполняется отдельно.",
+                          "Reuse the existing configuration. No new apps, certificates or roles are created. Inspect permissions and compare the active certificate in the report. SMTP AUTH is a separate test.",
+                          "אין יצירה של יישום, אישור או תפקיד חדש. בדקו הרשאות ואישור; אימות SMTP נפרד."), width, warning: true));
+                    AddAction(page, T("Проверить существующую конфигурацию (только чтение)", "Inspect existing configuration (read-only)", "בדיקת תצורה קיימת לקריאה בלבד"),
+                        InspectCloudObjectsAsync, true, "cloud", "cloud-objects");
+                    AddAction(page, T("Перейти к настройке нового сертификата...", "Switch to new certificate setup...", "מעבר להגדרת אישור חדש"),
+                        async () =>
+                        {
+                            ClearChosenConfiguredOAuth();
+                            deliveryPhase = 2;
+                            RenderPage();
+                            await AutoProbeCertificateHardwareAsync();
+                        }, false, "shield", "certificate-new");
+                    break;
+                }
                 AddAction(page, T("2. Настроить Entra и Exchange Online", "2. Configure Entra and Exchange Online", "2. הגדרת Entra ו-Exchange"), SetupM365Async, false, "cloud", "entra");
                 AddAction(page, T("3. Проверить готовность Microsoft 365", "3. Verify Microsoft 365 state", "3. בדיקת מצב Microsoft 365"), VerifyM365Async, false, "check", "entra");
                 AddAction(page, T("Проверить ящик и разрешения в Exchange...", "Verify mailbox and live Exchange permissions...", "בדיקת תיבה והרשאות Exchange"),

@@ -273,8 +273,46 @@ internal sealed partial class MainForm
     private string? detectedOAuthLinuxIdentity;
     private string? detectedOAuthHostKey;
     private DateTimeOffset detectedOAuthAt;
+    // Explicitly accepted existing identity; UI convenience only, not a
+    // readiness receipt, provisioning approval, or substitute for live AUTH.
+    private ConfiguredOAuthIdentity? chosenConfiguredOAuth;
+    private string? chosenConfiguredOAuthLinux;
+    private string? chosenConfiguredOAuthHostKey;
+
+    private void ClearChosenConfiguredOAuth()
+    {
+        chosenConfiguredOAuth = null;
+        chosenConfiguredOAuthLinux = chosenConfiguredOAuthHostKey = null;
+    }
+
+    private ConfiguredOAuthIdentity? CurrentChosenConfiguredOAuth()
+    {
+        var chosen = chosenConfiguredOAuth;
+        if (chosen is null || ConfiguredOAuthTarget() != chosen.Certificate.Target ||
+            chosenConfiguredOAuthLinux is null || chosenConfiguredOAuthLinux != TryCurrentIdentity() ||
+            string.IsNullOrEmpty(chosenConfiguredOAuthHostKey) ||
+            Endpoint().HostKeySha256 != chosenConfiguredOAuthHostKey ||
+            !Guid.TryParse(tenant.Text.Trim(), out var t) || t != chosen.Tenant ||
+            !Guid.TryParse(existingAppId.Text.Trim(), out var c) || c != chosen.Client ||
+            !string.Equals(mailbox.Text.Trim(), chosen.Certificate.Mailbox, StringComparison.OrdinalIgnoreCase) ||
+            (tenantSelector.SelectedItem is TenantOption selected && selected.Id != chosen.Tenant) ||
+            (discoveredTenants.Count > 0 && tenantSelector.SelectedItem is not TenantOption))
+            return null;
+        var now = DateTimeOffset.UtcNow;
+        return now >= chosen.Certificate.ObservedAt && now - chosen.Certificate.ObservedAt <= TimeSpan.FromMinutes(10)
+            ? chosen : null;
+    }
+
+    private Task ChooseNewOAuthCertificateAsync()
+    {
+        ClearChosenConfiguredOAuth();
+        RenderPage();
+        return AutoProbeCertificateHardwareAsync();
+    }
+
     private void ClearDetectedOAuthIdentities()
     {
+        ClearChosenConfiguredOAuth();
         detectedOAuthIdentities.Clear();
         detectedOAuthLinuxIdentity = detectedOAuthHostKey = null;
         detectedOAuthAt = default;
@@ -417,6 +455,9 @@ internal sealed partial class MainForm
         tenant.Text = found.Tenant.ToString("D");
         existingAppId.Text = found.Client.ToString("D");
         mailbox.Text = certificate.Mailbox;
+        chosenConfiguredOAuth = found;
+        chosenConfiguredOAuthLinux = context;
+        chosenConfiguredOAuthHostKey = Endpoint().HostKeySha256;
         WriteLine("Configured Linux OAuth identity copied to wizard fields. No key export, cloud write, mail or configuration change.");
         RenderPage();
     }
