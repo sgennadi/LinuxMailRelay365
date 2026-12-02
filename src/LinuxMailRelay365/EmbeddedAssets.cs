@@ -630,11 +630,19 @@ internal static class EmbeddedAssets
                "printf '%s' '" + Encode(request) + "' | base64 -d | python3 \"$work/inspect-postfix-route.py\"\n";
     }
 
-    internal static string BuildActiveOAuthCertificateBundle(string target)
+    internal static string BuildActiveOAuthCertificateBundle(string target, bool discovery = false)
     {
         if (target is not ("primary" or "sidecar"))
             throw new ArgumentException("Select the exact installed OAuth identity.");
-        return "set -Eeuo pipefail\numask 077\n" +
+        // Fast path for ordinary hosts: don't invoke Python or postconf if
+        // the supported fixed identity is not observable. This is NOT proof
+        // that an arbitrary OAuth transport or another config does not exist.
+        string path = target == "primary" ? "/etc/postfix/m365-oauth/app.json" :
+            "/etc/linuxmailrelay365/sidecar-identity/app.json";
+        string preflight = discovery
+            ? "if [ ! -f '" + path + "' ]; then printf '%s\\n' ACTIVE_OAUTH_DISCOVERY=unobserved; exit 0; fi\n"
+            : "";
+        return "set -Eeuo pipefail\numask 077\n" + preflight +
                "work=$(mktemp -d /tmp/lmr365-active-oauth.XXXXXXXX)\n" +
                "trap 'rm -rf -- \"$work\"' EXIT\n" +
                "base64 -d > \"$work/export-hardware-oauth-cert.py\" <<'LMR365_ACTIVE_OAUTH'\n" +

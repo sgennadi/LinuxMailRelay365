@@ -70,6 +70,29 @@ class CloudObjectsIdentityContracts(unittest.TestCase):
         self.assertIn("Array.Empty<CloudCredentialObject>(), now", model)
         self.assertIn("var discovered = Discover(receipt", model)
 
+    def test_initial_linux_scan_observes_only_fixed_oauth_sources(self):
+        flow = (FORM.parent / "MainForm.MailFlow.cs").read_text(encoding="utf-8")
+        main = (FORM.parent / "MainForm.cs").read_text(encoding="utf-8")
+        assets = (FORM.parent / "EmbeddedAssets.cs").read_text(encoding="utf-8")
+        scan = flow.split("private async Task DiscoverConfiguredOAuthIdentitiesAsync()", 1)[1].split("private void ShowDetectedOAuthIdentities", 1)[0]
+        for guard in ("ClearDetectedOAuthIdentities()", 'inspectedMail?.Mta != "postfix"',
+                      "endpoint.HostKeySha256.Length == 0", "discoveredIsolatedRelay == true",
+                      "BuildActiveOAuthCertificateBundle(target, discovery: true)",
+                      "RequireSameArchiveConnection(endpoint)", "TryCurrentIdentity() != identity",
+                      "ACTIVE_OAUTH_DISCOVERY=unobserved", "ActiveOAuthCertificateAudit.Discover"):
+            self.assertIn(guard, scan)
+        for forbidden in ("tenant.Text =", "existingAppId.Text =", "mailbox.Text =", "SetupM365Async(", "Apply", "PrepareAsync("):
+            self.assertNotIn(forbidden, scan)
+        self.assertIn("await DiscoverConfiguredOAuthIdentitiesAsync()", main)
+        self.assertIn("ShowDetectedOAuthIdentities(page, contentWidth)", main)
+        self.assertIn("Use detected Linux OAuth identity...", main)
+        self.assertIn("prior.Certificate.Sha256 != found.Certificate.Sha256", flow)
+        self.assertIn("TimeSpan.FromMinutes(10)", flow)
+        self.assertIn("Endpoint().HostKeySha256 == detectedOAuthHostKey", flow)
+        self.assertIn("/etc/postfix/m365-oauth/app.json", assets)
+        self.assertIn("/etc/linuxmailrelay365/sidecar-identity/app.json", assets)
+        self.assertIn("ACTIVE_OAUTH_DISCOVERY=unobserved", assets)
+
     def test_smtp_mailbox_audit_exact_identity_and_no_mutation(self):
         source = FORM.read_text(encoding="utf-8")
         shell = SHELL.read_text(encoding="utf-8")

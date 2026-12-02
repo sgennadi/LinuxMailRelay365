@@ -267,6 +267,87 @@ internal sealed partial class MainForm
         AddLine(page,use);
     }
 
+    // Only public metadata and a host-key binding are kept in memory.
+    // These discovery samples are hints; choosing one always re-reads Linux.
+    private readonly Dictionary<string, ConfiguredOAuthIdentity> detectedOAuthIdentities = new(StringComparer.Ordinal);
+    private string? detectedOAuthLinuxIdentity;
+    private string? detectedOAuthHostKey;
+    private DateTimeOffset detectedOAuthAt;
+    private void ClearDetectedOAuthIdentities()
+    {
+        detectedOAuthIdentities.Clear();
+        detectedOAuthLinuxIdentity = detectedOAuthHostKey = null;
+        detectedOAuthAt = default;
+    }
+
+    private bool HasCurrentOAuthDiscovery()
+    {
+        if (!HasMailDiscovery() || detectedOAuthLinuxIdentity is null ||
+            detectedOAuthLinuxIdentity != TryCurrentIdentity() ||
+            string.IsNullOrEmpty(detectedOAuthHostKey)) return false;
+        var now = DateTimeOffset.UtcNow;
+        return now >= detectedOAuthAt && now - detectedOAuthAt <= TimeSpan.FromMinutes(10) &&
+            Endpoint().HostKeySha256 == detectedOAuthHostKey;
+    }
+
+    private async Task DiscoverConfiguredOAuthIdentitiesAsync()
+    {
+        ClearDetectedOAuthIdentities();
+        if (!HasMailDiscovery() || inspectedMail?.Mta != "postfix") return;
+        string? identity = TryCurrentIdentity();
+        var endpoint = Endpoint();
+        if (identity is null || endpoint.HostKeySha256.Length == 0) return;
+        var observations = new Dictionary<string, ConfiguredOAuthIdentity>(StringComparer.Ordinal);
+        string[] targets = discoveredIsolatedRelay == true ? ["primary", "sidecar"] : ["primary"];
+        foreach (string target in targets)
+        {
+            try
+            {
+                var result = await SshRemote.RunRootScriptAsync(endpoint,
+                    EmbeddedAssets.BuildActiveOAuthCertificateBundle(target, discovery: true), TimeSpan.FromSeconds(90));
+                result.EnsureSuccess();
+                RequireSameArchiveConnection(endpoint);
+                if (!HasMailDiscovery() || TryCurrentIdentity() != identity) return;
+                if (result.StdOut.Trim() == "ACTIVE_OAUTH_DISCOVERY=unobserved") continue;
+                observations.Add(target, ActiveOAuthCertificateAudit.Discover(
+                    result.StdOut, target, DateTimeOffset.UtcNow));
+            }
+            catch (Exception ex)
+            {
+                // No raw receipt or credentials in logs. A failed observation
+                // neither proves absence nor invalidates the other MTA facts.
+                WriteLine("Configured OAuth discovery (" + target + ") unverified: " + ex.GetType().Name + ".");
+            }
+        }
+        RequireSameArchiveConnection(endpoint);
+        if (!HasMailDiscovery() || TryCurrentIdentity() != identity) return;
+        foreach (var pair in observations) detectedOAuthIdentities.Add(pair.Key, pair.Value);
+        detectedOAuthLinuxIdentity = identity;
+        detectedOAuthHostKey = endpoint.HostKeySha256;
+        detectedOAuthAt = DateTimeOffset.UtcNow;
+        WriteLine("Supported configured OAuth identities observed: " + observations.Count +
+            ". Read-only hints; no SMTP AUTH or delivery verified.");
+    }
+
+    private void ShowDetectedOAuthIdentities(TableLayoutPanel page, int width)
+    {
+        if (!HasCurrentOAuthDiscovery() || detectedOAuthIdentities.Count == 0) return;
+        AddLine(page, UiTheme.Text(T("Существующий OAuth на Linux", "Existing OAuth on Linux",
+            "OAuth קיים בלינוקס"), true));
+        foreach (var pair in detectedOAuthIdentities)
+        {
+            var cert = pair.Value.Certificate;
+            AddLine(page, MailFlowText(pair.Key + " · " + cert.Mailbox + Environment.NewLine +
+                "Tenant ID: " + pair.Value.Tenant + Environment.NewLine +
+                "Client ID: " + pair.Value.Client + Environment.NewLine +
+                "Certificate until (UTC): " + cert.ValidUntil.ToString("u"), width));
+        }
+        AddLine(page, MailFlowText(T(
+            "Найденные значения доступны в мастере XOAUTH2. Перед подстановкой программа повторно проверит Linux. Это не проверка Microsoft 365 или доставки.",
+            "Detected values are available in the XOAUTH2 wizard. Linux is re-read before filling any fields. This is not Microsoft 365 or delivery verification.",
+            "הערכים זמינים באשף XOAUTH2 לאחר בדיקה חוזרת בלינוקס; מסירה טרם אומתה."), width, warning: true));
+    }
+
     private string? ConfiguredOAuthTarget()
     {
         if (!HasMailDiscovery() || inspectedMail?.Mta != "postfix" ||
@@ -297,6 +378,16 @@ internal sealed partial class MainForm
         RequireSameArchiveConnection(endpoint, allowFirstPin: true);
         if (!SameSelection()) throw new InvalidOperationException("Linux or mail selection changed. Read again.");
         var found = ActiveOAuthCertificateAudit.Discover(reply.StdOut, target, DateTimeOffset.UtcNow);
+        // If the initial discovery is still displayed, refuse drift rather
+        // than silently choosing a different configured identity.
+        if (HasCurrentOAuthDiscovery() && detectedOAuthIdentities.TryGetValue(target, out var prior) &&
+            (prior.Tenant != found.Tenant || prior.Client != found.Client ||
+             prior.Certificate.Mailbox != found.Certificate.Mailbox ||
+             prior.Certificate.Sha256 != found.Certificate.Sha256))
+        {
+            ClearDetectedOAuthIdentities();
+            throw new InvalidOperationException("Configured OAuth identity changed after discovery. Refresh Linux discovery before using it.");
+        }
         // Never silently replace a manually entered or previously selected identity.
         if ((oldTenant.Length > 0 && (!Guid.TryParse(oldTenant, out var t) || t != found.Tenant)) ||
             (oldClient.Length > 0 && (!Guid.TryParse(oldClient, out var c) || c != found.Client)) ||

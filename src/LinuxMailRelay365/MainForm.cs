@@ -502,7 +502,11 @@ internal sealed partial class MainForm : Form
             };
         }
         foreach (var connectionField in new[] { host, sshPort, sshUser, sshKey, sshPassword, sudoPassword, sshFingerprint })
+        {
+            connectionField.TextChanged += (_, _) => ClearDetectedOAuthIdentities();
             connectionField.TextChanged += (_, _) => ClearNativeRecoverySample(collapseTools: true);
+        }
+        sshAuthMode.SelectedIndexChanged += (_, _) => ClearDetectedOAuthIdentities();
         sshAuthMode.SelectedIndexChanged += (_, _) => ClearNativeRecoverySample(collapseTools: true);
         foreach (var connectionField in new[] { host, sshPort, sshUser, sshKey, sshPassword, sudoPassword, sshFingerprint })
             connectionField.TextChanged += (_, _) => ClearArchiveSelections();
@@ -1768,6 +1772,7 @@ internal sealed partial class MainForm : Form
         AddLine(page, Body(brief.Headline, 12f, bold: true));
         foreach (var fact in brief.Facts)
             AddLine(page, Body(fact.Caption + ": " + fact.Value, 10.5f));
+        ShowDetectedOAuthIdentities(page, contentWidth);
         AddLine(page, UiTheme.Text(T("Что предлагаю дальше",
             "Suggested next step", "השלב הבא המוצע"), true));
         AddLine(page, Body(brief.SuggestedNextStep, 11f));
@@ -2977,9 +2982,14 @@ internal sealed partial class MainForm : Form
                     break;
                 }
                 AddField(page, T("Общий почтовый ящик отправителя", "Shared sender mailbox", "תיבת שולח משותפת"), mailbox);
-                if (ConfiguredOAuthTarget() is not null)
-                    AddAction(page, T("Прочитать существующий OAuth из Linux...", "Read existing OAuth identity from Linux...", "קרא זהות OAuth קיימת מלינוקס"),
+                if (ConfiguredOAuthTarget() is string oauthTarget)
+                {
+                    bool observed = HasCurrentOAuthDiscovery() && detectedOAuthIdentities.ContainsKey(oauthTarget);
+                    AddAction(page, observed
+                        ? T("Использовать найденный OAuth из Linux...", "Use detected Linux OAuth identity...", "השתמש בזהות OAuth שהתגלתה בלינוקס")
+                        : T("Прочитать существующий OAuth из Linux...", "Read existing OAuth identity from Linux...", "קרא זהות OAuth קיימת מלינוקס"),
                         ReadConfiguredOAuthIdentityAsync, false, "check", "linux-oauth-identity");
+                }
                 AddAction(page, T("Выбрать или создать Shared Mailbox...", "Select or create Shared Mailbox...", "בחירה או יצירת תיבה משותפת"),
                     OpenPrimaryMailboxCloudWizardAsync, false, "cloud", "primary-cloud-mailbox");
                 AddField(page, T("Имя приложения Entra (можно изменить)", "Entra application display name", "שם האפליקציה"), applicationName);
@@ -6405,6 +6415,7 @@ internal sealed partial class MainForm : Form
 
     private async Task InspectMailRoutingAsync()
     {
+        ClearDetectedOAuthIdentities();
         EnsureRoutingLoaded();
         var endpoint = Endpoint();
         // A failed or partial read must never leave stale successful evidence.
@@ -6505,6 +6516,12 @@ internal sealed partial class MainForm : Form
                 error.GetType().Name + "); actual mail sources remain unverified.");
         }
         discoveredMailIdentity = SecurityOptionsStore.Identity(endpoint);
+        try { await DiscoverConfiguredOAuthIdentitiesAsync(); }
+        catch (Exception ex)
+        {
+            ClearDetectedOAuthIdentities();
+            WriteLine("Configured OAuth discovery incomplete (" + ex.GetType().Name + "). MTA discovery remains independent.");
+        }
         var recommendation = MailServerDiscoveryDecision.Assess(
             inspectedMail, existingSmtpAudit, discoveredIsolatedRelay);
         WriteLine("Read-only MTA discovery: " + recommendation.Code +
