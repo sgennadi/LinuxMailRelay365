@@ -65,6 +65,7 @@ internal sealed partial class MainForm
     }
     private async Task InspectCloudObjectsAsync()
     {
+        existingOAuthCloudReview = null;
         cloudSnapshotSelection = null;
         if (selectedMailTarget != MailFlowIntent.TargetM365 ||
             selectedMailScenario is MailScenarioPlanner.Choose or MailScenarioPlanner.Keep)
@@ -158,6 +159,9 @@ internal sealed partial class MainForm
                 WriteLine("Automatic Linux/Entra certificate comparison unverified. No changes requested.");
             }
         }
+        if (reuseReview && reuse is not null && CurrentChosenConfiguredOAuth() == reuse &&
+            TryGetCloudSnapshot(out var observedInventory) && ReferenceEquals(observedInventory, output))
+            existingOAuthCloudReview = new(reuse, output, automaticComparison);
         ShowCloudObjectInventory(output, readOnlyReview: reuseReview, automaticComparison: automaticComparison,
             comparisonTarget: reuseReview ? reuse?.Certificate.Target : null);
         if (!IsDisposed) RenderPage();

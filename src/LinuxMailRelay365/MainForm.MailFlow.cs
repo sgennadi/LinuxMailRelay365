@@ -278,9 +278,24 @@ internal sealed partial class MainForm
     private ConfiguredOAuthIdentity? chosenConfiguredOAuth;
     private string? chosenConfiguredOAuthLinux;
     private string? chosenConfiguredOAuthHostKey;
+    // Historical, session-only observations. Never consulted by Apply,
+    // ReadyState, the provisioning path, or any delivery authorization.
+    private sealed record ExistingOAuthCloudReview(ConfiguredOAuthIdentity Selection,
+        CloudObjectsInventory Inventory, ActiveOAuthCertificateAudit? Comparison);
+    private sealed record ExistingOAuthAuthReview(ConfiguredOAuthIdentity Selection,
+        DateTimeOffset ObservedAt, string RuntimeSha);
+    private ExistingOAuthCloudReview? existingOAuthCloudReview;
+    private ExistingOAuthAuthReview? existingOAuthAuthReview;
+
+    private void ClearExistingOAuthReviewEvidence()
+    {
+        existingOAuthCloudReview = null;
+        existingOAuthAuthReview = null;
+    }
 
     private void ClearChosenConfiguredOAuth()
     {
+        ClearExistingOAuthReviewEvidence();
         chosenConfiguredOAuth = null;
         chosenConfiguredOAuthLinux = chosenConfiguredOAuthHostKey = null;
     }
@@ -473,6 +488,7 @@ internal sealed partial class MainForm
             return;
         if (!SameSelection()) throw new InvalidOperationException("Selection changed. Read again.");
         cloudSnapshotSelection = null;
+        ClearExistingOAuthReviewEvidence();
         if (choices.Length == 1) tenantSelector.SelectedItem = choices[0];
         tenant.Text = found.Tenant.ToString("D");
         existingAppId.Text = found.Client.ToString("D");
@@ -506,6 +522,7 @@ internal sealed partial class MainForm
             "Authenticate as m365mailer with the installed primary identity. No message, route, service or queue changes. Do not rotate credentials concurrently.",
             PrimaryMailboxOfflineClient.AuthOnly)) return;
         Guard();
+        existingOAuthAuthReview = null;
         // Re-read and compare the chosen public certificate before the live
         // request; the native diagnostic independently validates the runtime.
         var observation = await SshRemote.RunRootScriptAsync(endpoint,
@@ -530,11 +547,69 @@ internal sealed partial class MainForm
                 ? PrimaryMailboxOfflineClient.ReviewFailureGuidance(result.StdOut) ?? "SMTP AUTH not verified."
                 : "SMTP AUTH not verified.");
         string runtime = PrimaryMailboxOfflineClient.ParseAuthOnly(result.StdOut, nonce);
+        existingOAuthAuthReview = new(chosen, DateTimeOffset.UtcNow, runtime);
         WriteLine("Primary no-mail SMTP AUTH verified. No route or service change requested.");
         MessageBox.Show(this, "SMTP AUTH observed; no mail submitted." + Environment.NewLine +
             "Runtime SHA-256: " + runtime + Environment.NewLine +
             "Not a Postfix pipe or recipient delivery test, or an Apply approval.",
             "LinuxMailRelay365 | SMTP AUTH", MessageBoxButtons.OK, MessageBoxIcon.Information);
+    }
+
+    private void ShowExistingOAuthReview(TableLayoutPanel page)
+    {
+        if (!ExistingOAuthReuseRequested()) return;
+        int width = Math.Max(260, pageHost.ClientSize.Width - 90);
+        var chosen = CurrentChosenConfiguredOAuth();
+        AddLine(page, UiTheme.Text(T("Проверки существующего OAuth",
+            "Existing OAuth verification", "בדיקות OAuth קיים"), true));
+        if (chosen is null)
+        {
+            AddLine(page, MailFlowText(T("Данные устарели или изменились. Вернитесь к проверке Linux.",
+                "Observation expired or changed. Return to Linux identity inspection.",
+                "התצפית פגה או השתנתה. חזרו לבדיקת Linux."), width, warning: true));
+            return;
+        }
+        var now = DateTimeOffset.UtcNow;
+        string unknown = T("Не проверено", "Not verified", "לא אומת");
+        void Row(string name, string value, bool observed = false, bool warning = false) =>
+            AddLine(page, UiTheme.Emphasis(name + ": " + value, width, warning: warning, success: observed && !warning));
+
+        bool certificateCurrent = chosen.Certificate.ValidFrom <= now && now < chosen.Certificate.ValidUntil;
+        Row(T("Сертификат Linux", "Linux certificate", "אישור Linux"),
+            chosen.Certificate.ValidUntil.ToString("u"), certificateCurrent, !certificateCurrent);
+        ExistingOAuthCloudReview? review = null;
+        if (existingOAuthCloudReview is { } candidate && ReferenceEquals(candidate.Selection, chosen) &&
+            TryGetCloudSnapshot(out var cached) && ReferenceEquals(candidate.Inventory, cached))
+            review = candidate;
+        var comparison = review?.Comparison;
+        bool comparisonCurrent = comparison is not null && comparison.Sha256 == chosen.Certificate.Sha256 &&
+            now >= comparison.ObservedAt && now - comparison.ObservedAt <= TimeSpan.FromMinutes(10) &&
+            now < comparison.ValidUntil;
+        string certificateMatch = comparisonCurrent ? comparison!.Status : unknown;
+        Row("Entra certificate", certificateMatch, comparisonCurrent && certificateMatch == "match_current",
+            comparisonCurrent && certificateMatch != "match_current");
+        var mailboxAudit = review?.Inventory.MailboxAudit;
+        bool exactAudit = mailboxAudit is not null &&
+            string.Equals(mailboxAudit.Mailbox, chosen.Certificate.Mailbox, StringComparison.OrdinalIgnoreCase) &&
+            review!.Inventory.ServicePrincipalObjectId == mailboxAudit.EnterpriseObjectId;
+        Row("Exchange SMTP AUTH policy / RBAC", exactAudit ?
+            mailboxAudit!.EffectivePolicy + " / " + mailboxAudit.SmtpRbac : unknown,
+            exactAudit && mailboxAudit!.ScopedConfigurationObserved,
+            exactAudit && !mailboxAudit!.ScopedConfigurationObserved);
+        bool authObserved = existingOAuthAuthReview is { } auth && ReferenceEquals(auth.Selection, chosen) &&
+            now >= auth.ObservedAt && now - auth.ObservedAt <= TimeSpan.FromMinutes(10);
+        Row("SMTP AUTH (no mail)", authObserved ?
+            T("Наблюдалось", "Observed", "נצפה") :
+            chosen.Certificate.Target == "primary" ? unknown :
+                T("Здесь не поддерживается", "Not supported here", "לא נתמך כאן"), authObserved);
+        if (comparisonCurrent)
+            Row("Postfix pipe configuration", comparison!.Route.ExpectedConfiguration ?
+                "expected (configuration only)" : "review required", false, !comparison.Route.ExpectedConfiguration);
+        Row(T("Доставка в почтовый ящик", "Inbox delivery", "מסירה לתיבה"), unknown);
+        AddLine(page, MailFlowText(T(
+            "Это отдельные наблюдения, а не единое разрешение на установку. Проверка SMTP AUTH не подтверждает работу Postfix или доставку в ящик. Данные не сохраняются после выхода.",
+            "These are separate historical observations, not a deployment approval. SMTP AUTH does not prove Postfix routing or inbox delivery. Results are not persisted.",
+            "אלו תצפיות נפרדות ולא אישור התקנה. אימות SMTP אינו מוכיח ניתוב או מסירה."), width, warning: true));
     }
 
     private void ShowMailPlanProgress(TableLayoutPanel page)

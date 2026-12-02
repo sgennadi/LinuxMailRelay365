@@ -2910,6 +2910,7 @@ internal sealed partial class MainForm : Form
                             Environment.NewLine + T("Это выбранные параметры, не подтверждение готовности.",
                                 "These are selected settings, not proof of readiness.", "אלו הגדרות נבחרות, לא אישור מוכנות."), width));
                     }
+                    ShowExistingOAuthReview(page);
                     ShowMailFlowPlanner(page, DeliveryReviewDiagramPhase);
                     AddDeliveryAdvancedAction(page);
                     break;
@@ -3036,8 +3037,12 @@ internal sealed partial class MainForm : Form
                         T("Используется существующая конфигурация. Новые приложения, сертификаты и роли не создаются. Проверьте разрешения и сравните активный сертификат в отчёте. Проверка SMTP AUTH выполняется отдельно.",
                           "Reuse the existing configuration. No new apps, certificates or roles are created. Inspect permissions and compare the active certificate in the report. SMTP AUTH is a separate test.",
                           "אין יצירה של יישום, אישור או תפקיד חדש. בדקו הרשאות ואישור; אימות SMTP נפרד."), width, warning: true));
+                    ShowExistingOAuthReview(page);
                     AddAction(page, T("Проверить существующую конфигурацию (только чтение)", "Inspect existing configuration (read-only)", "בדיקת תצורה קיימת לקריאה בלבד"),
                         InspectCloudObjectsAsync, true, "cloud", "cloud-objects");
+                    if (TryGetCloudSnapshot(out _))
+                        AddAction(page, T("Открыть сохранённый обзор (без входа)", "Open cached inventory (no sign-in)", "פתח מלאי שמור ללא כניסה"),
+                            OpenCloudSnapshotAsync, false, "cloud", "mail-flow-cloud-cached");
                     if (existingIdentity.Certificate.Target == "primary")
                         AddAction(page, T("Проверить SMTP AUTH без письма...", "Test SMTP AUTH (no mail)...", "בדיקת SMTP AUTH ללא שליחה"),
                             TestChosenPrimaryOAuthAsync, false, "check", "primary-mailbox-auth-only");
@@ -4367,6 +4372,10 @@ internal sealed partial class MainForm : Form
         // Any new operation may change the server. Do not display a cached
         // clean/pending sample as current after a new operation or lost reply.
         ClearNativeRecoverySample();
+        // Retain the short-lived review only for its own read-only actions.
+        // Other actions may mutate Linux or tenant state even on failure.
+        if (category is not ("cloud-objects" or "primary-mailbox-auth-only" or "mail-flow-cloud-cached"))
+            ClearExistingOAuthReviewEvidence();
         busy = true;
         lastFailed = false;
         lastStatus = T("Выполняется...", "Working...", "מתבצע...");

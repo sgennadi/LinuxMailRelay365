@@ -96,7 +96,7 @@ class CloudObjectsIdentityContracts(unittest.TestCase):
                       "observed.Sha256 != reuse.Certificate.Sha256",
                       "readOnlyReview: reuseReview", "snapshotTime.HasValue || readOnlyReview"):
             self.assertIn(guard, cloud)
-        auth = flow.split("private async Task TestChosenPrimaryOAuthAsync()", 1)[1].split("private void ShowMailPlanProgress", 1)[0]
+        auth = flow.split("private async Task TestChosenPrimaryOAuthAsync()", 1)[1].split("private void ShowExistingOAuthReview", 1)[0]
         for guard in ('chosen.Certificate.Target != "primary"', "ConfirmDestructive(",
                       "current.Certificate.Sha256 != chosen.Certificate.Sha256",
                       "BuildPrimaryMailboxAuthOnly(", "PrimaryMailboxOfflineClient.ParseAuthOnly(result.StdOut, nonce)",
@@ -107,6 +107,30 @@ class CloudObjectsIdentityContracts(unittest.TestCase):
             self.assertNotIn(forbidden, auth)
         self.assertEqual(main.count("ShowExpiredOAuthReuse(page);"), 2)
         self.assertIn("TestChosenPrimaryOAuthAsync, false", main)
+
+    def test_existing_oauth_review_remains_observation_not_apply_authority(self):
+        flow = (FORM.parent / "MainForm.MailFlow.cs").read_text(encoding="utf-8")
+        main = (FORM.parent / "MainForm.cs").read_text(encoding="utf-8")
+        cloud = FORM.read_text(encoding="utf-8")
+        review = flow.split("private void ShowExistingOAuthReview(", 1)[1].split("private void ShowMailPlanProgress", 1)[0]
+        for guard in ("CurrentChosenConfiguredOAuth()", "ReferenceEquals(candidate.Selection, chosen)",
+                      "TryGetCloudSnapshot(out var cached)", "ReferenceEquals(candidate.Inventory, cached)",
+                      "comparison.Sha256 == chosen.Certificate.Sha256", "TimeSpan.FromMinutes(10)",
+                      "ReferenceEquals(auth.Selection, chosen)", "mailboxAudit.EnterpriseObjectId",
+                      "mailboxAudit!.ScopedConfigurationObserved", "Inbox delivery"):
+            self.assertIn(guard, review)
+        self.assertIn("Results are not persisted.", review)
+        self.assertNotIn("ReadyStateAsync(", review)
+        self.assertNotIn("SetupM365Async(", review)
+        self.assertNotIn("ApplyAsync(", review)
+        self.assertIn("existingOAuthAuthReview = null;", flow)
+        self.assertLess(flow.index("PrimaryMailboxOfflineClient.ParseAuthOnly(result.StdOut, nonce)"),
+                        flow.index("existingOAuthAuthReview = new(chosen"))
+        self.assertIn("existingOAuthCloudReview = null;", cloud)
+        self.assertIn("ReferenceEquals(observedInventory, output)", cloud)
+        self.assertIn("existingOAuthCloudReview = new(reuse, output, automaticComparison)", cloud)
+        self.assertEqual(main.count("ShowExistingOAuthReview(page);"), 2)
+        self.assertIn('category is not ("cloud-objects" or "primary-mailbox-auth-only" or "mail-flow-cloud-cached")', main)
 
     def test_initial_linux_scan_observes_only_fixed_oauth_sources(self):
         flow = (FORM.parent / "MainForm.MailFlow.cs").read_text(encoding="utf-8")
