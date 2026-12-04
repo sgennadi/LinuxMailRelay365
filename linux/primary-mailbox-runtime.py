@@ -190,8 +190,11 @@ def tpm_public_evidence(handle,certificate):
             "device":tpm_device_fingerprint(device),"readpublic":binary}
 
 
-def managed_tpm_snapshot(identity,group):
-    root=Path(ACTIVE).parent
+def managed_tpm_snapshot(identity,group,target="primary"):
+    # Fixed installed identity roots only. Preserve the primary default and
+    # existing v2 runtime fingerprint; never accept a caller-supplied path.
+    need(target in ("primary","sidecar"),"unsupported_managed_tpm_target")
+    root=Path(ACTIVE).parent if target=="primary" else T.TARGETS["sidecar"]
     need(set(identity)=={"tenant_id","client_id","mailbox","certificate","signer"},
          "unexpected_hardware_identity_fields")
     spec=identity["signer"]

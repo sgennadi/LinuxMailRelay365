@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Exact installed Sidecar PEM authentication observation; never sends mail."""
+"""Installed Sidecar PEM or managed persistent TPM2 AUTH observation; no mail."""
 import argparse
 import grp
 import hashlib
@@ -41,14 +41,25 @@ def snapshot(mailbox, tenant, client, certificate_sha):
            public["tenant"] == tenant and public["client"] == client and
            public["mailbox"] == mailbox and public["certificate_sha"] == certificate_sha,
            "selected_sidecar_identity_or_certificate_changed")
-    A.need(set(identity) == {"tenant_id", "client_id", "mailbox", "certificate", "private_key"} and
-           identity["certificate"] == str(ROOT / "app.crt") and
-           identity["private_key"] == str(ROOT / "app.key"),
-           "only_installed_sidecar_pem_pair_supported")
-    key = E.secure_read(ROOT / "app.key", 32768, group.gr_gid)
-    cert = E.secure_read(ROOT / "app.crt", E.MAX_PEM, modes=(0o640, 0o644))
-    A.need(E.digest(E.der_from_pem(cert)) == certificate_sha, "certificate_changed")
-    A.C.verify_pair(identity)
+    if "signer" in identity:
+        credentials = A.managed_tpm_snapshot(identity, group.gr_gid, target="sidecar")
+        A.need(credentials["certificate_sha256"] == certificate_sha,
+               "selected_sidecar_tpm_certificate_changed")
+        A.check_service_tpm_access(account.pw_uid, group.gr_gid, groups,
+                                   credentials["hardware"]["device"])
+        version = 2
+    else:
+        A.need(set(identity) == {"tenant_id", "client_id", "mailbox", "certificate", "private_key"} and
+               identity["certificate"] == str(ROOT / "app.crt") and
+               identity["private_key"] == str(ROOT / "app.key"),
+               "only_installed_sidecar_pem_pair_supported")
+        key = E.secure_read(ROOT / "app.key", 32768, group.gr_gid)
+        cert = E.secure_read(ROOT / "app.crt", E.MAX_PEM, modes=(0o640, 0o644))
+        A.need(E.digest(E.der_from_pem(cert)) == certificate_sha, "certificate_changed")
+        A.C.verify_pair(identity)
+        credentials = {"certificate_sha256": certificate_sha, "key_sha256": E.digest(key),
+                       "certificate_file_sha256": E.digest(cert)}
+        version = 1
     sources = {}
     for installed_name, bundled_name in ((TRANSPORT, A.TRANSPORT), (A.SIGNER, A.SIGNER)):
         bundled = E.secure_read(HERE / bundled_name, 1048576, modes=(0o600, 0o640, 0o644, 0o755))
@@ -56,15 +67,19 @@ def snapshot(mailbox, tenant, client, certificate_sha):
         A.need(bundled == installed, "installed_runtime_version_mismatch")
         sources[installed_name] = hashlib.sha256(installed).hexdigest()
     A.reject_import_artifacts(A.LIBEXEC)
-    A.need(E.active_inventory("sidecar") == public and
-           E.secure_read(ROOT / "app.key", 32768, group.gr_gid) == key and
-           E.secure_read(ROOT / "app.crt", E.MAX_PEM, modes=(0o640, 0o644)) == cert,
-           "sidecar_credentials_changed")
-    return {"target": "sidecar", "version": 1, "uid": account.pw_uid,
+    A.need(E.active_inventory("sidecar") == public, "sidecar_identity_changed")
+    if version == 2:
+        A.need(A.managed_tpm_snapshot(identity, group.gr_gid, target="sidecar") == credentials,
+               "sidecar_tpm_dependencies_changed")
+    else:
+        A.need(E.secure_read(ROOT / "app.key", 32768, group.gr_gid) == key and
+               E.secure_read(ROOT / "app.crt", E.MAX_PEM, modes=(0o640, 0o644)) == cert,
+               "sidecar_credentials_changed")
+    return {"target": "sidecar", "version": version, "uid": account.pw_uid,
             "gid": group.gr_gid, "groups": groups,
             "tenant": tenant, "client": client, "mailbox": mailbox,
-            "certificate_sha256": certificate_sha, "identity_sha256": public["identity_sha"],
-            "key_sha256": E.digest(key), "sources": sources,
+            "identity_sha256": public["identity_sha"],
+            **credentials, "sources": sources,
             "python": A.system_executable("/usr/bin/python3"),
             "openssl": A.system_executable("/usr/bin/openssl")}
 
@@ -101,8 +116,16 @@ def main(argv=None):
     args = parser.parse_args(argv)
     try:
         A.need(A.R.SHA.fullmatch(args.nonce) is not None, "invalid_nonce")
-        runtime = observe(args.mailbox, args.tenant_id, args.client_id,
-                          args.certificate_sha, args.confirm)
+        A.need(args.confirm == CONFIRM and os.geteuid() == 0,
+               "explicit_root_sidecar_auth_confirmation_required")
+        # Coordinate with managed TPM provisioning and hardware cutover.
+        # The root-owned lock in /run is operational, not an approval receipt.
+        fd = A.T.lock()
+        try:
+            runtime = observe(args.mailbox, args.tenant_id, args.client_id,
+                              args.certificate_sha, args.confirm)
+        finally:
+            os.close(fd)
         for name, value in (("STATUS", "auth_only_observed"), ("NONCE", args.nonce),
                             ("CERT_SHA256", args.certificate_sha), ("RUNTIME_SHA256", runtime),
                             ("SMTP_AUTH", "observed"), ("POSTFIX_CHANGED", "no"),

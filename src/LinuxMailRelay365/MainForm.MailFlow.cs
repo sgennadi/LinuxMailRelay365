@@ -574,7 +574,7 @@ internal sealed partial class MainForm
             "Mailbox: " + chosen.Certificate.Mailbox + Environment.NewLine +
             "Tenant: " + chosen.Tenant + Environment.NewLine +
             "Application: " + chosen.Client + Environment.NewLine +
-            "Authenticate as m365mailer using the exact installed Sidecar PEM identity. TPM/HSM is not supported by this diagnostic. No mail, route, service or queue changes. Do not rotate credentials concurrently.",
+            "Authenticate as m365mailer using the exact installed Sidecar PEM or managed persistent TPM2 identity. Other hardware providers are not supported by this diagnostic. No mail, route, service or queue changes. Do not rotate credentials concurrently.",
             PrimaryMailboxOfflineClient.SidecarAuthOnly)) return;
         Guard();
         existingOAuthAuthReview = null;
@@ -582,11 +582,11 @@ internal sealed partial class MainForm
         string script = EmbeddedAssets.BuildSidecarOAuthAuthOnly(chosen.Certificate.Mailbox, chosen.Tenant,
             chosen.Client, chosen.Certificate.Sha256, nonce, PrimaryMailboxOfflineClient.SidecarAuthOnly);
         var result = endpoint.Username == "root"
-            ? await SshRemote.ExecuteAsync(endpoint, "bash -s", script, TimeSpan.FromMinutes(5))
-            : await SshRemote.RunRootScriptAsync(endpoint, script, TimeSpan.FromMinutes(5));
+            ? await SshRemote.ExecuteAsync(endpoint, "bash -s", script, TimeSpan.FromMinutes(9))
+            : await SshRemote.RunRootScriptAsync(endpoint, script, TimeSpan.FromMinutes(9));
         Guard();
         if (result.ExitCode != 0)
-            throw new InvalidOperationException("Sidecar SMTP AUTH not verified. Check the installed PEM identity, exact runtime version, Exchange permissions and connectivity. Hardware identities are not supported by this diagnostic.");
+            throw new InvalidOperationException("Sidecar SMTP AUTH not verified. Check the installed PEM or managed TPM2 identity, service access, exact runtime version, Exchange permissions and connectivity. Unmanaged TPM2 and PKCS#11 identities are not supported by this diagnostic.");
         string runtime = PrimaryMailboxOfflineClient.ParseSidecarAuthOnly(result.StdOut, nonce, chosen.Certificate.Sha256);
         existingOAuthAuthReview = new(chosen, DateTimeOffset.UtcNow, runtime);
         WriteLine("Sidecar no-mail SMTP AUTH verified. No route or service change requested.");
