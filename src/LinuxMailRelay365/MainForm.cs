@@ -3057,8 +3057,13 @@ internal sealed partial class MainForm : Form
                             "בדיקת מסירה דורשת מזהה שחזור של נתיב שנבדק ואישור נמענים."), width));
                     }
                     else if (existingIdentity.Certificate.Target == "sidecar")
+                    {
                         AddAction(page, T("Проверить SMTP AUTH Sidecar (PEM/TPM2, без письма)...", "Test Sidecar SMTP AUTH (PEM/TPM2, no mail)...", "בדיקת SMTP AUTH של Sidecar ללא שליחה (PEM/TPM2)"),
                             TestChosenSidecarOAuthAsync, false, "check", "primary-mailbox-auth-only");
+                        AddAction(page, T("Проверить маршрут доставки Sidecar (без письма)...",
+                            "Inspect Sidecar delivery route (no mail)...", "בדיקת נתיב מסירה Sidecar ללא שליחה"),
+                            InspectChosenSidecarDeliveryRouteAsync, false, "check", "sidecar-delivery-route");
+                    }
                     AddAction(page, T("Перейти к настройке нового сертификата...", "Switch to new certificate setup...", "מעבר להגדרת אישור חדש"),
                         async () =>
                         {

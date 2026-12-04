@@ -1089,4 +1089,56 @@ internal sealed partial class MainForm
         WriteLine("Combined observations completed. Review individual results; no mail, provisioning or route change was requested.");
     }
 
+
+    private async Task InspectChosenSidecarDeliveryRouteAsync()
+    {
+        var chosen = CurrentChosenConfiguredOAuth();
+        if (chosen is null || chosen.Certificate.Target != "sidecar")
+            throw new InvalidOperationException("Select the exact installed Sidecar OAuth identity first.");
+        var endpoint = Endpoint();
+        void Guard()
+        {
+            RequireSameArchiveConnection(endpoint);
+            if (!ReferenceEquals(CurrentChosenConfiguredOAuth(), chosen))
+                throw new InvalidOperationException("Sidecar selection changed or expired.");
+        }
+        Guard();
+        string nonce = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+        string script = EmbeddedAssets.BuildSidecarDeliveryRouteReview(chosen.Certificate.Mailbox,
+            chosen.Tenant, chosen.Client, chosen.Certificate.Sha256, nonce);
+        var result = endpoint.Username == "root"
+            ? await SshRemote.ExecuteAsync(endpoint, "bash -s", script, TimeSpan.FromMinutes(9))
+            : await SshRemote.RunRootScriptAsync(endpoint, script, TimeSpan.FromMinutes(9));
+        Guard();
+        if (result.ExitCode != 0)
+            throw new InvalidOperationException("Sidecar route unverified. Check the installed isolated queue, exact listener owner, ingress policy and OAuth runtime. No mail sent.");
+        using var doc = PrimaryMailboxDeliveryClient.Document(result.StdOut);
+        var root = doc.RootElement;
+        PrimaryMailboxDeliveryClient.Exact(root, "status", "nonce", "certificate_sha256", "port",
+            "queue", "ingress", "greeting", "route_sha256", "mail_sent", "client_auth_tested", "changes_applied");
+        string Read(string field) => PrimaryMailboxDeliveryClient.Read(root, field);
+        int port = root.GetProperty("port").GetInt32();
+        string ingress = Read("ingress"), greeting = Read("greeting");
+        if (Read("status") != "sidecar_route_observed" || Read("nonce") != nonce ||
+            Read("certificate_sha256") != chosen.Certificate.Sha256 || !SmtpIngressPort.Supported(port) ||
+            Read("queue") != "/var/spool/linuxmailrelay365-sidecar" ||
+            ingress is not ("private_no_client_auth" or "client_tls_auth_required") ||
+            greeting is not ("starttls_offered" or "plaintext_greeting") ||
+            (ingress == "client_tls_auth_required" && greeting != "starttls_offered") ||
+            !PrimaryMailboxOfflineClient.IsSha(Read("route_sha256")) || root.GetProperty("mail_sent").GetBoolean() ||
+            root.GetProperty("client_auth_tested").GetBoolean() || root.GetProperty("changes_applied").GetBoolean())
+            throw new InvalidDataException("Sidecar route observation did not match the selected identity.");
+        string policy = ingress == "client_tls_auth_required"
+            ? "Mandatory TLS and client AUTH configured; client login / certificate trust NOT tested. Anonymous submission is not allowed."
+            : "Private trusted-network ingress without client AUTH; do not expose to the Internet.";
+        string summary = "Installed port: " + port + Environment.NewLine +
+            "Separate queue: /var/spool/linuxmailrelay365-sidecar" + Environment.NewLine +
+            "Loopback listener: matching Sidecar master observed" + Environment.NewLine +
+            "Ingress: " + policy + Environment.NewLine + "EHLO: " + greeting + Environment.NewLine +
+            "No envelope, message, client AUTH or configuration change. Inbox delivery not verified.";
+        WriteLine(summary);
+        MessageBox.Show(this, summary, "LinuxMailRelay365 | Sidecar delivery route",
+            MessageBoxButtons.OK, MessageBoxIcon.Information);
+    }
+
 }

@@ -145,6 +145,7 @@
     <EmbeddedResource Include="../../linux/primary-mailbox-transaction.py" LogicalName="LinuxMailRelay365.linux.primary-mailbox-transaction.py" />
     <EmbeddedResource Include="../../linux/primary-mailbox-runtime.py" LogicalName="LinuxMailRelay365.linux.primary-mailbox-runtime.py" />
     <EmbeddedResource Include="../../linux/check-sidecar-oauth-auth.py" LogicalName="LinuxMailRelay365.linux.check-sidecar-oauth-auth.py" />
+    <EmbeddedResource Include="../../linux/inspect-sidecar-delivery-route.py" LogicalName="LinuxMailRelay365.linux.inspect-sidecar-delivery-route.py" />
     <EmbeddedResource Include="../../linux/inspect-primary-mailbox-selinux.py" LogicalName="LinuxMailRelay365.linux.inspect-primary-mailbox-selinux.py" />
     <EmbeddedResource Include="../../linux/inspect-primary-tpm-broker-status.py" LogicalName="LinuxMailRelay365.linux.inspect-primary-tpm-broker-status.py" />
     <!-- Exact raw candidate bytes, separate resource identities for existing helpers. -->

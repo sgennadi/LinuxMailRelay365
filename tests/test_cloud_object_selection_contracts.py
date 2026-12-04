@@ -182,6 +182,20 @@ class CloudObjectsIdentityContracts(unittest.TestCase):
         self.assertIn('throw new OperationCanceledException("SMTP AUTH was not approved.");', flow)
         self.assertIn('throw new OperationCanceledException("Sidecar SMTP AUTH was not approved.");', flow)
 
+    def test_sidecar_delivery_route_is_bound_and_read_only(self):
+        flow = (FORM.parent / "MainForm.MailFlow.cs").read_text(encoding="utf-8")
+        main = (FORM.parent / "MainForm.cs").read_text(encoding="utf-8")
+        section = flow.split("private async Task InspectChosenSidecarDeliveryRouteAsync()", 1)[1]
+        for marker in ('chosen.Certificate.Target != "sidecar"', "RequireSameArchiveConnection(endpoint)",
+                       "ReferenceEquals(CurrentChosenConfiguredOAuth(), chosen)", "BuildSidecarDeliveryRouteReview",
+                       'Read("nonce") != nonce', 'Read("certificate_sha256") != chosen.Certificate.Sha256',
+                       "SmtpIngressPort.Supported(port)", 'Read("queue") != "/var/spool/linuxmailrelay365-sidecar"',
+                       'root.GetProperty("client_auth_tested").GetBoolean()', 'root.GetProperty("mail_sent").GetBoolean()'):
+            self.assertIn(marker, section)
+        self.assertIn("InspectChosenSidecarDeliveryRouteAsync, false", main)
+        self.assertNotIn("SendTestAsync(", section)
+        self.assertNotIn("SetupM365Async(", section)
+
     def test_initial_linux_scan_observes_only_fixed_oauth_sources(self):
         flow = (FORM.parent / "MainForm.MailFlow.cs").read_text(encoding="utf-8")
         main = (FORM.parent / "MainForm.cs").read_text(encoding="utf-8")
