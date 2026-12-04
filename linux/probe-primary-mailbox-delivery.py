@@ -132,6 +132,80 @@ def running_backup_context(revision,config,queue,parent):
     return info,verify,phase,selinux
 
 
+MAX_RECOVERY_DISCOVERY = 64
+
+
+def validate_recovery_discovery(req):
+    need(type(req) is dict and set(req)=={"mailbox","tenant_id","client_id","nonce"} and
+         all(type(v) is str for v in req.values()),"invalid_recovery_discovery_request")
+    X.R.parse(X.R.encode({"mailbox":req["mailbox"],"nonce":req["nonce"]}))
+    A.exact_guid(req["tenant_id"])
+    A.exact_guid(req["client_id"])
+    return req
+
+
+def discover_recovery(req,config,queue,parent):
+    """Find one exact currently applied recovery pair; never authorize send."""
+    validate_recovery_discovery(req)
+    identity=O.mail_identity()
+    selinux=None
+    if os.path.exists("/sys/fs/selinux/enforce"):
+        need(C.native_selinux_mode()=="enforcing","running_selinux_mode_unsupported")
+        selinux=X.SelinuxPolicy(config,parent,0,C.native_selinux_mode,C.native_selinux_label)
+        guard=C.enforcing_running_guard(config,queue,parent,selinux,identity)
+    else:
+        def guard():
+            running_guard(config,queue,parent,identity)
+    guard()
+    def open_base():
+        return (selinux.open_private_dir(parent,X.BASE,X.BASE,False) if selinux is not None
+                else X.M.open_base(parent,0,name=X.BASE))
+    base=open_base()
+    try:
+        names=sorted(os.listdir(base))
+        need(len(names)<=MAX_RECOVERY_DISCOVERY and all(X.sha(n) for n in names),
+             "recovery_inventory_limit_or_unknown_entry")
+        anchor=X.T.context(config,0)
+        before=X.snapshot(config,0,selinux)
+        candidates=[]
+        # Invalid/mixed-policy backups refuse automatic selection rather than
+        # silently ignoring unreadable evidence. Manual preview remains available.
+        for revision in names:
+            info,files=X.load_backup(parent,revision,0,selinux)
+            if (info["mailbox"]==req["mailbox"] and info["config_identity"]==anchor and
+                    X.exact_phase(info,files,"after")==before):
+                candidates.append((revision,info))
+        need(len(candidates)>0,"no_matching_recovery")
+        def runtime():
+            state=(C.enforcing_pem_snapshot(req["mailbox"],req["tenant_id"],req["client_id"])
+                   if selinux is not None else
+                   A.installed_snapshot(req["mailbox"],req["tenant_id"],req["client_id"]))
+            return A.digest(state)
+        runtime_sha=runtime()
+        matches=[(revision,info) for revision,info in candidates if info["runtime_sha256"]==runtime_sha]
+        need(len(matches)==1,"no_unique_matching_recovery")
+        revision,expected=matches[0]
+        info,verify,phase,_=running_backup_context(revision,config,queue,parent)
+        need(info==expected and phase()=="after","recovery_candidate_changed")
+        verify()
+        need(runtime()==runtime_sha and X.snapshot(config,0,selinux)==before and
+             sorted(os.listdir(base))==names and X.T.context(config,0)==anchor,
+             "recovery_inventory_or_runtime_changed")
+        reopened=open_base()
+        try:
+            need(X.T.context(reopened,0)==X.T.context(base,0) and
+                 sorted(os.listdir(reopened))==names,"recovery_directory_changed")
+        finally:
+            os.close(reopened)
+        verify()
+        guard()
+        return {"status":"unique_recovery_observed","nonce":req["nonce"],
+                "backup_sha256":revision,"runtime_sha256":runtime_sha,
+                "mail_sent":False,"changes_applied":False}
+    finally:
+        os.close(base)
+
+
 def prepare(req,config,queue,parent,adapter=None):
     validate_request(req)
     info,verify,phase,selinux=running_backup_context(req["backup_sha256"],config,queue,parent)
@@ -353,7 +427,7 @@ def local_operation(action,req,config,queue,parent,expected,confirm):
 
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action",choices=("preview","submit","trace")+LOCAL_ACTIONS)
+    parser.add_argument("action",choices=("preview","submit","trace","discover-recovery")+LOCAL_ACTIONS)
     parser.add_argument("--expected-sha")
     parser.add_argument("--confirm")
     args=parser.parse_args(argv)
@@ -367,7 +441,9 @@ def main(argv=None):
         need(0<len(raw)<=4096,"request_size")
         req=json.loads(raw,object_pairs_hook=P.strict_object)
         is_local=args.action in LOCAL_ACTIONS
-        if is_local:
+        if args.action=="discover-recovery":
+            validate_recovery_discovery(req)
+        elif is_local:
             local_context(req,args.action)
         else:
             validate_request(req)
@@ -393,7 +469,9 @@ def main(argv=None):
             parent,config,queue=fds[-3:]
             def fresh(request):
                 return prepare(request,config,queue,parent)
-            if is_local:
+            if args.action=="discover-recovery":
+                report=discover_recovery(req,config,queue,parent)
+            elif is_local:
                 report=local_operation(args.action,req,config,queue,parent,args.expected_sha,args.confirm)
             elif args.action=="preview":
                 report=fresh(req)

@@ -80,6 +80,20 @@ internal static class PrimaryMailboxDeliveryClient
     {
         if(!value) throw new InvalidDataException("Unverified primary mailbox delivery receipt.");
     }
+    internal static string ParseRecoveryDiscovery(string raw,string nonce)
+    {
+        using var doc=Document(raw);
+        var root=doc.RootElement;
+        Exact(root,"status","nonce","backup_sha256","runtime_sha256","mail_sent","changes_applied");
+        string sha=Read(root,"backup_sha256");
+        Need(PrimaryMailboxOfflineClient.IsSha(nonce) && Read(root,"nonce")==nonce &&
+             Read(root,"status")=="unique_recovery_observed" &&
+             PrimaryMailboxOfflineClient.IsSha(sha) &&
+             PrimaryMailboxOfflineClient.IsSha(Read(root,"runtime_sha256")) &&
+             !root.GetProperty("mail_sent").GetBoolean() && !root.GetProperty("changes_applied").GetBoolean());
+        return sha;
+    }
+
     internal static PrimaryMailboxDeliveryReceipt Parse(string raw,string action,
         PrimaryMailboxDeliveryRequest request,string? expectedSha)
     {
@@ -201,6 +215,16 @@ internal static class PrimaryMailboxDeliveryClient
             Guid.Parse("22222222-2222-2222-2222-222222222222"));
         if(PrimaryMailboxDeliveryRequest.Parse(request.Json())!=request ||
             (request with { External="test@example.org" }).Valid()) return false;
+        string discovery=JsonSerializer.Serialize(new {status="unique_recovery_observed",nonce=b,
+            backup_sha256=a,runtime_sha256=b,mail_sent=false,changes_applied=false});
+        if(ParseRecoveryDiscovery(discovery,b)!=a) return false;
+        foreach(string invalid in new[]{discovery.Replace("unique_recovery_observed","ambiguous"),
+            discovery.Replace("\"mail_sent\":false","\"mail_sent\":true"),
+            discovery.Replace("\"changes_applied\":false","\"changes_applied\":true")})
+        {
+            try { ParseRecoveryDiscovery(invalid,b);return false; } catch(InvalidDataException) {}
+        }
+        try { ParseRecoveryDiscovery(discovery,a);return false; } catch(InvalidDataException) {}
         string preview=JsonSerializer.Serialize(new {status="review_ready",run_id=run,plan_sha256=a,
             backup_sha256=a,runtime_sha256=b,mail_sent=false,inbox_verified=false,
             recipient_role_proof="domain_comparison_only",automatic_retry=false});

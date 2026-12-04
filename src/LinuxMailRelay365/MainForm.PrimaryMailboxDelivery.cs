@@ -71,6 +71,7 @@ internal sealed partial class MainForm
         resultPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         resultPanel.RowStyles.Add(new RowStyle(SizeType.Percent,100));
         resultPanel.Controls.Add(results,0,0);resultPanel.Controls.Add(details,0,1);
+        var detectRecovery=new Button {Text="Find matching recovery SHA",AutoSize=true};
         var review=new Button {Text="Review running route",AutoSize=true};
         var send=new Button {Text="Review + send two tests...",AutoSize=true};
         var trace=new Button {Text="Refresh trace (no send)",AutoSize=true};
@@ -80,10 +81,22 @@ internal sealed partial class MainForm
         var resume=new Button {Text="Resume trace from clipboard",AutoSize=true};
         var close=new Button {Text="Close",AutoSize=true,DialogResult=DialogResult.Cancel};
         var buttons=new FlowLayoutPanel {Dock=DockStyle.Fill,AutoSize=true,WrapContents=true};
-        buttons.Controls.AddRange([review,send,trace,cloudTrace,localMailbox,copy,resume,close]);
+        buttons.Controls.AddRange([detectRecovery,review,send,trace,cloudTrace,localMailbox,copy,resume,close]);
         bool busy=false,traceOnly=false;
         PrimaryMailboxDeliveryRequest? approvedRequest=null,lockedRequest=null;
         string? approvedSha=null,traceSha=null;
+        bool TryRecoveryIdentity(out (string Mailbox,Guid Tenant,Guid Client) identity)
+        {
+            identity=default;
+            string address=sender.Text.Trim().ToLowerInvariant();
+            if(!PrimaryMailboxRoutePreview.ValidMailbox(address) ||
+                !Guid.TryParse(tenantInput.Text.Trim(),out Guid tid) || tid==Guid.Empty ||
+                !Guid.TryParse(clientInput.Text.Trim(),out Guid cid) || cid==Guid.Empty ||
+                (discoveredTenants.Count>1 && tenantSelector.SelectedItem is not TenantOption) ||
+                (tenantSelector.SelectedItem is TenantOption selected && selected.Id!=tid)) return false;
+            identity=(address,tid,cid);
+            return true;
+        }
         bool TryRequest(out PrimaryMailboxDeliveryRequest request)
         {
             request=null!;
@@ -101,6 +114,7 @@ internal sealed partial class MainForm
         void Update()
         {
             bool valid=TryRequest(out var request);
+            detectRecovery.Enabled=!busy && !traceOnly && TryRecoveryIdentity(out _);
             review.Enabled=!busy && !traceOnly && controlled.Checked && valid;
             send.Enabled=review.Enabled;
             send.Text=approvedRequest==request && PrimaryMailboxOfflineClient.IsSha(approvedSha)
@@ -159,6 +173,44 @@ internal sealed partial class MainForm
             }
             finally {busy=false;Update();}
         }
+        async Task DetectRecoveryAsync()
+        {
+            if(!detectRecovery.Enabled || !TryRecoveryIdentity(out var identity)) return;
+            string original=backup.Text.Trim();
+            ClearReview();
+            await Execute("Finding one exact recovery record for the running primary Postfix...",async ()=>{
+                string nonce=Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+                string script=EmbeddedAssets.BuildPrimaryRecoveryDiscovery(identity.Mailbox,identity.Tenant,identity.Client,nonce);
+                var result=endpoint.Username=="root"
+                    ? await SshRemote.ExecuteAsync(endpoint,"bash -s",script,TimeSpan.FromMinutes(9))
+                    : await SshRemote.RunRootScriptAsync(endpoint,script,TimeSpan.FromMinutes(9));
+                Guard();
+                if(!TryRecoveryIdentity(out var current) || current!=identity || backup.Text.Trim()!=original)
+                    throw new InvalidOperationException("Recovery selection changed.");
+                if(result.ExitCode!=0)
+                {
+                    SetStatus("No unique verified recovery record. Enter a known SHA manually and review the route.",Color.DarkOrange);
+                    return;
+                }
+                string found=PrimaryMailboxDeliveryClient.ParseRecoveryDiscovery(result.StdOut,nonce);
+                if(original.Length>0 && original!=found &&
+                   MessageBox.Show(dialog,"Replace the manually entered Recovery SHA with the exact observed record?","Recovery discovery",
+                       MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes)
+                    return;
+                Guard();
+                if(!TryRecoveryIdentity(out current) || current!=identity || backup.Text.Trim()!=original)
+                    throw new InvalidOperationException("Recovery selection changed.");
+                backup.Text=found;
+                SetStatus("Matching recovery SHA found. Enter authorized test recipients; a fresh route preview is still required.",Color.SeaGreen);
+            });
+        }
+        detectRecovery.Click+=async (_,_)=>await DetectRecoveryAsync();
+        // A blank field can be filled automatically, but no test is sent here.
+        dialog.Shown+=async (_,_)=>{
+            if(backup.Text.Trim().Length==0 && detectRecovery.Enabled)
+                await DetectRecoveryAsync();
+        };
+
         async Task RefreshCombinedTraceAsync(PrimaryMailboxDeliveryRequest request)
         {
             PrimaryMailboxDeliveryReceipt local;

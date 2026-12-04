@@ -1320,6 +1320,13 @@ class PrimaryMailboxDeliveryGuiContracts(unittest.TestCase):
         self.assertIn("review.Enabled=!busy && !traceOnly",ui)
         self.assertIn("LockTrace(request,null)",ui)
         self.assertIn("Copy trace request",ui)
+        discovery=ui.split("async Task DetectRecoveryAsync()",1)[1].split("async Task RefreshCombinedTraceAsync",1)[0]
+        for marker in ("BuildPrimaryRecoveryDiscovery", "ParseRecoveryDiscovery", "current!=identity",
+                       "backup.Text.Trim()!=original", "MessageBoxDefaultButton.Button2", "backup.Text=found",
+                       "dialog.Shown"):
+            self.assertIn(marker,discovery)
+        self.assertNotIn('Remote("submit"',discovery)
+        self.assertIn("MAX_RECOVERY_DISCOVERY", (ROOT/"linux/probe-primary-mailbox-delivery.py").read_text())
         self.assertIn('ReadPrimaryMailboxExchangeTraceAsync(request,local,Guard)',ui)
         cloud=ui.split("async Task RefreshCombinedTraceAsync(",1)[1].split("review.Click+=",1)[0]
         self.assertLess(cloud.index('Remote("trace"'),cloud.index("ReadPrimaryMailboxExchangeTraceAsync"))
@@ -1374,6 +1381,41 @@ class PrimaryMailboxDeliveryProbeTests(unittest.TestCase):
     def row(self,kind,message):
         return {"SYSLOG_IDENTIFIER":"postfix/"+kind,"_COMM":kind,
                 "_EXE":"/usr/lib/postfix/sbin/"+kind,"MESSAGE":message}
+
+    def test_discovery_validates_exact_request_and_refuses_ambiguous_matches(self):
+        D=self.D
+        req={"mailbox":MAIL,"tenant_id":TENANT,"client_id":CLIENT,"nonce":"a"*64}
+        self.assertEqual(D.validate_recovery_discovery(req),req)
+        for bad in (dict(req,backup_sha256="b"*64),dict(req,nonce="bad"),dict(req,mailbox="bad")):
+            with self.assertRaises(Exception):
+                D.validate_recovery_discovery(bad)
+        runtime={"fixture":"runtime"}
+        info={"mailbox":MAIL,"config_identity":[1,2],"runtime_sha256":D.A.digest(runtime)}
+        with patch.object(D.os.path,"exists",return_value=False), \
+             patch.object(D.O,"mail_identity",return_value=(12,12)), \
+             patch.object(D,"running_guard"), \
+             patch.object(D.X.M,"open_base",return_value=10), \
+             patch.object(D.os,"close"), \
+             patch.object(D.os,"listdir",return_value=["b"*64]) as names, \
+             patch.object(D.X.T,"context",return_value=[1,2]), \
+             patch.object(D.X,"snapshot",return_value=("main","master")), \
+             patch.object(D.X,"load_backup",return_value=(info,{})), \
+             patch.object(D.X,"exact_phase",return_value=("main","master")), \
+             patch.object(D.A,"installed_snapshot",return_value=runtime), \
+             patch.object(D,"running_backup_context",return_value=(info,Mock(),lambda:"after",None)) as checked:
+            result=D.discover_recovery(req,7,8,9)
+            self.assertEqual(result["backup_sha256"],"b"*64)
+            self.assertEqual(result["nonce"],req["nonce"])
+            self.assertFalse(result["mail_sent"])
+            checked.assert_called_once_with("b"*64,7,8,9)
+            names.return_value=["b"*64,"c"*64]
+            checked.reset_mock()
+            with self.assertRaisesRegex(ValueError,"no_unique_matching_recovery"):
+                D.discover_recovery(req,7,8,9)
+            checked.assert_not_called()
+            names.return_value=["unexpected"]
+            with self.assertRaises(ValueError):
+                D.discover_recovery(req,7,8,9)
 
     def test_running_backup_context_binds_exact_enforcing_policy_without_fallback(self):
         D=self.D

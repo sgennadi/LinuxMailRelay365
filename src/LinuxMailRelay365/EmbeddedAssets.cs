@@ -608,6 +608,18 @@ internal static class EmbeddedAssets
         return script.Append('\n').Append(Encode(request)).Append("\nLMR365_PRIMARY_DELIVERY_REQUEST\n").ToString();
     }
 
+    internal static string BuildPrimaryRecoveryDiscovery(string mailbox,Guid tenant,Guid client,string nonce)
+    {
+        if(!PrimaryMailboxRoutePreview.ValidMailbox(mailbox) || tenant==Guid.Empty || client==Guid.Empty ||
+            !PrimaryMailboxOfflineClient.IsSha(nonce))
+            throw new ArgumentException("Exact primary identity required for recovery discovery.");
+        string json=System.Text.Json.JsonSerializer.Serialize(new {
+            mailbox,tenant_id=tenant.ToString("D"),client_id=client.ToString("D"),nonce});
+        return PrimaryMailboxBundle(true)
+            .Append("base64 -d <<'LMR365_PRIMARY_RECOVERY_DISCOVERY' | /usr/bin/python3 -I -B \"$work/probe-primary-mailbox-delivery.py\" discover-recovery\n")
+            .Append(Encode(json)).Append("\nLMR365_PRIMARY_RECOVERY_DISCOVERY\n").ToString();
+    }
+
     internal static string BuildPrimaryMailboxDeliveryProbe(string action,PrimaryMailboxDeliveryRequest request,
         string? sha,string? confirmation)
     {
