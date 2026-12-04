@@ -25,9 +25,9 @@ internal sealed partial class MainForm
             ClientSize=PreferredDialogSize(Screen.FromControl(this).WorkingArea.Size,DeviceDpi,920,740),
             MinimumSize=PreferredDialogSize(Screen.FromControl(this).WorkingArea.Size,DeviceDpi,480,400)
         };
-        var layout=new TableLayoutPanel {Dock=DockStyle.Fill,ColumnCount=1,RowCount=6,Padding=new Padding(12),AutoScroll=true};
+        var layout=new TableLayoutPanel {Dock=DockStyle.Fill,ColumnCount=1,RowCount=7,Padding=new Padding(12),AutoScroll=true};
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
-        for(int i=0;i<4;i++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        for(int i=0;i<5;i++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         var intro=new Label {AutoSize=true,Text="Host: "+endpoint.Username+"@"+endpoint.Host+":"+endpoint.Port+
@@ -56,7 +56,9 @@ internal sealed partial class MainForm
         }
         var controlled=new CheckBox {AutoSize=true,Dock=DockStyle.Top,
             Text="I control or have permission for both recipients; unrelated submissions are blocked."};
-        var status=new Label {AutoSize=true,Text="Enter the recovery SHA from Apply / Start, then review the running route."};
+        var autoTrace=new CheckBox {AutoSize=true,Dock=DockStyle.Top,Checked=true,
+            Text="After successful submission, read Postfix queue / journal and Exchange Message Trace (admin sign-in may be required)."};
+        var status=new Label {AutoSize=true,Text="Enter the recovery SHA from Apply / Start, then review or run the two-message test."};
         var results=new DataGridView {Dock=DockStyle.Top,Height=140,ReadOnly=true,AllowUserToAddRows=false,
             AllowUserToDeleteRows=false,AllowUserToOrderColumns=false,RowHeadersVisible=false,
             AutoSizeColumnsMode=DataGridViewAutoSizeColumnsMode.Fill,SelectionMode=DataGridViewSelectionMode.FullRowSelect};
@@ -70,7 +72,7 @@ internal sealed partial class MainForm
         resultPanel.RowStyles.Add(new RowStyle(SizeType.Percent,100));
         resultPanel.Controls.Add(results,0,0);resultPanel.Controls.Add(details,0,1);
         var review=new Button {Text="Review running route",AutoSize=true};
-        var send=new Button {Text="Send two reviewed tests",AutoSize=true};
+        var send=new Button {Text="Review + send two tests...",AutoSize=true};
         var trace=new Button {Text="Refresh trace (no send)",AutoSize=true};
         var cloudTrace=new Button {Text="Exchange Message Trace",AutoSize=true};
         var localMailbox=new Button {Text="Test local UNIX delivery",AutoSize=true};
@@ -100,13 +102,15 @@ internal sealed partial class MainForm
         {
             bool valid=TryRequest(out var request);
             review.Enabled=!busy && !traceOnly && controlled.Checked && valid;
-            send.Enabled=review.Enabled && approvedRequest==request && PrimaryMailboxOfflineClient.IsSha(approvedSha);
+            send.Enabled=review.Enabled;
+            send.Text=approvedRequest==request && PrimaryMailboxOfflineClient.IsSha(approvedSha)
+                ? "Send two reviewed tests..." : "Review + send two tests...";
             trace.Enabled=cloudTrace.Enabled=!busy && valid;
             localMailbox.Enabled=!busy && PrimaryMailboxOfflineClient.IsSha(backup.Text.Trim());
             copy.Enabled=!busy && valid;
             resume.Enabled=!busy && !traceOnly;
             foreach(var field in inputs) field.ReadOnly=busy || traceOnly;
-            controlled.Enabled=!busy && !traceOnly;
+            controlled.Enabled=autoTrace.Enabled=!busy && !traceOnly;
             close.Enabled=!busy;
         }
         void LockTrace(PrimaryMailboxDeliveryRequest request,string? sha)
@@ -155,6 +159,57 @@ internal sealed partial class MainForm
             }
             finally {busy=false;Update();}
         }
+        async Task RefreshCombinedTraceAsync(PrimaryMailboxDeliveryRequest request)
+        {
+            PrimaryMailboxDeliveryReceipt local;
+            try
+            {
+                SetStatus("Reading the protected local run ledger, queue and journal...",SystemColors.ControlText);
+                local=await Remote("trace",request,traceSha);
+                traceSha=local.PlanSha;ShowReceipt(local);
+            }
+            catch(Exception ex)
+            {
+                // Preserve already-observed submission results. Never send again.
+                details.AppendText(Environment.NewLine+"Local trace unavailable ("+ex.GetType().Name+
+                    "). Retain the run ID and refresh trace only.");
+                SetStatus("Local trace unavailable; no new submission requested. Do not resend.",Color.DarkOrange);
+                return;
+            }
+            try
+            {
+                SetStatus("Reading Exchange Online; sign in to the selected tenant if prompted.",SystemColors.ControlText);
+                string raw=await ReadPrimaryMailboxExchangeTraceAsync(request,local,Guard);
+                Guard();
+                using var document=JsonDocument.Parse(raw);
+                var outcomes=document.RootElement.GetProperty("outcomes");
+                bool allReportedDelivered=true;
+                foreach(DataGridViewRow row in results.Rows)
+                {
+                    string role=(string)row.Cells[0].Value!;
+                    string? state=outcomes.GetProperty(role).GetProperty("state").GetString();
+                    row.Cells[6].Value=state;
+                    allReportedDelivered &= state=="delivered";
+                    row.Cells[6].Style.ForeColor=state switch {
+                        "delivered"=>Color.SeaGreen,
+                        "failed" or "quarantined" or "filtered_as_spam"=>Color.Firebrick,
+                        _=>Color.DarkOrange};
+                }
+                details.AppendText(Environment.NewLine+Environment.NewLine+"Exchange Online (service-reported):"+
+                    Environment.NewLine+raw+Environment.NewLine+
+                    "Delivered is service-reported; inbox arrival is not verified. Not observed can mean trace latency.");
+                SetStatus(allReportedDelivered
+                    ? "Both messages reported delivered by Exchange; confirm inbox receipt separately."
+                    : "Exchange trace observed; one or more recipients require follow-up. Do not resend.",
+                    allReportedDelivered?Color.SeaGreen:Color.DarkOrange);
+            }
+            catch(Exception ex)
+            {
+                details.AppendText(Environment.NewLine+"Exchange trace unavailable ("+ex.GetType().Name+
+                    "). Check the selected tenant, permissions, run age and trace latency. Local evidence retained.");
+                SetStatus("Exchange trace unavailable; local evidence retained. Do not resend.",Color.DarkOrange);
+            }
+        }
         review.Click+=async (_,_) =>
         {
             if(!review.Enabled || !TryRequest(out var request)) return;
@@ -167,21 +222,43 @@ internal sealed partial class MainForm
         };
         send.Click+=async (_,_) =>
         {
-            if(!send.Enabled || approvedRequest is not { } request || approvedSha is not { } sha ||
-                !TryRequest(out var current) || current!=request) return;
+            if(!send.Enabled || !TryRequest(out var request) || !controlled.Checked) return;
+            // Review on demand, using exactly the same native, read-only preview
+            // as the standalone Review button. A refusal cannot reach submission.
+            if(approvedRequest!=request || !PrimaryMailboxOfflineClient.IsSha(approvedSha))
+            {
+                ClearReview();
+                await Execute("Reviewing the exact running route before sending...",async ()=>{
+                    var preview=await Remote("preview",request,null);
+                    approvedRequest=request;approvedSha=preview.PlanSha;ShowReceipt(preview);
+                    SetStatus("Route reviewed. No message sent.",SystemColors.ControlText);
+                });
+            }
+            if(!send.Enabled || !TryRequest(out var current) || current!=request ||
+                approvedRequest!=request || approvedSha is not { } sha ||
+                !PrimaryMailboxOfflineClient.IsSha(sha) || !controlled.Checked) return;
+            bool refreshAfterSubmit=autoTrace.Checked;
             if(!ConfirmDestructive("Send two real Postfix delivery tests",
                 "Host: "+endpoint.Host+":"+endpoint.Port+Environment.NewLine+
                 "Sender: "+request.Sender+Environment.NewLine+"Internal: "+request.Internal+Environment.NewLine+
                 "External: "+request.External+Environment.NewLine+"Run ID: "+request.RunId+Environment.NewLine+
                 "Keep unrelated submissions blocked. Postfix may retry normal delivery. Domain comparison is not tenant membership proof. "+
-                "This manager will not resubmit this run. Copy the trace request before sending.",
+                "This manager will not resubmit this run. Copy the trace request before sending."+
+                Environment.NewLine+(refreshAfterSubmit
+                    ? "After a confirmed submission receipt, read the local queue/journal and Exchange Message Trace. Microsoft administrator sign-in may be required."
+                    : "Automatic Exchange trace is disabled; use the manual refresh controls."),
                 PrimaryMailboxDeliveryClient.Confirm,dialog)) return;
+            if(!send.Enabled || !TryRequest(out var approvedNow) || approvedNow!=request ||
+                approvedRequest!=request || approvedSha!=sha || !controlled.Checked ||
+                autoTrace.Checked!=refreshAfterSubmit) return;
             // Lock the exact request before SSH, including timeout/refusal.
             LockTrace(request,sha);
             WriteLine("Primary XOAUTH2 delivery probe requested. Retain run ID: "+request.RunId);
             await Execute("Submitting two explicitly approved messages through native Postfix...",async ()=>{
                 var receipt=await Remote("submit",request,sha,PrimaryMailboxDeliveryClient.Confirm);
-                ShowReceipt(receipt);SetStatus("Local submission results recorded. Refresh trace; delivery not yet verified.",Color.SeaGreen);
+                ShowReceipt(receipt);SetStatus("Local submission results recorded; delivery not yet verified.",SystemColors.ControlText);
+                if(refreshAfterSubmit)
+                    await RefreshCombinedTraceAsync(request);
             },submission:true);
         };
         trace.Click+=async (_,_) =>
@@ -199,33 +276,8 @@ internal sealed partial class MainForm
             if(!cloudTrace.Enabled || !TryRequest(out var request) ||
                 (lockedRequest is not null && lockedRequest!=request)) return;
             LockTrace(request,traceSha);
-            await Execute("Validating the local run ledger before Exchange Online trace...",async ()=>{
-                var local=await Remote("trace",request,traceSha);
-                traceSha=local.PlanSha;ShowReceipt(local);
-                try
-                {
-                    SetStatus("Reading Exchange Online; sign in to the selected tenant if prompted.",SystemColors.ControlText);
-                    string raw=await ReadPrimaryMailboxExchangeTraceAsync(request,local,Guard);
-                    Guard();
-                    using var document=JsonDocument.Parse(raw);
-                    var outcomes=document.RootElement.GetProperty("outcomes");
-                    foreach(DataGridViewRow row in results.Rows)
-                    {
-                        string role=(string)row.Cells[0].Value!;
-                        row.Cells[6].Value=outcomes.GetProperty(role).GetProperty("state").GetString();
-                    }
-                    details.AppendText(Environment.NewLine+Environment.NewLine+"Exchange Online (service-reported):"+
-                        Environment.NewLine+raw+Environment.NewLine+
-                        "Delivered is service-reported; inbox arrival is not verified. Not observed can mean trace latency.");
-                    SetStatus("Exchange trace observed. No mail sent and no tenant changes.",Color.SeaGreen);
-                }
-                catch(Exception ex)
-                {
-                    details.AppendText(Environment.NewLine+"Exchange trace unavailable ("+ex.GetType().Name+
-                        "). Check the selected tenant, permissions, run age and trace latency. Local evidence retained.");
-                    SetStatus("Exchange trace unavailable; local evidence retained. Do not resend.",Color.DarkOrange);
-                }
-            });
+            await Execute("Refreshing the recorded Postfix and Exchange trace (no send)...",
+                ()=>RefreshCombinedTraceAsync(request));
         };
         localMailbox.Click+=(_,_) =>
         {
@@ -276,10 +328,10 @@ internal sealed partial class MainForm
         foreach(var field in inputs) field.TextChanged+=(_,_)=>{ClearReview();results.Rows.Clear();Update();};
         controlled.CheckedChanged+=(_,_)=>{ClearReview();Update();};
         dialog.FormClosing+=(_,e)=>{if(busy)e.Cancel=true;};
-        void Wrap()=>intro.MaximumSize=status.MaximumSize=controlled.MaximumSize=new Size(Math.Max(200,dialog.ClientSize.Width-36),0);
+        void Wrap()=>intro.MaximumSize=status.MaximumSize=controlled.MaximumSize=autoTrace.MaximumSize=new Size(Math.Max(200,dialog.ClientSize.Width-36),0);
         dialog.ClientSizeChanged+=(_,_)=>Wrap();Wrap();
         layout.Controls.Add(intro,0,0);layout.Controls.Add(fields,0,1);layout.Controls.Add(controlled,0,2);
-        layout.Controls.Add(status,0,3);layout.Controls.Add(resultPanel,0,4);layout.Controls.Add(buttons,0,5);
+        layout.Controls.Add(autoTrace,0,3);layout.Controls.Add(status,0,4);layout.Controls.Add(resultPanel,0,5);layout.Controls.Add(buttons,0,6);
         dialog.Controls.Add(layout);dialog.CancelButton=close;Update();dialog.ShowDialog(this);
         return Task.CompletedTask;
     }

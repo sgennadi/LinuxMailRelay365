@@ -3046,8 +3046,16 @@ internal sealed partial class MainForm : Form
                         AddAction(page, T("Открыть сохранённый обзор (без входа)", "Open cached inventory (no sign-in)", "פתח מלאי שמור ללא כניסה"),
                             OpenCloudSnapshotAsync, false, "cloud", "mail-flow-cloud-cached");
                     if (existingIdentity.Certificate.Target == "primary")
+                    {
                         AddAction(page, T("Проверить SMTP AUTH без письма...", "Test SMTP AUTH (no mail)...", "בדיקת SMTP AUTH ללא שליחה"),
                             TestChosenPrimaryOAuthAsync, false, "check", "primary-mailbox-auth-only");
+                        AddAction(page, T("Два тестовых письма / Queue ID / Exchange Trace...",
+                            "Two test messages / Queue ID / Exchange Trace...", "שתי הודעות בדיקה ומעקב Exchange"),
+                            OpenPrimaryMailboxDeliveryAsync, false, "check", "primary-mailbox-delivery");
+                        AddLine(page, MailFlowText(T("Тест реальной доставки требует Recovery SHA проверенного запущенного маршрута и отдельного подтверждения получателей.",
+                            "Actual delivery test requires the recovery SHA of a reviewed running route and separate recipient approval.",
+                            "בדיקת מסירה דורשת מזהה שחזור של נתיב שנבדק ואישור נמענים."), width));
+                    }
                     else if (existingIdentity.Certificate.Target == "sidecar")
                         AddAction(page, T("Проверить SMTP AUTH Sidecar (PEM/TPM2, без письма)...", "Test Sidecar SMTP AUTH (PEM/TPM2, no mail)...", "בדיקת SMTP AUTH של Sidecar ללא שליחה (PEM/TPM2)"),
                             TestChosenSidecarOAuthAsync, false, "check", "primary-mailbox-auth-only");

@@ -1321,9 +1321,25 @@ class PrimaryMailboxDeliveryGuiContracts(unittest.TestCase):
         self.assertIn("LockTrace(request,null)",ui)
         self.assertIn("Copy trace request",ui)
         self.assertIn('ReadPrimaryMailboxExchangeTraceAsync(request,local,Guard)',ui)
-        cloud=ui.split("cloudTrace.Click+=",1)[1].split("copy.Click+=",1)[0]
+        cloud=ui.split("async Task RefreshCombinedTraceAsync(",1)[1].split("review.Click+=",1)[0]
         self.assertLess(cloud.index('Remote("trace"'),cloud.index("ReadPrimaryMailboxExchangeTraceAsync"))
         self.assertNotIn('Remote("submit"',cloud)
+        self.assertIn("RefreshCombinedTraceAsync(request)",ui.split("cloudTrace.Click+=",1)[1].split("localMailbox.Click+=",1)[0])
+        # The new convenience path must not submit on a failed preview, a
+        # cancelled confirmation or a changed request. Trace is read-only.
+        self.assertLess(send.index('Remote("preview"'),send.index("ConfirmDestructive"))
+        self.assertLess(send.index("ConfirmDestructive"),send.index("LockTrace(request,sha)"))
+        self.assertLess(send.index('Remote("submit"'),send.index("await RefreshCombinedTraceAsync(request)"))
+        self.assertIn("if(refreshAfterSubmit)",send)
+        self.assertIn("approvedNow!=request",send)
+        self.assertIn("autoTrace.Checked!=refreshAfterSubmit",send)
+        self.assertIn("!PrimaryMailboxOfflineClient.IsSha(sha)",send)
+        self.assertIn("Local trace unavailable; no new submission requested. Do not resend.",cloud)
+        self.assertIn('allReportedDelivered &= state=="delivered"',cloud)
+        self.assertIn("confirm inbox receipt separately",cloud)
+        wizard=(src/"MainForm.cs").read_text()
+        self.assertIn("Two test messages / Queue ID / Exchange Trace",wizard)
+        self.assertIn("OpenPrimaryMailboxDeliveryAsync, false",wizard)
         shared=(src/"MainForm.PostfixExchangeTrace.cs").read_text()
         self.assertIn("CheckCloudTenant(id)",shared)
         self.assertIn("ExchangeTracePayload(request,local,DateTimeOffset.UtcNow)",shared)
