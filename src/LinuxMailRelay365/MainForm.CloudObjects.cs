@@ -65,6 +65,11 @@ internal sealed partial class MainForm
     }
     private async Task InspectCloudObjectsAsync()
     {
+        await InspectCloudObjectsCoreAsync(showReport: true);
+    }
+
+    private async Task InspectCloudObjectsCoreAsync(bool showReport)
+    {
         existingOAuthCloudReview = null;
         cloudSnapshotSelection = null;
         if (selectedMailTarget != MailFlowIntent.TargetM365 ||
@@ -82,6 +87,8 @@ internal sealed partial class MainForm
         var snapshotSelection = CurrentCloudSnapshotSelection();
         var reuse = CurrentChosenConfiguredOAuth();
         bool reuseReview = step == 2 && deliveryPhase == 3 && ExistingOAuthReuseRequested();
+        if (!showReport && (!reuseReview || reuse is null))
+            throw new InvalidOperationException("Combined verification requires the selected existing OAuth identity.");
         if (reuseReview && reuse is null)
             throw new InvalidOperationException("Refresh the existing Linux OAuth identity before cloud inspection.");
         string? requestedLinuxIdentity = TryCurrentIdentity();
@@ -162,8 +169,9 @@ internal sealed partial class MainForm
         if (reuseReview && reuse is not null && CurrentChosenConfiguredOAuth() == reuse &&
             TryGetCloudSnapshot(out var observedInventory) && ReferenceEquals(observedInventory, output))
             existingOAuthCloudReview = new(reuse, output, automaticComparison);
-        ShowCloudObjectInventory(output, readOnlyReview: reuseReview, automaticComparison: automaticComparison,
-            comparisonTarget: reuseReview ? reuse?.Certificate.Target : null);
+        if (showReport)
+            ShowCloudObjectInventory(output, readOnlyReview: reuseReview, automaticComparison: automaticComparison,
+                comparisonTarget: reuseReview ? reuse?.Certificate.Target : null);
         if (!IsDisposed) RenderPage();
     }
 

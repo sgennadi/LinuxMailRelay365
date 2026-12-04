@@ -3038,8 +3038,10 @@ internal sealed partial class MainForm : Form
                           "Reuse the existing configuration. No new apps, certificates or roles are created. Inspect permissions and compare the active certificate in the report. SMTP AUTH is a separate test.",
                           "אין יצירה של יישום, אישור או תפקיד חדש. בדקו הרשאות ואישור; אימות SMTP נפרד."), width, warning: true));
                     ShowExistingOAuthReview(page);
+                    AddAction(page, T("Выполнить все проверки (без отправки письма)...", "Run all verification checks (no mail)...", "בצע את כל הבדיקות ללא שליחת דואר"),
+                        RunExistingOAuthChecksAsync, true, "check", "existing-oauth-combined");
                     AddAction(page, T("Проверить существующую конфигурацию (только чтение)", "Inspect existing configuration (read-only)", "בדיקת תצורה קיימת לקריאה בלבד"),
-                        InspectCloudObjectsAsync, true, "cloud", "cloud-objects");
+                        InspectCloudObjectsAsync, false, "cloud", "cloud-objects");
                     if (TryGetCloudSnapshot(out _))
                         AddAction(page, T("Открыть сохранённый обзор (без входа)", "Open cached inventory (no sign-in)", "פתח מלאי שמור ללא כניסה"),
                             OpenCloudSnapshotAsync, false, "cloud", "mail-flow-cloud-cached");

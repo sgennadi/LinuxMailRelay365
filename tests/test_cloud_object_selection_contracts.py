@@ -148,6 +148,40 @@ class CloudObjectsIdentityContracts(unittest.TestCase):
         self.assertEqual(main.count("ShowExistingOAuthReview(page);"), 2)
         self.assertIn('category is not ("cloud-objects" or "primary-mailbox-auth-only" or "mail-flow-cloud-cached")', main)
 
+    def test_combined_existing_oauth_check_reuses_only_exact_selection_and_explicit_auth(self):
+        flow = (FORM.parent / "MainForm.MailFlow.cs").read_text(encoding="utf-8")
+        main = (FORM.parent / "MainForm.cs").read_text(encoding="utf-8")
+        cloud = FORM.read_text(encoding="utf-8")
+        combined = flow.split("private async Task RunExistingOAuthChecksAsync()", 1)[1]
+        for guard in ("CurrentChosenConfiguredOAuth()", "step != 2 || deliveryPhase != 3",
+                      "RequireSameArchiveConnection(endpoint)", "ClearExistingOAuthReviewEvidence()",
+                      "BuildActiveOAuthCertificateBundle(chosen.Certificate.Target)",
+                      "fresh.Tenant != chosen.Tenant", "fresh.Client != chosen.Client",
+                      "fresh.Certificate.Target != chosen.Certificate.Target",
+                      "fresh.Certificate.Mailbox != chosen.Certificate.Mailbox",
+                      "fresh.Certificate.Sha256 != chosen.Certificate.Sha256",
+                      "chosenConfiguredOAuth = fresh", "ReferenceEquals(review.Selection, fresh)",
+                      "TryGetCloudSnapshot(out var inventory)", "ReferenceEquals(review.Inventory, inventory)",
+                      "InspectCloudObjectsCoreAsync(showReport: false)",
+                      "TestChosenPrimaryOAuthAsync(showResult: false)",
+                      "TestChosenSidecarOAuthAsync(showResult: false)",
+                      "ReferenceEquals(auth.Selection, fresh)"):
+            self.assertIn(guard, combined)
+        self.assertGreaterEqual(combined.count("Guard(fresh);"), 3)
+        self.assertLess(combined.index("fresh.Certificate.Sha256 != chosen.Certificate.Sha256"),
+                        combined.index("chosenConfiguredOAuth = fresh"))
+        self.assertLess(combined.index("InspectCloudObjectsCoreAsync(showReport: false)"),
+                        combined.index("TestChosenPrimaryOAuthAsync(showResult: false)"))
+        for forbidden in ("tenant.Text =", "existingAppId.Text =", "mailbox.Text =",
+                          "SetupM365Async(", "PrepareAsync(", "ReadyStateAsync(", "ApplyAsync("):
+            self.assertNotIn(forbidden, combined)
+        self.assertIn("RunExistingOAuthChecksAsync, true", main)
+        self.assertIn("if (!showReport && (!reuseReview || reuse is null))", cloud)
+        self.assertIn("if (showReport)", cloud)
+        self.assertEqual(flow.count("if (showResult)"), 2)
+        self.assertIn('throw new OperationCanceledException("SMTP AUTH was not approved.");', flow)
+        self.assertIn('throw new OperationCanceledException("Sidecar SMTP AUTH was not approved.");', flow)
+
     def test_initial_linux_scan_observes_only_fixed_oauth_sources(self):
         flow = (FORM.parent / "MainForm.MailFlow.cs").read_text(encoding="utf-8")
         main = (FORM.parent / "MainForm.cs").read_text(encoding="utf-8")

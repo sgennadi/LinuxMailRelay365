@@ -502,6 +502,11 @@ internal sealed partial class MainForm
 
     private async Task TestChosenPrimaryOAuthAsync()
     {
+        await TestChosenPrimaryOAuthAsync(showResult: true);
+    }
+
+    private async Task TestChosenPrimaryOAuthAsync(bool showResult)
+    {
         var chosen = CurrentChosenConfiguredOAuth();
         if (chosen is null || chosen.Certificate.Target != "primary" ||
             !PrimaryMailboxRoutePreview.ValidMailbox(chosen.Certificate.Mailbox))
@@ -520,7 +525,8 @@ internal sealed partial class MainForm
             "Application: " + chosen.Client + Environment.NewLine +
             "Mailbox: " + chosen.Certificate.Mailbox + Environment.NewLine +
             "Authenticate as m365mailer with the installed primary identity. No message, route, service or queue changes. Do not rotate credentials concurrently.",
-            PrimaryMailboxOfflineClient.AuthOnly)) return;
+            PrimaryMailboxOfflineClient.AuthOnly))
+            throw new OperationCanceledException("SMTP AUTH was not approved.");
         Guard();
         existingOAuthAuthReview = null;
         // Re-read and compare the chosen public certificate before the live
@@ -549,13 +555,19 @@ internal sealed partial class MainForm
         string runtime = PrimaryMailboxOfflineClient.ParseAuthOnly(result.StdOut, nonce);
         existingOAuthAuthReview = new(chosen, DateTimeOffset.UtcNow, runtime);
         WriteLine("Primary no-mail SMTP AUTH verified. No route or service change requested.");
-        MessageBox.Show(this, "SMTP AUTH observed; no mail submitted." + Environment.NewLine +
+        if (showResult)
+            MessageBox.Show(this, "SMTP AUTH observed; no mail submitted." + Environment.NewLine +
             "Runtime SHA-256: " + runtime + Environment.NewLine +
             "Not a Postfix pipe or recipient delivery test, or an Apply approval.",
             "LinuxMailRelay365 | SMTP AUTH", MessageBoxButtons.OK, MessageBoxIcon.Information);
     }
 
     private async Task TestChosenSidecarOAuthAsync()
+    {
+        await TestChosenSidecarOAuthAsync(showResult: true);
+    }
+
+    private async Task TestChosenSidecarOAuthAsync(bool showResult)
     {
         var chosen = CurrentChosenConfiguredOAuth();
         if (chosen is null || chosen.Certificate.Target != "sidecar" ||
@@ -575,7 +587,8 @@ internal sealed partial class MainForm
             "Tenant: " + chosen.Tenant + Environment.NewLine +
             "Application: " + chosen.Client + Environment.NewLine +
             "Authenticate as m365mailer using the exact installed Sidecar PEM or managed persistent TPM2 identity. Other hardware providers are not supported by this diagnostic. No mail, route, service or queue changes. Do not rotate credentials concurrently.",
-            PrimaryMailboxOfflineClient.SidecarAuthOnly)) return;
+            PrimaryMailboxOfflineClient.SidecarAuthOnly))
+            throw new OperationCanceledException("Sidecar SMTP AUTH was not approved.");
         Guard();
         existingOAuthAuthReview = null;
         string nonce = Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
@@ -590,7 +603,8 @@ internal sealed partial class MainForm
         string runtime = PrimaryMailboxOfflineClient.ParseSidecarAuthOnly(result.StdOut, nonce, chosen.Certificate.Sha256);
         existingOAuthAuthReview = new(chosen, DateTimeOffset.UtcNow, runtime);
         WriteLine("Sidecar no-mail SMTP AUTH verified. No route or service change requested.");
-        MessageBox.Show(this, "Sidecar SMTP AUTH observed; no mail submitted." + Environment.NewLine +
+        if (showResult)
+            MessageBox.Show(this, "Sidecar SMTP AUTH observed; no mail submitted." + Environment.NewLine +
             "Runtime SHA-256: " + runtime + Environment.NewLine +
             "Not a Postfix pipe or inbox delivery test.",
             "LinuxMailRelay365 | SMTP AUTH", MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -1018,4 +1032,61 @@ internal sealed partial class MainForm
             "בדיקת Microsoft 365 עם כניסת מנהל"),
             InspectCloudObjectsAsync, false, "cloud", "mail-flow-cloud-check");
     }
+
+    private async Task RunExistingOAuthChecksAsync()
+    {
+        // A combined check is a sequence of independent observations. It
+        // neither grants permissions nor approves a route change or delivery.
+        var chosen = CurrentChosenConfiguredOAuth();
+        if (step != 2 || deliveryPhase != 3 || chosen is null)
+            throw new InvalidOperationException("Select the existing OAuth identity in the delivery wizard first.");
+        var endpoint = Endpoint();
+        void Guard(ConfiguredOAuthIdentity expected)
+        {
+            RequireSameArchiveConnection(endpoint);
+            if (step != 2 || deliveryPhase != 3 ||
+                !ReferenceEquals(CurrentChosenConfiguredOAuth(), expected))
+                throw new InvalidOperationException("OAuth selection changed or expired. Refresh it before continuing.");
+        }
+        Guard(chosen);
+        ClearExistingOAuthReviewEvidence();
+        cloudSnapshotSelection = null;
+        WriteLine("Existing OAuth check 1/3: re-reading the selected Linux identity and public certificate.");
+        var reply = await SshRemote.RunRootScriptAsync(endpoint,
+            EmbeddedAssets.BuildActiveOAuthCertificateBundle(chosen.Certificate.Target), TimeSpan.FromSeconds(150));
+        Guard(chosen);
+        if (reply.ExitCode != 0)
+            throw new InvalidOperationException("Existing Linux OAuth identity could not be re-read.");
+        var fresh = ActiveOAuthCertificateAudit.Discover(reply.StdOut, chosen.Certificate.Target, DateTimeOffset.UtcNow);
+        if (fresh.Tenant != chosen.Tenant || fresh.Client != chosen.Client ||
+            fresh.Certificate.Target != chosen.Certificate.Target ||
+            fresh.Certificate.Mailbox != chosen.Certificate.Mailbox ||
+            fresh.Certificate.Sha256 != chosen.Certificate.Sha256)
+            throw new InvalidOperationException("Existing Linux identity or certificate changed. Review and select it again.");
+        // Refresh the observation clock only for the exact accepted identity;
+        // never overwrite tenant, client, mailbox, or route selection fields.
+        chosenConfiguredOAuth = fresh;
+        Guard(fresh);
+        WriteLine("Existing OAuth check 2/3: Microsoft 365 read-only inspection and certificate comparison.");
+        await InspectCloudObjectsCoreAsync(showReport: false);
+        Guard(fresh);
+        if (existingOAuthCloudReview is not { } review || !ReferenceEquals(review.Selection, fresh) ||
+            !TryGetCloudSnapshot(out var inventory) || !ReferenceEquals(review.Inventory, inventory))
+            throw new InvalidOperationException("Exact Microsoft 365 inventory could not be established. Review the partial results.");
+        if (review.Comparison is null || review.Comparison.Status != "match_current" ||
+            review.Inventory.MailboxAudit?.ScopedConfigurationObserved != true)
+            WriteLine("Cloud certificate or mailbox configuration still requires review. A no-mail AUTH check is independent.");
+        WriteLine("Existing OAuth check 3/3: separate approval for the selected no-mail SMTP AUTH diagnostic.");
+        if (fresh.Certificate.Target == "primary")
+            await TestChosenPrimaryOAuthAsync(showResult: false);
+        else if (fresh.Certificate.Target == "sidecar")
+            await TestChosenSidecarOAuthAsync(showResult: false);
+        else
+            throw new InvalidOperationException("Unsupported OAuth target.");
+        Guard(fresh);
+        if (existingOAuthAuthReview is not { } auth || !ReferenceEquals(auth.Selection, fresh))
+            throw new InvalidOperationException("SMTP AUTH remains unverified.");
+        WriteLine("Combined observations completed. Review individual results; no mail, provisioning or route change was requested.");
+    }
+
 }
