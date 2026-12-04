@@ -539,6 +539,28 @@ internal static class EmbeddedAssets
             .Append(args).Append(" --certificate-sha=").Append(certificateSha).Append('\n').ToString();
     }
 
+    internal static string BuildSidecarMailboxDeliveryProbe(string action,string request,string? expectedSha=null,
+        string? confirmation=null)
+    {
+        const string confirm="SEND_REVIEWED_SIDECAR_MAILBOX_TESTS";
+        if(action is not ("preview" or "submit" or "trace") || Encoding.UTF8.GetByteCount(request)>4096 ||
+            (action=="submit" ? !PrimaryMailboxOfflineClient.IsSha(expectedSha) || confirmation!=confirm :
+                expectedSha is not null || confirmation is not null))
+            throw new ArgumentException("Invalid Sidecar delivery action or approval.");
+        using var doc=PrimaryMailboxDeliveryClient.Document(request);
+        PrimaryMailboxDeliveryClient.Exact(doc.RootElement,"run_id","sender","internal","external","accepted_domain",
+            "tenant_id","client_id","certificate_sha256");
+        var script=PrimaryMailboxBundle(true);
+        foreach(string file in new[]{"check-sidecar-oauth-auth.py","inspect-mail-queue.py","installed-sidecar-audit.py",
+            "inspect-sidecar-delivery-route.py","probe-sidecar-mailbox-delivery.py"})
+            script.Append("base64 -d > \"$work/").Append(file).Append("\" <<'LMR365_SIDECAR_DELIVERY_ASSET'\n")
+                .Append(Encode(Text("LinuxMailRelay365.linux."+file))).Append("\nLMR365_SIDECAR_DELIVERY_ASSET\n");
+        script.Append("base64 -d <<'LMR365_SIDECAR_DELIVERY_REQUEST' | /usr/bin/python3 -I -B \"$work/probe-sidecar-mailbox-delivery.py\" ")
+            .Append(action);
+        if(action=="submit") script.Append(" --expected-sha=").Append(expectedSha).Append(" --confirm=").Append(confirm);
+        return script.Append('\n').Append(Encode(request)).Append("\nLMR365_SIDECAR_DELIVERY_REQUEST\n").ToString();
+    }
+
     internal static string BuildPrimaryMailboxEnforcingReview(string mailbox,Guid tenant,Guid client,string nonce,string confirmation)
     {
         string args=PrimaryMailboxOfflineClient.EnforcingReviewArguments(mailbox,tenant,client,nonce,confirmation);
@@ -628,7 +650,7 @@ internal static class EmbeddedAssets
 
     internal static string BuildPrimaryRecoveryDiscovery(string mailbox,Guid tenant,Guid client,string nonce)
     {
-        if(!PrimaryMailboxRoutePreview.ValidMailbox(mailbox) || tenant==Guid.Empty || client==Guid.Empty ||
+        if(!global::LinuxMailRelay365.PrimaryMailboxRoutePreview.ValidMailbox(mailbox) || tenant==Guid.Empty || client==Guid.Empty ||
             !PrimaryMailboxOfflineClient.IsSha(nonce))
             throw new ArgumentException("Exact primary identity required for recovery discovery.");
         string json=System.Text.Json.JsonSerializer.Serialize(new {

@@ -257,13 +257,15 @@ def submit(req,expected,confirm,prepare_fn,runner=subprocess.run):
     # rechecks the exact plan for each message and never retries uncertainty.
     return P.submit(req,expected,prepare_fn=prepare_fn,runner=runner)
 
-def journal_rows(started,adapter,runner=subprocess.run,transport="pipe"):
-    need(transport in ("pipe","local"),"unsupported_journal_transport")
+def journal_rows(started,adapter,runner=subprocess.run,transport="pipe",scope="postfix"):
+    need(transport in ("pipe","local") and scope in ("postfix","postfix-lmr365"),
+         "unsupported_journal_transport")
+    need(scope=="postfix" or transport=="pipe","unsupported_sidecar_journal_transport")
     try:
         binary=adapter.trusted_binary("/usr/bin/journalctl")
         result=runner([binary,"--no-pager","-o","json","-n","4000",
-                       "--since=@"+str(max(0,started-5)),"-t","postfix/cleanup",
-                       "-t","postfix/"+transport],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
+                       "--since=@"+str(max(0,started-5)),"-t",scope+"/cleanup",
+                       "-t",scope+"/"+transport],stdout=subprocess.PIPE,stderr=subprocess.DEVNULL,
                       timeout=25,env=P.ENV)
         if result.returncode or len(result.stdout)>8*1024*1024:
             return [],"journal_unavailable"
@@ -272,9 +274,10 @@ def journal_rows(started,adapter,runner=subprocess.run,transport="pipe"):
     except (OSError,ValueError,subprocess.SubprocessError):
         return [],"journal_unavailable"
 
-def verified_messages(rows,kind):
+def verified_messages(rows,kind,scope="postfix"):
+    need(scope in ("postfix","postfix-lmr365"),"unsupported_journal_scope")
     for row in rows:
-        if type(row) is not dict or row.get("SYSLOG_IDENTIFIER")!="postfix/"+kind:
+        if type(row) is not dict or row.get("SYSLOG_IDENTIFIER")!=scope+"/"+kind:
             continue
         exe=row.get("_EXE")
         message=row.get("MESSAGE")
@@ -285,16 +288,16 @@ def verified_messages(rows,kind):
             len(message)<=16384 and "\n" not in message and "\r" not in message):
             yield message
 
-def correlate(req,role,rows,queue,attempted):
+def correlate(req,role,rows,queue,attempted,scope="postfix"):
     # Reuse existing cleanup Message-ID correlation and queue observation.
-    observed=P.correlate(req,role,list(verified_messages(rows,"cleanup")),queue,attempted)
+    observed=P.correlate(req,role,list(verified_messages(rows,"cleanup",scope)),queue,attempted)
     ident=observed.get("queue_id")
     if ident is None:
         return observed
     prefix=ident+": to=<"+req[role]+">,"
     terminal=set()
     last=None
-    for line in verified_messages(rows,"pipe"):
+    for line in verified_messages(rows,"pipe",scope):
         if not line.startswith(prefix):
             continue
         fields,sep,diagnostic=line[len(prefix):].partition(" (")
