@@ -3063,6 +3063,9 @@ internal sealed partial class MainForm : Form
                         AddAction(page, T("Проверить маршрут доставки Sidecar (без письма)...",
                             "Inspect Sidecar delivery route (no mail)...", "בדיקת נתיב מסירה Sidecar ללא שליחה"),
                             InspectChosenSidecarDeliveryRouteAsync, false, "check", "sidecar-delivery-route");
+                        AddAction(page, T("Два тестовых письма Sidecar / Queue ID / Exchange Trace...",
+                            "Sidecar two test messages / Queue ID / Exchange Trace...", "שתי הודעות בדיקה Sidecar ומעקב Exchange"),
+                            OpenSidecarMailboxDeliveryAsync, false, "check", "sidecar-mailbox-delivery");
                     }
                     AddAction(page, T("Перейти к настройке нового сертификата...", "Switch to new certificate setup...", "מעבר להגדרת אישור חדש"),
                         async () =>

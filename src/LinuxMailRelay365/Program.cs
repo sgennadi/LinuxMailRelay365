@@ -84,6 +84,7 @@ internal static class Program
             ("Primary single-mailbox outbound route preview", PrimaryMailboxRoutePreview.SelfTest),
             ("Primary mailbox offline approvals and strict recovery receipts", PrimaryMailboxOfflineClient.SelfTest),
             ("Primary mailbox delivery probe request and trace receipts", PrimaryMailboxDeliveryClient.SelfTest),
+            ("Sidecar mailbox delivery request and strict trace receipts", SidecarMailboxDeliveryClient.SelfTest),
             ("Primary mailbox SELinux read-only receipts", PrimaryMailboxSelinuxClient.SelfTest),
             ("Primary cloud mailbox preparation receipts", PrimaryCloudMailboxReceipt.SelfTest),
             ("SMTP ACME Linux DNS candidates", SmtpAcmeIdentityCandidates.SelfTest),

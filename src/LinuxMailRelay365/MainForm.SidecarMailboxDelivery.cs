@@ -1,0 +1,290 @@
+using System.Drawing;
+using System.Text.Json;
+using System.Windows.Forms;
+
+namespace LinuxMailRelay365;
+
+internal sealed partial class MainForm
+{
+    private Task OpenSidecarMailboxDeliveryAsync()
+    {
+        var chosen=CurrentChosenConfiguredOAuth();
+        if(chosen is null || chosen.Certificate.Target!="sidecar")
+            throw new InvalidOperationException("Refresh the exact installed Sidecar identity first.");
+        var endpoint=Endpoint();
+        string context=TryCurrentIdentity() ?? throw new InvalidOperationException("Discover Linux first.");
+        string sender=chosen.Certificate.Mailbox,domain=sender[(sender.LastIndexOf('@')+1)..];
+        void Guard()
+        {
+            RequireSameArchiveConnection(endpoint);
+            if(TryCurrentIdentity()!=context || ConfiguredOAuthTarget()!="sidecar" ||
+                !ReferenceEquals(chosenConfiguredOAuth,chosen) ||
+                !Guid.TryParse(tenant.Text.Trim(),out var t) || t!=chosen.Tenant ||
+                !Guid.TryParse(existingAppId.Text.Trim(),out var c) || c!=chosen.Client ||
+                !string.Equals(mailbox.Text.Trim(),sender,StringComparison.OrdinalIgnoreCase) ||
+                (tenantSelector.SelectedItem is TenantOption selected && selected.Id!=chosen.Tenant) ||
+                (discoveredTenants.Count>0 && tenantSelector.SelectedItem is not TenantOption))
+                throw new InvalidOperationException("Sidecar or tenant selection changed.");
+        }
+        void Fresh()
+        {
+            Guard();
+            if(!ReferenceEquals(CurrentChosenConfiguredOAuth(),chosen))
+                throw new InvalidOperationException("Identity observation expired. Reopen the wizard after inspecting Linux.");
+        }
+        Guard();
+        using var dialog=new Form {
+            Text="Experimental | Sidecar Postfix delivery test",StartPosition=FormStartPosition.CenterParent,
+            AutoScaleMode=AutoScaleMode.Dpi,
+            ClientSize=PreferredDialogSize(Screen.FromControl(this).WorkingArea.Size,DeviceDpi,940,680),
+            MinimumSize=PreferredDialogSize(Screen.FromControl(this).WorkingArea.Size,DeviceDpi,480,420)};
+        var layout=new TableLayoutPanel {Dock=DockStyle.Fill,ColumnCount=1,RowCount=7,Padding=new Padding(12),AutoScroll=true};
+        layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
+        for(int i=0;i<5;i++)layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        var intro=new Label {AutoSize=true,Text="Host: "+endpoint.Username+"@"+endpoint.Host+":"+endpoint.Port+
+            Environment.NewLine+"Sender: "+sender+" | Tenant: "+chosen.Tenant+
+            Environment.NewLine+"Only the reviewed private Sidecar SMTP listener and its separate queue are used. "+
+            "TLS-advertising or mandatory client-AUTH ingress is refused; use an authenticated client instead."};
+        var fields=new TableLayoutPanel {Dock=DockStyle.Top,AutoSize=true,ColumnCount=2,RowCount=3};
+        fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,38));fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,62));
+        TextBox Box(string value,int max)=>new(){Text=value,MaxLength=max,Dock=DockStyle.Fill};
+        var internalRecipient=Box("",254);var externalRecipient=Box("",254);var run=Box(Guid.NewGuid().ToString("N"),32);
+        run.ReadOnly=true;
+        TextBox[] inputs=[internalRecipient,externalRecipient,run];
+        string[] labels=["Internal test recipient (same domain)","External test recipient (different domain)","Run ID"];
+        for(int i=0;i<inputs.Length;i++)
+        {
+            fields.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            fields.Controls.Add(new Label {Text=labels[i],AutoSize=true,Anchor=AnchorStyles.Left},0,i);
+            fields.Controls.Add(inputs[i],1,i);
+        }
+        var controlled=new CheckBox {AutoSize=true,Dock=DockStyle.Top,
+            Text="I control or have permission for both recipients; unrelated submissions are blocked."};
+        var autoTrace=new CheckBox {AutoSize=true,Dock=DockStyle.Top,Checked=true,
+            Text="After a confirmed submission, read Sidecar queue/journal and Exchange Message Trace (sign-in may be required)."};
+        var status=new Label {AutoSize=true,Text="Enter two authorized recipients. The installed port is detected during review."};
+        var results=new DataGridView {Dock=DockStyle.Top,Height=160,ReadOnly=true,AllowUserToAddRows=false,
+            AllowUserToDeleteRows=false,RowHeadersVisible=false,AutoSizeColumnsMode=DataGridViewAutoSizeColumnsMode.Fill};
+        foreach(string name in new[]{"Role","Submission","SMTP queue ID","Journal queue ID","Transport","Queue","DSN","Exchange trace"})
+            results.Columns.Add(name,name);
+        var details=new TextBox {Dock=DockStyle.Fill,ReadOnly=true,Multiline=true,ScrollBars=ScrollBars.Both,
+            WordWrap=false,MinimumSize=new Size(0,100)};
+        var resultPanel=new TableLayoutPanel {Dock=DockStyle.Fill,ColumnCount=1,RowCount=2};
+        resultPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
+        resultPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));resultPanel.RowStyles.Add(new RowStyle(SizeType.Percent,100));
+        resultPanel.Controls.Add(results,0,0);resultPanel.Controls.Add(details,0,1);
+        var review=new Button {Text="Review route (no mail)",AutoSize=true};
+        var send=new Button {Text="Review + send two tests...",AutoSize=true};
+        var trace=new Button {Text="Refresh trace (no send)",AutoSize=true};
+        var cloud=new Button {Text="Queue + Exchange trace",AutoSize=true};
+        var copy=new Button {Text="Copy trace request",AutoSize=true};
+        var resume=new Button {Text="Resume trace from clipboard",AutoSize=true};
+        var close=new Button {Text="Close",AutoSize=true,DialogResult=DialogResult.Cancel};
+        var buttons=new FlowLayoutPanel {Dock=DockStyle.Fill,AutoSize=true,WrapContents=true};
+        buttons.Controls.AddRange([review,send,trace,cloud,copy,resume,close]);
+        bool busy=false,traceOnly=false;
+        SidecarMailboxDeliveryRequest? approvedRequest=null,lockedRequest=null;
+        SidecarDeliveryReceipt? approval=null;
+        string? traceSha=null;
+        bool MatchesIdentity(SidecarMailboxDeliveryRequest request)=>
+            request.Sender==sender && request.Domain==domain && request.Tenant==chosen.Tenant &&
+            request.Client==chosen.Client && request.CertificateSha==chosen.Certificate.Sha256;
+        bool TryRequest(out SidecarMailboxDeliveryRequest request)
+        {
+            request=new(run.Text.Trim(),sender,internalRecipient.Text.Trim().ToLowerInvariant(),
+                externalRecipient.Text.Trim().ToLowerInvariant(),domain,chosen.Certificate.Sha256,chosen.Tenant,chosen.Client);
+            return request.Valid() && MatchesIdentity(request);
+        }
+        void SetStatus(string message,Color color){status.Text=message;status.ForeColor=color;}
+        void ClearReview(){approvedRequest=null;approval=null;}
+        void Update()
+        {
+            bool valid=TryRequest(out var request);
+            review.Enabled=send.Enabled=!busy && !traceOnly && valid && controlled.Checked;
+            send.Text=approvedRequest==request && approval is not null?"Send two reviewed tests...":"Review + send two tests...";
+            trace.Enabled=cloud.Enabled=!busy && valid && traceOnly;
+            copy.Enabled=!busy && valid;resume.Enabled=!busy && !traceOnly;
+            internalRecipient.ReadOnly=externalRecipient.ReadOnly=busy || traceOnly;
+            controlled.Enabled=autoTrace.Enabled=!busy && !traceOnly;
+            close.Enabled=!busy;
+        }
+        void LockTrace(SidecarMailboxDeliveryRequest request,string? plan)
+        {
+            traceOnly=true;lockedRequest=request;traceSha=plan;ClearReview();Update();
+        }
+        void ShowReceipt(SidecarDeliveryReceipt receipt)
+        {
+            results.Rows.Clear();
+            foreach(var row in receipt.Rows)
+            {
+                int i=results.Rows.Add(row.Role,row.Submission,row.SmtpQueueId,row.JournalQueueId,row.Transport,row.Queue,row.Dsn);
+                results.Rows[i].DefaultCellStyle.ForeColor=row.Transport switch {
+                    "exchange_smtp_accepted"=>Color.SeaGreen,"deferred" or "correlation_unavailable"=>Color.DarkOrange,
+                    "bounced"=>Color.Firebrick,_=>SystemColors.ControlText};
+            }
+            details.Text="Run ID: "+run.Text+Environment.NewLine+"Plan SHA-256: "+receipt.PlanSha+
+                Environment.NewLine+(receipt.Port is int port?"Installed port: "+port+Environment.NewLine:"")+
+                (receipt.RuntimeSha is string runtime?"Runtime SHA-256: "+runtime+Environment.NewLine:"")+
+                (receipt.Source.Length>0?"Journal: "+receipt.Source+Environment.NewLine:"")+
+                "SMTP acceptance and Exchange trace do not prove inbox arrival. Never automatically resend.";
+        }
+        async Task<SidecarDeliveryReceipt> Remote(string action,SidecarMailboxDeliveryRequest request,string? plan=null)
+        {
+            Guard();
+            if(!MatchesIdentity(request) || !TryRequest(out var current) || current!=request)
+                throw new InvalidOperationException("Request changed.");
+            if(action is "preview" or "submit")Fresh();
+            if(action=="submit" && (!traceOnly || lockedRequest!=request || traceSha!=plan))
+                throw new InvalidOperationException("Exact run lock required before submission.");
+            string script=EmbeddedAssets.BuildSidecarMailboxDeliveryProbe(action,request.Json(),
+                action=="submit"?plan:null,action=="submit"?SidecarMailboxDeliveryClient.Confirm:null);
+            var result=endpoint.Username=="root"
+                ? await SshRemote.ExecuteAsync(endpoint,"bash -s",script,TimeSpan.FromMinutes(9))
+                : await SshRemote.RunRootScriptAsync(endpoint,script,TimeSpan.FromMinutes(9));
+            Guard();
+            if(result.ExitCode!=0)throw new InvalidOperationException("Sidecar probe refused or observation unavailable.");
+            return SidecarMailboxDeliveryClient.Parse(result.StdOut,action,request,plan);
+        }
+        async Task Execute(string message,Func<Task> work,bool submission=false)
+        {
+            if(busy)return;
+            busy=true;Update();SetStatus(message,SystemColors.ControlText);
+            try{Guard();await work();Guard();}
+            catch(Exception ex)
+            {
+                ClearReview();
+                details.AppendText(Environment.NewLine+"Run ID: "+run.Text+" | "+ex.GetType().Name);
+                SetStatus(submission?"Submission outcome uncertain. Copy the request and refresh trace; do not resend.":
+                    "Review or trace unavailable. No automatic submission. Check the exact identity, route and ingress policy.",Color.DarkOrange);
+            }
+            finally{busy=false;Update();}
+        }
+        async Task Refresh(SidecarMailboxDeliveryRequest request,bool includeCloud)
+        {
+            if(!traceOnly || lockedRequest!=request)throw new InvalidOperationException("Trace-only request required.");
+            SidecarDeliveryReceipt local;
+            try
+            {
+                SetStatus("Reading the protected Sidecar ledger, queue and journal...",SystemColors.ControlText);
+                local=await Remote("trace",request,traceSha);
+                traceSha=local.PlanSha;ShowReceipt(local);
+            }
+            catch(Exception ex)
+            {
+                details.AppendText(Environment.NewLine+"Local trace unavailable ("+ex.GetType().Name+").");
+                SetStatus("Local trace unavailable; prior observations retained. Do not resend.",Color.DarkOrange);
+                return;
+            }
+            if(!includeCloud)
+            {
+                SetStatus("Local trace observed. Inbox delivery unverified.",SystemColors.ControlText);return;
+            }
+            try
+            {
+                void CloudGuard(){Guard();CheckCloudTenant(request.Tenant);}
+                CloudGuard();
+                var (payload,attempted)=SidecarMailboxDeliveryClient.ExchangeTracePayload(request,local,DateTimeOffset.UtcNow);
+                SetStatus("Reading Exchange Online Message Trace...",SystemColors.ControlText);
+                string raw=await RunRecordedExchangeTraceAsync(request.Tenant,request.RunId,attempted,payload,CloudGuard);
+                CloudGuard();
+                using var document=JsonDocument.Parse(raw);
+                var outcomes=document.RootElement.GetProperty("outcomes");
+                bool allDelivered=true;
+                foreach(DataGridViewRow row in results.Rows)
+                {
+                    string role=(string)row.Cells[0].Value!;
+                    string? state=outcomes.GetProperty(role).GetProperty("state").GetString();
+                    row.Cells[7].Value=state;allDelivered &= state=="delivered";
+                    row.Cells[7].Style.ForeColor=state switch {
+                        "delivered"=>Color.SeaGreen,"failed" or "quarantined" or "filtered_as_spam"=>Color.Firebrick,
+                        _=>Color.DarkOrange};
+                }
+                details.AppendText(Environment.NewLine+"Exchange Online (service-reported):"+Environment.NewLine+raw+
+                    Environment.NewLine+"Confirm inbox receipt separately. Trace latency is possible.");
+                SetStatus(allDelivered?"Both messages reported delivered by Exchange; verify inbox receipt.":
+                    "Exchange trace observed; follow up on individual results. Do not resend.",
+                    allDelivered?Color.SeaGreen:Color.DarkOrange);
+            }
+            catch(Exception ex)
+            {
+                details.AppendText(Environment.NewLine+"Exchange trace unavailable ("+ex.GetType().Name+").");
+                SetStatus("Exchange trace unavailable; local observations retained. Do not resend.",Color.DarkOrange);
+            }
+        }
+        async Task Preview(SidecarMailboxDeliveryRequest request)
+        {
+            ClearReview();
+            await Execute("Reviewing the exact installed Sidecar route (no mail)...",async ()=>{
+                var receipt=await Remote("preview",request);
+                Fresh();
+                approvedRequest=request;approval=receipt;ShowReceipt(receipt);
+                SetStatus("Exact private Sidecar route reviewed. Approve the two recipients before sending.",Color.SeaGreen);
+            });
+        }
+        review.Click+=async (_,_)=>{if(review.Enabled && TryRequest(out var request))await Preview(request);};
+        send.Click+=async (_,_)=>{
+            if(!send.Enabled || !TryRequest(out var request))return;
+            if(approvedRequest!=request || approval is null)await Preview(request);
+            if(!send.Enabled || approvedRequest!=request || approval is not {Port:int port} reviewed ||
+                !TryRequest(out var current) || current!=request || !controlled.Checked)return;
+            bool includeCloud=autoTrace.Checked;
+            if(!ConfirmDestructive("Send two real Sidecar delivery tests",
+                "Host: "+endpoint.Host+Environment.NewLine+"Installed Sidecar TCP: "+port+
+                Environment.NewLine+"Sender: "+request.Sender+Environment.NewLine+"Internal: "+request.Internal+
+                Environment.NewLine+"External: "+request.External+Environment.NewLine+"Run ID: "+request.RunId+
+                Environment.NewLine+"The reserved run cannot be submitted twice. Copy the trace request before sending. "+
+                "No primary Postfix, TLS downgrade or client AUTH bypass is allowed. "+
+                "Domain comparison is not tenant membership proof.",
+                SidecarMailboxDeliveryClient.Confirm,dialog))return;
+            if(!send.Enabled || !TryRequest(out current) || current!=request || approvedRequest!=request ||
+                approval!=reviewed || !controlled.Checked || autoTrace.Checked!=includeCloud)return;
+            LockTrace(request,reviewed.PlanSha);
+            WriteLine("Sidecar delivery probe approved. Retain Run ID: "+request.RunId);
+            await Execute("Submitting through the exact reviewed Sidecar listener...",async ()=>{
+                var receipt=await Remote("submit",request,reviewed.PlanSha);
+                ShowReceipt(receipt);
+                SetStatus("Submission observations recorded. Inbox delivery unverified.",SystemColors.ControlText);
+                if(includeCloud)await Refresh(request,true);
+            },submission:true);
+        };
+        trace.Click+=async (_,_)=>{
+            if(trace.Enabled && lockedRequest is { } request)
+                await Execute("Refreshing Sidecar trace without sending...",()=>Refresh(request,false));
+        };
+        cloud.Click+=async (_,_)=>{
+            if(cloud.Enabled && lockedRequest is { } request)
+                await Execute("Refreshing Sidecar and Exchange trace without sending...",()=>Refresh(request,true));
+        };
+        copy.Click+=(_,_)=>{
+            if(!copy.Enabled || !TryRequest(out var request))return;
+            try{Clipboard.SetText(request.Json());SetStatus("Trace request copied. Contains private addresses and IDs, no credentials.",SystemColors.ControlText);}
+            catch(System.Runtime.InteropServices.ExternalException){SetStatus("Clipboard unavailable.",Color.DarkOrange);}
+        };
+        resume.Click+=(_,_)=>{
+            if(!resume.Enabled)return;
+            try
+            {
+                Guard();
+                var request=SidecarMailboxDeliveryRequest.Parse(Clipboard.GetText());
+                if(!MatchesIdentity(request))throw new InvalidDataException("Different selected Sidecar identity.");
+                internalRecipient.Text=request.Internal;externalRecipient.Text=request.External;run.Text=request.RunId;
+                LockTrace(request,null);
+                SetStatus("Trace-only request restored. Use the original host; this session cannot send.",SystemColors.ControlText);
+            }
+            catch(Exception){SetStatus("Invalid saved request or selected identity mismatch.",Color.DarkOrange);}
+        };
+        foreach(var field in inputs)field.TextChanged+=(_,_)=>{ClearReview();results.Rows.Clear();Update();};
+        controlled.CheckedChanged+=(_,_)=>{ClearReview();Update();};
+        dialog.FormClosing+=(_,e)=>{if(busy)e.Cancel=true;};
+        void Wrap()=>intro.MaximumSize=status.MaximumSize=controlled.MaximumSize=autoTrace.MaximumSize=
+            new Size(Math.Max(200,dialog.ClientSize.Width-36),0);
+        dialog.ClientSizeChanged+=(_,_)=>Wrap();Wrap();
+        layout.Controls.Add(intro,0,0);layout.Controls.Add(fields,0,1);layout.Controls.Add(controlled,0,2);
+        layout.Controls.Add(autoTrace,0,3);layout.Controls.Add(status,0,4);layout.Controls.Add(resultPanel,0,5);layout.Controls.Add(buttons,0,6);
+        dialog.Controls.Add(layout);dialog.CancelButton=close;Update();
+        dialog.ShowDialog(this);
+        return Task.CompletedTask;
+    }
+}

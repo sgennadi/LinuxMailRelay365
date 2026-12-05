@@ -1,0 +1,214 @@
+using System.Security.Cryptography;
+using System.Text.Encodings.Web;
+using System.Text.Json;
+using System.Text.RegularExpressions;
+
+namespace LinuxMailRelay365;
+
+internal sealed record SidecarMailboxDeliveryRequest(string RunId,string Sender,string Internal,string External,
+    string Domain,string CertificateSha,Guid Tenant,Guid Client)
+{
+    // Same strict ASCII address and domain grammar as the primary probe, but
+    // a separate wire contract. CertificateSha is never a recovery authority.
+    internal bool Valid()=>new PrimaryMailboxDeliveryRequest(RunId,Sender,Internal,External,
+        Domain,CertificateSha,Tenant,Client).Valid();
+    private SortedDictionary<string,string> Fields()
+    {
+        if(!Valid()) throw new InvalidDataException("Invalid Sidecar delivery request.");
+        return new(StringComparer.Ordinal) {
+            ["run_id"]=RunId,["sender"]=Sender,["internal"]=Internal,["external"]=External,
+            ["accepted_domain"]=Domain,["certificate_sha256"]=CertificateSha,
+            ["tenant_id"]=Tenant.ToString("D"),["client_id"]=Client.ToString("D")};
+    }
+    internal string Json()=>JsonSerializer.Serialize(Fields());
+    internal string RequestSha()=>Convert.ToHexString(SHA256.HashData(
+        JsonSerializer.SerializeToUtf8Bytes(Fields(),new JsonSerializerOptions {
+            Encoder=JavaScriptEncoder.UnsafeRelaxedJsonEscaping}))).ToLowerInvariant();
+    internal static SidecarMailboxDeliveryRequest Parse(string raw)
+    {
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        PrimaryMailboxDeliveryClient.Exact(root,"run_id","sender","internal","external","accepted_domain",
+            "certificate_sha256","tenant_id","client_id");
+        string Read(string name)=>PrimaryMailboxDeliveryClient.Read(root,name);
+        var tenant=Guid.ParseExact(Read("tenant_id"),"D");
+        var client=Guid.ParseExact(Read("client_id"),"D");
+        var request=new SidecarMailboxDeliveryRequest(Read("run_id"),Read("sender"),Read("internal"),
+            Read("external"),Read("accepted_domain"),Read("certificate_sha256"),tenant,client);
+        if(!request.Valid() || tenant.ToString("D")!=Read("tenant_id") || client.ToString("D")!=Read("client_id"))
+            throw new InvalidDataException("Invalid saved Sidecar request.");
+        return request;
+    }
+}
+
+internal sealed record SidecarDeliveryRow(string Role,string Submission,string SmtpQueueId,string JournalQueueId,
+    string Transport,string Queue,string Dsn);
+internal sealed record SidecarDeliveryReceipt(string PlanSha,int? Port,string? RuntimeSha,string Source,
+    SidecarDeliveryRow[] Rows,long? StartedUnix=null,string? RequestSha=null);
+
+internal static class SidecarMailboxDeliveryClient
+{
+    internal const string Confirm="SEND_REVIEWED_SIDECAR_MAILBOX_TESTS";
+    private static void Need(bool ok)
+    {
+        if(!ok) throw new InvalidDataException("Unverified Sidecar delivery receipt.");
+    }
+    private static bool Qid(string value)=>value.Length==0 ||
+        Regex.IsMatch(value,@"\A[A-Za-z0-9]{5,80}\z");
+
+    internal static SidecarDeliveryReceipt Parse(string raw,string action,SidecarMailboxDeliveryRequest request,string? expectedSha)
+    {
+        Need(request.Valid() && action is "preview" or "submit" or "trace");
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        string Read(string key)=>PrimaryMailboxDeliveryClient.Read(root,key);
+        if(action=="preview")
+            PrimaryMailboxDeliveryClient.Exact(root,"status","run_id","plan_sha256","port","runtime_sha256",
+                "mail_sent","inbox_verified","automatic_retry","recipient_role_proof");
+        else if(action=="submit")
+            PrimaryMailboxDeliveryClient.Exact(root,"status","run_id","plan_sha256","outcomes","inbox_verified","automatic_retry");
+        else
+            PrimaryMailboxDeliveryClient.Exact(root,"status","run_id","plan_sha256","source","started_unix",
+                "request_sha256","outcomes","inbox_verified","automatic_retry");
+        string plan=Read("plan_sha256");
+        Need(Read("status")== (action=="preview"?"review_ready":action=="submit"?"submission_recorded":"trace_observed") &&
+            Read("run_id")==request.RunId && PrimaryMailboxOfflineClient.IsSha(plan) &&
+            (expectedSha is null || expectedSha==plan) &&
+            root.GetProperty("inbox_verified").ValueKind==JsonValueKind.False &&
+            root.GetProperty("automatic_retry").ValueKind==JsonValueKind.False);
+        if(action=="preview")
+        {
+            int port=root.GetProperty("port").GetInt32();
+            string runtime=Read("runtime_sha256");
+            Need(expectedSha is null && SmtpIngressPort.Supported(port) &&
+                PrimaryMailboxOfflineClient.IsSha(runtime) &&
+                root.GetProperty("mail_sent").ValueKind==JsonValueKind.False &&
+                Read("recipient_role_proof")=="domain_comparison_only");
+            return new(plan,port,runtime,"",[]);
+        }
+        if(action=="submit") Need(PrimaryMailboxOfflineClient.IsSha(expectedSha));
+        string source=action=="trace"?Read("source"):"";
+        long? started=null;
+        string? requestSha=null;
+        if(action=="trace")
+        {
+            started=root.GetProperty("started_unix").GetInt64();
+            requestSha=Read("request_sha256");
+            Need(source is "journal_recent_only" or "journal_unavailable");
+            Need(started.Value>0 && started.Value<=DateTimeOffset.UtcNow.AddMinutes(5).ToUnixTimeSeconds() &&
+                requestSha==request.RequestSha());
+        }
+        var outcomes=root.GetProperty("outcomes");
+        Need(outcomes.ValueKind==JsonValueKind.Object);
+        string[] keys=outcomes.EnumerateObject().Select(p=>p.Name).ToArray();
+        Need(keys.Distinct(StringComparer.Ordinal).Count()==keys.Length &&
+            keys.All(k=>k is "internal" or "external") &&
+            (action=="trace"?keys.Length==2:keys.Contains("internal")));
+        var rows=new List<SidecarDeliveryRow>();
+        foreach(string role in new[]{"internal","external"})
+        {
+            if(!outcomes.TryGetProperty(role,out var row))
+            {
+                Need(action=="submit");
+                rows.Add(new(role,"not_attempted","","","not_attempted","",""));
+                continue;
+            }
+            string sub=PrimaryMailboxDeliveryClient.Read(row,"submission");
+            string smtp=PrimaryMailboxDeliveryClient.Read(row,"smtp_queue_id");
+            Need(Qid(smtp) && (smtp.Length==0 || sub=="local_submission_accepted"));
+            if(action=="submit")
+            {
+                PrimaryMailboxDeliveryClient.Exact(row,"submission","smtp_queue_id");
+                Need(sub is "local_submission_accepted" or "submission_uncertain");
+                rows.Add(new(role,sub,smtp,"","not_observed","",""));
+                continue;
+            }
+            Need(row.ValueKind==JsonValueKind.Object);
+            string[] fields=row.EnumerateObject().Select(p=>p.Name).ToArray();
+            Need(fields.Distinct(StringComparer.Ordinal).Count()==fields.Length &&
+                fields.All(k=>k is "submission" or "smtp_queue_id" or "transport" or "queue_id" or "queue" or "dsn"));
+            string Optional(string name)=>row.TryGetProperty(name,out _)?PrimaryMailboxDeliveryClient.Read(row,name):"";
+            string transport=PrimaryMailboxDeliveryClient.Read(row,"transport"),
+                journal=Optional("queue_id"),queue=Optional("queue"),dsn=Optional("dsn");
+            Need(sub is "not_attempted" or "attempted" or "local_submission_accepted" or "submission_uncertain");
+            Need(transport is "not_attempted" or "correlation_unavailable" or "unknown" or
+                "exchange_smtp_accepted" or "pipe_sent_exchange_unverified" or "deferred" or "bounced");
+            Need(Qid(journal) && (smtp.Length==0 || journal.Length==0 || smtp==journal));
+            Need(queue is "" or "not_observed" or "active" or "deferred" or "incoming" or "hold" or "maildrop" or "other" or "unavailable");
+            Need(dsn.Length==0 || Regex.IsMatch(dsn,@"\A[245]\.[0-9]{1,3}\.[0-9]{1,3}\z"));
+            Need((sub=="not_attempted")== (transport=="not_attempted"));
+            if(transport is "exchange_smtp_accepted" or "pipe_sent_exchange_unverified" or "deferred" or "bounced")
+                Need(journal.Length>0 && dsn.StartsWith(transport=="deferred"?"4.":transport=="bounced"?"5.":"2.",StringComparison.Ordinal));
+            if(journal.Length==0)
+                Need(queue.Length==0 && dsn.Length==0 && transport is "not_attempted" or "correlation_unavailable");
+            if(sub=="not_attempted") Need(smtp.Length==0 && journal.Length==0);
+            rows.Add(new(role,sub,smtp,journal,transport,queue,dsn));
+        }
+        if(rows[1].Submission!="not_attempted") Need(rows[0].Submission=="local_submission_accepted");
+        return new(plan,null,null,source,rows.ToArray(),started,requestSha);
+    }
+
+    internal static (string Payload,List<string> Attempted) ExchangeTracePayload(
+        SidecarMailboxDeliveryRequest request,SidecarDeliveryReceipt local,DateTimeOffset now)
+    {
+        Need(request.Valid() && PrimaryMailboxOfflineClient.IsSha(local.PlanSha) &&
+            local.RequestSha==request.RequestSha() && local.StartedUnix.HasValue &&
+            local.Source is "journal_recent_only" or "journal_unavailable");
+        long started=local.StartedUnix!.Value;
+        Need(started>=now.AddDays(-7).ToUnixTimeSeconds() && started<=now.AddMinutes(5).ToUnixTimeSeconds());
+        Need(local.Rows.Length==2 && local.Rows.Select(x=>x.Role).OrderBy(x=>x,StringComparer.Ordinal)
+            .SequenceEqual(new[]{"external","internal"}));
+        var attempted=new List<string>();
+        foreach(string role in new[]{"internal","external"})
+        {
+            var row=local.Rows.Single(x=>x.Role==role);
+            if(row.Submission is "attempted" or "local_submission_accepted" or "submission_uncertain") attempted.Add(role);
+            else Need(row.Submission=="not_attempted");
+        }
+        Need(attempted.Count>0);
+        return (JsonSerializer.Serialize(new Dictionary<string,object> {
+            ["run_id"]=request.RunId,["accepted_domain"]=request.Domain,["sender"]=request.Sender,
+            ["internal"]=request.Internal,["external"]=request.External,["started_unix"]=started,["attempted"]=attempted
+        }),attempted);
+    }
+
+    internal static bool SelfTest()
+    {
+        string a=new('a',64),b=new('b',64),run=new('1',32);
+        var req=new SidecarMailboxDeliveryRequest(run,"alerts@example.org","test@example.org","test@example.net",
+            "example.org",a,Guid.Parse("11111111-1111-1111-1111-111111111111"),
+            Guid.Parse("22222222-2222-2222-2222-222222222222"));
+        if(SidecarMailboxDeliveryRequest.Parse(req.Json())!=req ||
+            (req with {External=req.Internal}).Valid()) return false;
+        string preview=JsonSerializer.Serialize(new {status="review_ready",run_id=run,plan_sha256=a,port=2525,
+            runtime_sha256=b,mail_sent=false,inbox_verified=false,automatic_retry=false,
+            recipient_role_proof="domain_comparison_only"});
+        string submit=JsonSerializer.Serialize(new {status="submission_recorded",run_id=run,plan_sha256=a,
+            outcomes=new { @internal=new {submission="local_submission_accepted",smtp_queue_id="ABC123"} },
+            inbox_verified=false,automatic_retry=false});
+        string trace=JsonSerializer.Serialize(new {status="trace_observed",run_id=run,plan_sha256=a,
+            source="journal_recent_only",started_unix=DateTimeOffset.UtcNow.AddMinutes(-1).ToUnixTimeSeconds(),
+            request_sha256=req.RequestSha(),outcomes=new {
+                @internal=new {submission="local_submission_accepted",smtp_queue_id="ABC123",queue_id="ABC123",
+                    transport="exchange_smtp_accepted",queue="not_observed",dsn="2.0.0"},
+                external=new {submission="not_attempted",smtp_queue_id="",transport="not_attempted"}},
+            inbox_verified=false,automatic_retry=false});
+        if(Parse(preview,"preview",req,null).Port!=2525 ||
+            Parse(submit,"submit",req,a).Rows[0].SmtpQueueId!="ABC123") return false;
+        var observed=Parse(trace,"trace",req,a);
+        if(observed.Rows[0].JournalQueueId!="ABC123" ||
+            !ExchangeTracePayload(req,observed,DateTimeOffset.UtcNow).Attempted.SequenceEqual(new[]{"internal"})) return false;
+        foreach(string bad in new[]{trace.Replace("\"queue_id\":\"ABC123\"","\"queue_id\":\"XYZ999\""),
+            trace.Replace("2.0.0","4.0.0"),trace.Replace("\"inbox_verified\":false","\"inbox_verified\":true"),
+            trace.Replace("\"automatic_retry\":false","\"automatic_retry\":true"),
+            trace.Replace("\"source\":","\"extra\":true,\"source\":")})
+        {
+            try {Parse(bad,"trace",req,a);return false;} catch(InvalidDataException){}
+        }
+        try {Parse(trace,"trace",req with {CertificateSha=b},a);return false;} catch(InvalidDataException){}
+        try {Parse(submit,"submit",req,b);return false;} catch(InvalidDataException){}
+        string bundle=EmbeddedAssets.BuildSidecarMailboxDeliveryProbe("submit",req.Json(),a,Confirm);
+        return bundle.Contains("probe-sidecar-mailbox-delivery.py",StringComparison.Ordinal) &&
+            bundle.Contains("--confirm="+Confirm,StringComparison.Ordinal);
+    }
+}

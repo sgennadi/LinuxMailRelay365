@@ -547,9 +547,7 @@ internal static class EmbeddedAssets
             (action=="submit" ? !PrimaryMailboxOfflineClient.IsSha(expectedSha) || confirmation!=confirm :
                 expectedSha is not null || confirmation is not null))
             throw new ArgumentException("Invalid Sidecar delivery action or approval.");
-        using var doc=PrimaryMailboxDeliveryClient.Document(request);
-        PrimaryMailboxDeliveryClient.Exact(doc.RootElement,"run_id","sender","internal","external","accepted_domain",
-            "tenant_id","client_id","certificate_sha256");
+        _=SidecarMailboxDeliveryRequest.Parse(request);
         var script=PrimaryMailboxBundle(true);
         foreach(string file in new[]{"check-sidecar-oauth-auth.py","inspect-mail-queue.py","installed-sidecar-audit.py",
             "inspect-sidecar-delivery-route.py","probe-sidecar-mailbox-delivery.py"})
