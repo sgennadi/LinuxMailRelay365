@@ -98,6 +98,151 @@ class SidecarDeliveryTests(unittest.TestCase):
         smtp.auth.assert_called_once()
         smtp.mail.assert_not_called();smtp.data.assert_not_called()
 
+
+    def test_data_acceptance_survives_failed_quit_but_not_failed_data(self):
+        smtp = Mock()
+        smtp.ehlo.return_value = (250, b"OK")
+        smtp.has_extn.return_value = False
+        smtp.mail.return_value = smtp.rcpt.return_value = (250, b"OK")
+        session = Mock()
+        session.__enter__ = Mock(return_value=smtp)
+        session.__exit__ = Mock(side_effect=S.smtplib.SMTPResponseException(421, b"closing"))
+        factory = Mock(return_value=session)
+        check = Mock(return_value=self.plan)
+        smtp.data.return_value = (250, b"2.0.0 Ok: queued as ABC123")
+        self.assertEqual(S.deliver(self.req, "internal", self.plan, check, factory),
+                         ("local_submission_accepted", "ABC123"))
+        smtp.data.return_value = (250, b"accepted")
+        self.assertEqual(S.deliver(self.req, "internal", self.plan, check, factory),
+                         ("local_submission_accepted", None))
+        smtp.data.return_value = (451, b"temporary failure")
+        self.assertEqual(S.deliver(self.req, "internal", self.plan, check, factory),
+                         ("submission_uncertain", None))
+        smtp.data.side_effect = S.smtplib.SMTPServerDisconnected("lost DATA reply")
+        self.assertEqual(S.deliver(self.req, "internal", self.plan, check, factory),
+                         ("submission_uncertain", None))
+
+    def test_real_loopback_starttls_auth_certificate_and_data(self):
+        """Actual TLS socket, private temporary certificate and inert SMTP peer."""
+        import base64
+        import hashlib
+        import os
+        import shutil
+        import socketserver
+        import ssl
+        import subprocess
+        import tempfile
+        import threading
+
+        openssl = shutil.which("openssl")
+        if not openssl:
+            self.skipTest("OpenSSL executable required for the loopback fixture")
+        options = {"hostname": "smtp.example.org", "username": "relay-user"}
+        with tempfile.TemporaryDirectory() as directory:
+            cert, key = Path(directory)/"cert.pem", Path(directory)/"key.pem"
+            subprocess.run([openssl, "req", "-x509", "-newkey", "rsa:2048", "-nodes",
+                            "-days", "1", "-subj", "/CN=smtp.example.org",
+                            "-addext", "subjectAltName=DNS:smtp.example.org",
+                            "-keyout", str(key), "-out", str(cert)],
+                           check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=20)
+            tls_context = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+            tls_context.minimum_version = ssl.TLSVersion.TLSv1_2
+            tls_context.load_cert_chain(cert, key)
+            der = ssl.PEM_cert_to_DER_cert(cert.read_text())
+            fingerprint = hashlib.sha256(der).hexdigest()
+            sessions = []
+
+            class Peer(socketserver.BaseRequestHandler):
+                def handle(self):
+                    conn = self.request
+                    conn.settimeout(5)
+                    reader = conn.makefile("rb")
+                    events = []
+                    sessions.append(events)
+                    encrypted = authenticated = accepted = False
+                    try:
+                        conn.sendall(b"220 fixture ESMTP\r\n")
+                        while True:
+                            line = reader.readline(8192)
+                            if not line:
+                                return
+                            verb, _, arg = line.strip().partition(b" ")
+                            verb = verb.upper()
+                            events.append(verb)
+                            if verb == b"EHLO":
+                                conn.sendall(b"250-fixture\r\n250 AUTH PLAIN LOGIN\r\n" if encrypted
+                                             else b"250-fixture\r\n250 STARTTLS\r\n")
+                            elif verb == b"STARTTLS" and not encrypted:
+                                conn.sendall(b"220 Ready for TLS\r\n")
+                                reader.close()
+                                conn = tls_context.wrap_socket(conn, server_side=True)
+                                reader = conn.makefile("rb")
+                                encrypted = True
+                            elif verb == b"AUTH":
+                                authenticated = encrypted and arg == b"PLAIN " + base64.b64encode(
+                                    b"\0relay-user\0fixture-password")
+                                conn.sendall(b"235 Authenticated\r\n" if authenticated else b"535 Denied\r\n")
+                            elif verb in (b"MAIL", b"RCPT") and authenticated:
+                                conn.sendall(b"250 OK\r\n")
+                            elif verb == b"DATA" and authenticated:
+                                conn.sendall(b"354 End with dot\r\n")
+                                for _ in range(100):
+                                    data = reader.readline(8192)
+                                    if not data:
+                                        return
+                                    if data == b".\r\n":
+                                        accepted = True
+                                        conn.sendall(b"250 2.0.0 Ok: queued as ABC123\r\n")
+                                        break
+                                if not accepted:
+                                    return
+                            elif verb == b"QUIT":
+                                # A failed QUIT must not undo an earlier DATA 250.
+                                conn.sendall(b"421 Closing\r\n" if accepted else b"221 Bye\r\n")
+                                return
+                            else:
+                                conn.sendall(b"503 Refused\r\n")
+                    except OSError:
+                        # Expected for rejected TLS hostnames and client disconnects.
+                        return
+                    finally:
+                        reader.close()
+                        conn.close()
+
+            with socketserver.TCPServer(("127.0.0.1", 0), Peer) as server:
+                port = server.server_address[1]
+                worker = threading.Thread(target=server.serve_forever, daemon=True)
+                worker.start()
+                try:
+                    with patch.dict(os.environ, {"SSL_CERT_FILE": str(cert)}):
+                        evidence = S.tls_probe(port, options)
+                        self.assertEqual(evidence, {"tls_certificate_sha256": fingerprint,
+                                                    "tls_auth_mechanism": "PLAIN"})
+                        plan = dict(self.plan, port=port, **evidence)
+                        self.assertEqual(S.deliver(self.req, "internal", plan, lambda _: plan,
+                                                   tls=options, secret="fixture-password"),
+                                         ("local_submission_accepted", "ABC123"))
+                        wrong = dict(options, hostname="wrong.example.org")
+                        self.assertEqual(S.deliver(self.req, "internal", plan, lambda _: plan,
+                                                   tls=wrong, secret="fixture-password"),
+                                         ("submission_uncertain", None))
+                        stale = dict(plan, tls_certificate_sha256="d"*64)
+                        self.assertEqual(S.deliver(self.req, "internal", stale, lambda _: stale,
+                                                   tls=options, secret="fixture-password"),
+                                         ("submission_uncertain", None))
+                finally:
+                    server.shutdown()
+                    worker.join(timeout=5)
+                self.assertEqual(len(sessions), 4)
+                self.assertEqual(sessions[0], [b"EHLO", b"STARTTLS", b"EHLO", b"QUIT"])
+                self.assertEqual(sessions[1], [b"EHLO", b"STARTTLS", b"EHLO", b"AUTH",
+                                               b"MAIL", b"RCPT", b"DATA", b"QUIT"])
+                for events in sessions[2:]:
+                    self.assertNotIn(b"AUTH", events)
+                    self.assertNotIn(b"MAIL", events)
+                    self.assertNotIn(b"DATA", events)
+
     def test_fixed_loopback_and_no_data_on_security_drift(self):
         smtp = Mock()
         smtp.ehlo.return_value = (250, b"OK")

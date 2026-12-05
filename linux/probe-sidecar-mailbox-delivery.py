@@ -150,6 +150,7 @@ def reviewed(req, sample=exact_route, hello=R.greeting, tls=None, probe=tls_prob
 
 def deliver(req, role, plan, check, smtp_factory=smtplib.SMTP, tls=None, secret=None):
     """The caller records attempted before entering. Never retry uncertainty."""
+    accepted = None
     try:
         with smtp_factory("127.0.0.1", plan["port"], timeout=30) as smtp:
             if tls is None:
@@ -174,9 +175,12 @@ def deliver(req, role, plan, check, smtp_factory=smtplib.SMTP, tls=None, secret=
             code, response = smtp.data(P.message(req, role))
             need(code == 250, "data_acceptance_uncertain")
             match = re.fullmatch(rb"2\.0\.0 Ok: queued as ([A-Za-z0-9]{5,80})", response)
-            return "local_submission_accepted", match.group(1).decode("ascii") if match else None
+            # DATA 250 is authoritative local acceptance. A later QUIT error
+            # must not erase that observation or encourage another submission.
+            accepted = ("local_submission_accepted", match.group(1).decode("ascii") if match else None)
+            return accepted
     except (OSError, ValueError, smtplib.SMTPException):
-        return "submission_uncertain", None
+        return accepted if accepted is not None else ("submission_uncertain", None)
 
 
 def submit(req, expected, confirmation, check=reviewed, send=deliver):
