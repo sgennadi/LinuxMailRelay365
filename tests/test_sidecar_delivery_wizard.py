@@ -36,6 +36,23 @@ class SidecarWizardContracts(unittest.TestCase):
         self.assertIn("trace.Enabled=cloud.Enabled=!busy && valid && traceOnly",ui)
         self.assertIn("Local trace unavailable; prior observations retained.",refresh)
 
+    def test_tls_credentials_are_ephemeral_and_never_in_trace(self):
+        ui=(SRC/"MainForm.SidecarMailboxDelivery.cs").read_text(encoding="utf-8")
+        assets=(SRC/"EmbeddedAssets.cs").read_text(encoding="utf-8")
+        model=(SRC/"SidecarMailboxDeliveryClient.cs").read_text(encoding="utf-8")
+        self.assertIn("smtpPassword.UseSystemPasswordChar=true",ui)
+        self.assertIn("smtpPassword.Clear();Update()",ui)
+        self.assertIn("finally{password=null;}",ui)
+        self.assertIn('Remote("preview",request,tls:tls)',ui)
+        self.assertIn('Remote("submit",request,reviewed.PlanSha,tls,password)',ui)
+        self.assertIn('Remote("trace",request,traceSha)',ui)
+        self.assertIn("approvedTls!=tls",ui)
+        self.assertIn("Host-controlled SSH/sudo input auditing may record it",ui)
+        self.assertIn("Clipboard.SetText(request.Json())",ui)
+        self.assertIn('action=="trace"',assets.split("BuildSidecarMailboxDeliveryProbe(",1)[1].split("BuildPrimaryMailboxEnforcingReview(",1)[0])
+        self.assertIn("SidecarTlsSelection.ValidSecret",assets)
+        self.assertIn("tls_certificate_sha256",model)
+
     def test_receipt_is_sidecar_specific_and_requires_matching_ledger(self):
         model=(SRC/"SidecarMailboxDeliveryClient.cs").read_text(encoding="utf-8")
         for marker in ('"certificate_sha256"', 'requestSha==request.RequestSha()',

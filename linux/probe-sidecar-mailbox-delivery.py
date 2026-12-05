@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Reviewed private Sidecar two-recipient SMTP submission and trace.
 Never uses primary sendmail or a direct Microsoft SMTP connection.
-Mandatory client AUTH, TLS-only ingress and unknown policies are refused.
+Supports exact private plaintext or explicitly selected mandatory STARTTLS/AUTH.
+Unknown policies are refused; no plaintext fallback after a TLS failure.
 """
 import argparse
 import importlib.util
@@ -11,6 +12,8 @@ from pathlib import Path
 import re
 import signal
 import smtplib
+import ssl
+import hashlib
 import sys
 
 HERE = Path(__file__).resolve().parent
@@ -55,30 +58,111 @@ def exact_route(req):
     return R.route_sample(req["sender"], req["tenant_id"], req["client_id"], req["certificate_sha256"])
 
 
-def reviewed(req, sample=exact_route, hello=R.greeting):
+def validate_tls(options, secret=None, submitting=False):
+    need(type(options) is dict and set(options) == {"hostname", "username"} and
+         all(type(v) is str for v in options.values()), "invalid_tls_selection")
+    host, user = options["hostname"], options["username"]
+    need(len(host) <= 253 and P.DNS.fullmatch(host) and not re.fullmatch(r"[0-9.]+", host),
+         "invalid_tls_dns_name")
+    need(1 <= len(user) <= 254 and all(33 <= ord(c) <= 126 for c in user),
+         "invalid_client_username")
+    if submitting:
+        need(type(secret) is str and 1 <= len(secret) <= 256 and
+             all(32 <= ord(c) <= 126 for c in secret), "invalid_ephemeral_password")
+    else:
+        need(secret is None, "unexpected_password")
+    return options
+
+
+def starttls(smtp, options):
+    """Connect address remains loopback; only TLS SNI/hostname uses this name."""
+    code, _ = smtp.ehlo("lmr365-delivery-probe.invalid")
+    need(code == 250 and not smtp.has_extn("auth") and smtp.has_extn("starttls"),
+         "required_starttls_not_advertised")
+    # Construct a context directly to avoid SSLKEYLOGFILE auto-activation.
+    context = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
+    context.load_default_certs(ssl.Purpose.SERVER_AUTH)
+    need(context.check_hostname and context.verify_mode == ssl.CERT_REQUIRED,
+         "tls_verification_required")
+    # smtplib uses _host as the TLS server_hostname. No DNS lookup or TCP
+    # connection to the provided name occurs; the peer remains 127.0.0.1.
+    smtp._host = options["hostname"]
+    smtp.starttls(context=context)
+    peer = smtp.sock.getpeercert(binary_form=True)
+    need(type(peer) is bytes and bool(peer), "tls_peer_certificate_missing")
+    code, _ = smtp.ehlo("lmr365-delivery-probe.invalid")
+    need(code == 250 and smtp.has_extn("auth"), "required_client_auth_not_advertised")
+    methods = set(smtp.esmtp_features.get("auth", "").upper().split())
+    mechanism = "PLAIN" if "PLAIN" in methods else "LOGIN" if "LOGIN" in methods else None
+    need(mechanism is not None, "supported_client_auth_not_advertised")
+    return {"tls_certificate_sha256": hashlib.sha256(peer).hexdigest(),
+            "tls_auth_mechanism": mechanism}
+
+
+def tls_probe(port, options, smtp_factory=smtplib.SMTP):
+    with smtp_factory("127.0.0.1", port, timeout=30) as smtp:
+        return starttls(smtp, options)
+
+
+def authenticate(smtp, mechanism, username, password):
+    # One explicit mechanism, no fallback or retry. Never enable SMTP debug.
+    try:
+        if mechanism == "PLAIN":
+            code, _ = smtp.auth("PLAIN", lambda challenge=None: "\0" + username + "\0" + password,
+                                initial_response_ok=True)
+        elif mechanism == "LOGIN":
+            smtp.user, smtp.password = username, password
+            code, _ = smtp.auth("LOGIN", smtp.auth_login, initial_response_ok=False)
+        else:
+            raise ValueError("unsupported_reviewed_auth_mechanism")
+        need(code == 235, "client_auth_not_accepted")
+    finally:
+        smtp.user = smtp.password = ""
+
+
+def reviewed(req, sample=exact_route, hello=R.greeting, tls=None, probe=tls_probe):
     validate(req)
     state = sample(req)
-    need(state["mode"] == "private_no_client_auth", "client_auth_required_or_unknown")
-    # This first implementation accepts only private loopback plaintext SMTP.
-    # A TLS-advertising listener must use a separately verified TLS workflow.
-    need(hello(state["port"], state["mode"]) == "plaintext_greeting", "tls_requires_separate_review")
+    tls_observation = {}
+    if tls is None:
+        need(state["mode"] == "private_no_client_auth", "client_auth_required_or_unknown")
+        need(hello(state["port"], state["mode"]) == "plaintext_greeting", "tls_requires_separate_review")
+    else:
+        validate_tls(tls)
+        need(state["mode"] == "client_tls_auth_required", "selected_tls_auth_policy_not_observed")
+        tls_observation = probe(state["port"], tls)
+        need(set(tls_observation) == {"tls_certificate_sha256", "tls_auth_mechanism"} and
+             P.SHA.fullmatch(tls_observation["tls_certificate_sha256"]) and
+             tls_observation["tls_auth_mechanism"] in ("PLAIN", "LOGIN"), "invalid_tls_observation")
     need(sample(req) == state, "sidecar_route_changed")
     evidence = {"version": 1, "target": "sidecar", "request_sha256": P.digest(P.canonical(req)),
                 "route": state}
+    if tls is not None:
+        evidence["tls_selection"] = tls
+        evidence["tls_observation"] = tls_observation
     return {"status": "review_ready", "run_id": req["run_id"],
             "plan_sha256": P.digest(P.canonical(evidence)), "port": state["port"],
             "runtime_sha256": state["runtime"], "mail_sent": False,
             "inbox_verified": False, "automatic_retry": False,
-            "recipient_role_proof": "domain_comparison_only"}
+            "recipient_role_proof": "domain_comparison_only", **tls_observation}
 
 
-def deliver(req, role, plan, check, smtp_factory=smtplib.SMTP):
+def deliver(req, role, plan, check, smtp_factory=smtplib.SMTP, tls=None, secret=None):
     """The caller records attempted before entering. Never retry uncertainty."""
     try:
         with smtp_factory("127.0.0.1", plan["port"], timeout=30) as smtp:
-            code, _ = smtp.ehlo("lmr365-delivery-probe.invalid")
-            need(code == 250 and not smtp.has_extn("auth") and not smtp.has_extn("starttls"),
-                 "ingress_security_changed")
+            if tls is None:
+                need(secret is None and "tls_certificate_sha256" not in plan, "unexpected_tls_mode")
+                code, _ = smtp.ehlo("lmr365-delivery-probe.invalid")
+                need(code == 250 and not smtp.has_extn("auth") and not smtp.has_extn("starttls"),
+                     "ingress_security_changed")
+            else:
+                validate_tls(tls, secret, submitting=True)
+                observed = starttls(smtp, tls)
+                need(all(plan.get(k) == v for k, v in observed.items()), "reviewed_tls_peer_changed")
+                need(check(req) == plan, "review_changed_before_client_auth")
+                authenticate(smtp, observed["tls_auth_mechanism"], tls["username"], secret)
             need(check(req) == plan, "review_changed_before_envelope")
             code, _ = smtp.mail(req["sender"])
             need(code == 250, "mail_not_accepted")
@@ -201,9 +285,17 @@ def main(argv=None):
         need(os.geteuid() == 0, "root_required")
         os.umask(0o077)
         R.E.trusted_directory(HERE)
-        raw = sys.stdin.buffer.read(4097)
-        need(0 < len(raw) <= 4096, "request_size")
-        req = validate(json.loads(raw, object_pairs_hook=P.strict_object))
+        raw = sys.stdin.buffer.read(8193)
+        need(0 < len(raw) <= 8192, "request_size")
+        payload = json.loads(raw, object_pairs_hook=P.strict_object)
+        tls = secret = None
+        if type(payload) is dict and set(payload) == {"request", "tls", "secret"}:
+            need(args.action in ("preview", "submit"), "credentials_not_allowed_for_trace")
+            req = validate(payload["request"])
+            tls, secret = payload["tls"], payload["secret"]
+            validate_tls(tls, secret, submitting=args.action == "submit")
+        else:
+            req = validate(payload)
         run = req["run_id"]
         if args.action != "submit":
             need(args.expected_sha is None and args.confirm is None, "unexpected_approval")
@@ -215,7 +307,15 @@ def main(argv=None):
             report = trace(req)
         else:
             fd = R.A.T.lock()
-            report = reviewed(req) if args.action == "preview" else submit(req, args.expected_sha, args.confirm)
+            if tls is None:
+                report = reviewed(req) if args.action == "preview" else submit(req, args.expected_sha, args.confirm)
+            else:
+                def check(request):
+                    return reviewed(request, tls=tls)
+                def send(request, role, plan, verify):
+                    return deliver(request, role, plan, verify, tls=tls, secret=secret)
+                report = check(req) if args.action == "preview" else submit(
+                    req, args.expected_sha, args.confirm, check=check, send=send)
         print(json.dumps(report))
         return 0
     except Exception:

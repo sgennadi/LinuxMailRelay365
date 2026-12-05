@@ -540,7 +540,7 @@ internal static class EmbeddedAssets
     }
 
     internal static string BuildSidecarMailboxDeliveryProbe(string action,string request,string? expectedSha=null,
-        string? confirmation=null)
+        string? confirmation=null,SidecarTlsSelection? tls=null,string? secret=null)
     {
         const string confirm="SEND_REVIEWED_SIDECAR_MAILBOX_TESTS";
         if(action is not ("preview" or "submit" or "trace") || Encoding.UTF8.GetByteCount(request)>4096 ||
@@ -548,7 +548,20 @@ internal static class EmbeddedAssets
                 expectedSha is not null || confirmation is not null))
             throw new ArgumentException("Invalid Sidecar delivery action or approval.");
         _=SidecarMailboxDeliveryRequest.Parse(request);
-        var script=PrimaryMailboxBundle(true);
+        if(tls is null ? secret is not null :
+            !tls.Valid() || action=="trace" || (action=="submit" ? !SidecarTlsSelection.ValidSecret(secret) : secret is not null))
+            throw new ArgumentException("Invalid ephemeral Sidecar SMTP credential or mode.");
+        string payload=request;
+        if(tls is not null)
+        {
+            using var parsed=System.Text.Json.JsonDocument.Parse(request);
+            payload=System.Text.Json.JsonSerializer.Serialize(new {
+                request=parsed.RootElement,tls=new {hostname=tls.Hostname,username=tls.Username},secret});
+        }
+        if(Encoding.UTF8.GetByteCount(payload)>8192)throw new ArgumentException("Sidecar request too large.");
+        // Disable ordinary shell tracing before receiving the secret-bearing
+        // stdin payload. Host-controlled SSH/sudo auditing may still record it.
+        var script=new StringBuilder("set +x\nset +v\n").Append(PrimaryMailboxBundle(true));
         foreach(string file in new[]{"check-sidecar-oauth-auth.py","inspect-mail-queue.py","installed-sidecar-audit.py",
             "inspect-sidecar-delivery-route.py","probe-sidecar-mailbox-delivery.py"})
             script.Append("base64 -d > \"$work/").Append(file).Append("\" <<'LMR365_SIDECAR_DELIVERY_ASSET'\n")
@@ -556,7 +569,7 @@ internal static class EmbeddedAssets
         script.Append("base64 -d <<'LMR365_SIDECAR_DELIVERY_REQUEST' | /usr/bin/python3 -I -B \"$work/probe-sidecar-mailbox-delivery.py\" ")
             .Append(action);
         if(action=="submit") script.Append(" --expected-sha=").Append(expectedSha).Append(" --confirm=").Append(confirm);
-        return script.Append('\n').Append(Encode(request)).Append("\nLMR365_SIDECAR_DELIVERY_REQUEST\n").ToString();
+        return script.Append('\n').Append(Encode(payload)).Append("\nLMR365_SIDECAR_DELIVERY_REQUEST\n").ToString();
     }
 
     internal static string BuildPrimaryMailboxEnforcingReview(string mailbox,Guid tenant,Guid client,string nonce,string confirmation)

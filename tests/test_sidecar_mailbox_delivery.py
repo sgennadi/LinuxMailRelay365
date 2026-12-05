@@ -33,6 +33,71 @@ class SidecarDeliveryTests(unittest.TestCase):
         self.assertEqual(self.plan["port"], 2525)
         self.assertFalse(self.plan["mail_sent"])
 
+    def test_tls_selection_is_exact_and_never_accepts_plaintext(self):
+        options = {"hostname": "smtp.example.org", "username": "relay-user"}
+        state = dict(self.state, mode="client_tls_auth_required")
+        peer = {"tls_certificate_sha256": "c"*64, "tls_auth_mechanism": "PLAIN"}
+        probe = Mock(return_value=peer)
+        reviewed = S.reviewed(self.req, sample=Mock(return_value=state), tls=options, probe=probe)
+        self.assertEqual(reviewed["tls_certificate_sha256"], "c"*64)
+        probe.assert_called_once_with(state["port"], options)
+        changed = S.reviewed(self.req, sample=Mock(return_value=state),
+                             tls=dict(options, username="other"), probe=probe)
+        self.assertNotEqual(changed["plan_sha256"], reviewed["plan_sha256"])
+        for bad in (dict(options, hostname="127.0.0.1"), dict(options, username="bad name")):
+            with self.assertRaises(ValueError):
+                S.validate_tls(bad)
+        with self.assertRaises(ValueError):
+            S.reviewed(self.req, sample=Mock(return_value=self.state), tls=options, probe=probe)
+        with self.assertRaises(ValueError):
+            S.validate_tls(options, "secret")
+        with self.assertRaises(ValueError):
+            S.validate_tls(options, "bad\nsecret", submitting=True)
+
+    def test_tls_context_and_no_auth_before_verified_peer(self):
+        options = {"hostname": "smtp.example.org", "username": "relay-user"}
+        smtp = Mock()
+        smtp.ehlo.return_value = (250, b"OK")
+        smtp.has_extn.side_effect = [False, True, True]
+        smtp.sock.getpeercert.return_value = b"peer"
+        smtp.esmtp_features = {"auth": "PLAIN LOGIN"}
+        evidence = S.starttls(smtp, options)
+        context = smtp.starttls.call_args[1]["context"]
+        self.assertTrue(context.check_hostname)
+        self.assertEqual(context.verify_mode, S.ssl.CERT_REQUIRED)
+        self.assertEqual(context.minimum_version, S.ssl.TLSVersion.TLSv1_2)
+        self.assertIsNone(context.keylog_filename)
+        self.assertEqual(smtp._host, options["hostname"])
+        smtp.auth.assert_not_called()
+        self.assertEqual(evidence["tls_auth_mechanism"], "PLAIN")
+        session = Mock()
+        session.__enter__ = Mock(return_value=smtp)
+        session.__exit__ = Mock(return_value=False)
+        plan = dict(self.plan, **evidence)
+        factory = Mock(return_value=session)
+        check = Mock(return_value=plan)
+        smtp.mail.return_value = smtp.rcpt.return_value = (250, b"OK")
+        smtp.data.return_value = (250, b"2.0.0 Ok: queued as ABC123")
+        smtp.auth.return_value = (235, b"OK")
+        with patch.object(S, "starttls", return_value=evidence):
+            self.assertEqual(S.deliver(self.req, "internal", plan, check, factory,
+                                       tls=options, secret="fixture"), ("local_submission_accepted", "ABC123"))
+        factory.assert_called_once_with("127.0.0.1", plan["port"], timeout=30)
+        smtp.auth.assert_called_once()
+        for rejected in (dict(evidence, tls_certificate_sha256="d"*64), S.ssl.SSLCertVerificationError()):
+            smtp.auth.reset_mock();smtp.mail.reset_mock();smtp.data.reset_mock()
+            with patch.object(S, "starttls", side_effect=[rejected] if isinstance(rejected, Exception) else None,
+                              return_value=rejected):
+                self.assertEqual(S.deliver(self.req, "internal", plan, check, factory,
+                                           tls=options, secret="fixture"), ("submission_uncertain", None))
+            smtp.auth.assert_not_called();smtp.mail.assert_not_called();smtp.data.assert_not_called()
+        smtp.auth.return_value = (535, b"Denied")
+        with patch.object(S, "starttls", return_value=evidence):
+            self.assertEqual(S.deliver(self.req, "internal", plan, check, factory,
+                                       tls=options, secret="fixture"), ("submission_uncertain", None))
+        smtp.auth.assert_called_once()
+        smtp.mail.assert_not_called();smtp.data.assert_not_called()
+
     def test_fixed_loopback_and_no_data_on_security_drift(self):
         smtp = Mock()
         smtp.ehlo.return_value = (250, b"OK")

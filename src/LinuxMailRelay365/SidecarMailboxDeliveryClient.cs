@@ -41,10 +41,21 @@ internal sealed record SidecarMailboxDeliveryRequest(string RunId,string Sender,
     }
 }
 
+internal sealed record SidecarTlsSelection(string Hostname,string Username)
+{
+    internal bool Valid()=>Hostname.Length<=253 &&
+        Regex.IsMatch(Hostname,@"\A[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+\z") &&
+        !Regex.IsMatch(Hostname,@"\A[0-9.]+\z") &&
+        Username.Length is >=1 and <=254 && Username.All(c=>c>=33 && c<=126);
+    internal static bool ValidSecret(string? secret)=>secret is {Length:>=1 and <=256} &&
+        secret.All(c=>c>=32 && c<=126);
+}
+
 internal sealed record SidecarDeliveryRow(string Role,string Submission,string SmtpQueueId,string JournalQueueId,
     string Transport,string Queue,string Dsn);
 internal sealed record SidecarDeliveryReceipt(string PlanSha,int? Port,string? RuntimeSha,string Source,
-    SidecarDeliveryRow[] Rows,long? StartedUnix=null,string? RequestSha=null);
+    SidecarDeliveryRow[] Rows,long? StartedUnix=null,string? RequestSha=null,
+    string? TlsCertificateSha=null,string? TlsAuthMechanism=null);
 
 internal static class SidecarMailboxDeliveryClient
 {
@@ -56,15 +67,20 @@ internal static class SidecarMailboxDeliveryClient
     private static bool Qid(string value)=>value.Length==0 ||
         Regex.IsMatch(value,@"\A[A-Za-z0-9]{5,80}\z");
 
-    internal static SidecarDeliveryReceipt Parse(string raw,string action,SidecarMailboxDeliveryRequest request,string? expectedSha)
+    internal static SidecarDeliveryReceipt Parse(string raw,string action,SidecarMailboxDeliveryRequest request,string? expectedSha,
+        SidecarTlsSelection? tls=null)
     {
         Need(request.Valid() && action is "preview" or "submit" or "trace");
+        Need(tls is null || (action!="trace" && tls.Valid()));
         using var doc=PrimaryMailboxDeliveryClient.Document(raw);
         var root=doc.RootElement;
         string Read(string key)=>PrimaryMailboxDeliveryClient.Read(root,key);
         if(action=="preview")
-            PrimaryMailboxDeliveryClient.Exact(root,"status","run_id","plan_sha256","port","runtime_sha256",
-                "mail_sent","inbox_verified","automatic_retry","recipient_role_proof");
+        {
+            string[] fields=["status","run_id","plan_sha256","port","runtime_sha256",
+                "mail_sent","inbox_verified","automatic_retry","recipient_role_proof"];
+            PrimaryMailboxDeliveryClient.Exact(root,tls is null?fields:[..fields,"tls_certificate_sha256","tls_auth_mechanism"]);
+        }
         else if(action=="submit")
             PrimaryMailboxDeliveryClient.Exact(root,"status","run_id","plan_sha256","outcomes","inbox_verified","automatic_retry");
         else
@@ -84,7 +100,10 @@ internal static class SidecarMailboxDeliveryClient
                 PrimaryMailboxOfflineClient.IsSha(runtime) &&
                 root.GetProperty("mail_sent").ValueKind==JsonValueKind.False &&
                 Read("recipient_role_proof")=="domain_comparison_only");
-            return new(plan,port,runtime,"",[]);
+            string? peer=tls is null?null:Read("tls_certificate_sha256");
+            string? mechanism=tls is null?null:Read("tls_auth_mechanism");
+            Need(tls is null || (PrimaryMailboxOfflineClient.IsSha(peer) && mechanism is "PLAIN" or "LOGIN"));
+            return new(plan,port,runtime,"",[],TlsCertificateSha:peer,TlsAuthMechanism:mechanism);
         }
         if(action=="submit") Need(PrimaryMailboxOfflineClient.IsSha(expectedSha));
         string source=action=="trace"?Read("source"):"";
@@ -207,8 +226,18 @@ internal static class SidecarMailboxDeliveryClient
         }
         try {Parse(trace,"trace",req with {CertificateSha=b},a);return false;} catch(InvalidDataException){}
         try {Parse(submit,"submit",req,b);return false;} catch(InvalidDataException){}
-        string bundle=EmbeddedAssets.BuildSidecarMailboxDeliveryProbe("submit",req.Json(),a,Confirm);
+        var tls=new SidecarTlsSelection("smtp.example.org","relay-user");
+        if(!tls.Valid() || (tls with {Hostname="127.0.0.1"}).Valid() ||
+            SidecarTlsSelection.ValidSecret("bad\nsecret")) return false;
+        string tlsPreview=preview[..^1]+",\"tls_certificate_sha256\":\""+b+"\",\"tls_auth_mechanism\":\"PLAIN\"}";
+        if(Parse(tlsPreview,"preview",req,null,tls).TlsCertificateSha!=b) return false;
+        try {Parse(tlsPreview,"preview",req,null);return false;} catch(InvalidDataException){}
+        try {Parse(preview,"preview",req,null,tls);return false;} catch(InvalidDataException){}
+        try {EmbeddedAssets.BuildSidecarMailboxDeliveryProbe("trace",req.Json(),tls:tls,secret:"fake");return false;}
+        catch(ArgumentException){}
+        string bundle=EmbeddedAssets.BuildSidecarMailboxDeliveryProbe("submit",req.Json(),a,Confirm,tls,"fixture-secret");
         return bundle.Contains("probe-sidecar-mailbox-delivery.py",StringComparison.Ordinal) &&
-            bundle.Contains("--confirm="+Confirm,StringComparison.Ordinal);
+            bundle.Contains("--confirm="+Confirm,StringComparison.Ordinal) &&
+            !bundle.Contains("fixture-secret",StringComparison.Ordinal);
     }
 }

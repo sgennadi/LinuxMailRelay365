@@ -46,8 +46,9 @@ internal sealed partial class MainForm
         var intro=new Label {AutoSize=true,Text="Host: "+endpoint.Username+"@"+endpoint.Host+":"+endpoint.Port+
             Environment.NewLine+"Sender: "+sender+" | Tenant: "+chosen.Tenant+
             Environment.NewLine+"Only the reviewed private Sidecar SMTP listener and its separate queue are used. "+
-            "TLS-advertising or mandatory client-AUTH ingress is refused; use an authenticated client instead."};
-        var fields=new TableLayoutPanel {Dock=DockStyle.Top,AutoSize=true,ColumnCount=2,RowCount=3};
+            "For mandatory TLS/AUTH choose STARTTLS, enter the certificate DNS name and SMTP account. "+
+            "Linux CA and hostname verification are required; no certificate bypass or anonymous fallback."};
+        var fields=new TableLayoutPanel {Dock=DockStyle.Top,AutoSize=true,ColumnCount=2,RowCount=7};
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,38));fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,62));
         TextBox Box(string value,int max)=>new(){Text=value,MaxLength=max,Dock=DockStyle.Fill};
         var internalRecipient=Box("",254);var externalRecipient=Box("",254);var run=Box(Guid.NewGuid().ToString("N"),32);
@@ -59,6 +60,19 @@ internal sealed partial class MainForm
             fields.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             fields.Controls.Add(new Label {Text=labels[i],AutoSize=true,Anchor=AnchorStyles.Left},0,i);
             fields.Controls.Add(inputs[i],1,i);
+        }
+        var useTls=new CheckBox {AutoSize=true,Text="Mandatory STARTTLS + client SMTP AUTH"};
+        var tlsName=Box("",253);var smtpUser=Box("",254);var smtpPassword=Box("",256);
+        smtpPassword.UseSystemPasswordChar=true;
+        fields.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        fields.Controls.Add(useTls,0,3);fields.SetColumnSpan(useTls,2);
+        TextBox[] tlsInputs=[tlsName,smtpUser,smtpPassword];
+        string[] tlsLabels=["TLS certificate DNS name","SMTP client username","SMTP client password (one run only)"];
+        for(int i=0;i<tlsInputs.Length;i++)
+        {
+            fields.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+            fields.Controls.Add(new Label {Text=tlsLabels[i],AutoSize=true,Anchor=AnchorStyles.Left},0,i+4);
+            fields.Controls.Add(tlsInputs[i],1,i+4);
         }
         var controlled=new CheckBox {AutoSize=true,Dock=DockStyle.Top,
             Text="I control or have permission for both recipients; unrelated submissions are blocked."};
@@ -87,6 +101,8 @@ internal sealed partial class MainForm
         bool busy=false,traceOnly=false;
         SidecarMailboxDeliveryRequest? approvedRequest=null,lockedRequest=null;
         SidecarDeliveryReceipt? approval=null;
+        SidecarTlsSelection? approvedTls=null;
+        SidecarTlsSelection? CurrentTls()=>useTls.Checked?new(tlsName.Text.Trim().ToLowerInvariant(),smtpUser.Text.Trim()):null;
         string? traceSha=null;
         bool MatchesIdentity(SidecarMailboxDeliveryRequest request)=>
             request.Sender==sender && request.Domain==domain && request.Tenant==chosen.Tenant &&
@@ -98,21 +114,24 @@ internal sealed partial class MainForm
             return request.Valid() && MatchesIdentity(request);
         }
         void SetStatus(string message,Color color){status.Text=message;status.ForeColor=color;}
-        void ClearReview(){approvedRequest=null;approval=null;}
+        void ClearReview(){approvedRequest=null;approval=null;approvedTls=null;}
         void Update()
         {
             bool valid=TryRequest(out var request);
-            review.Enabled=send.Enabled=!busy && !traceOnly && valid && controlled.Checked;
-            send.Text=approvedRequest==request && approval is not null?"Send two reviewed tests...":"Review + send two tests...";
+            var tls=CurrentTls();
+            review.Enabled=!busy && !traceOnly && valid && controlled.Checked && (tls?.Valid() ?? true);
+            send.Enabled=review.Enabled && (tls is null || SidecarTlsSelection.ValidSecret(smtpPassword.Text));
+            send.Text=approvedRequest==request && approval is not null && approvedTls==tls?"Send two reviewed tests...":"Review + send two tests...";
             trace.Enabled=cloud.Enabled=!busy && valid && traceOnly;
             copy.Enabled=!busy && valid;resume.Enabled=!busy && !traceOnly;
             internalRecipient.ReadOnly=externalRecipient.ReadOnly=busy || traceOnly;
-            controlled.Enabled=autoTrace.Enabled=!busy && !traceOnly;
+            controlled.Enabled=autoTrace.Enabled=useTls.Enabled=!busy && !traceOnly;
+            foreach(var field in tlsInputs)field.Enabled=!busy && !traceOnly && useTls.Checked;
             close.Enabled=!busy;
         }
         void LockTrace(SidecarMailboxDeliveryRequest request,string? plan)
         {
-            traceOnly=true;lockedRequest=request;traceSha=plan;ClearReview();Update();
+            traceOnly=true;lockedRequest=request;traceSha=plan;ClearReview();smtpPassword.Clear();Update();
         }
         void ShowReceipt(SidecarDeliveryReceipt receipt)
         {
@@ -127,25 +146,32 @@ internal sealed partial class MainForm
             details.Text="Run ID: "+run.Text+Environment.NewLine+"Plan SHA-256: "+receipt.PlanSha+
                 Environment.NewLine+(receipt.Port is int port?"Installed port: "+port+Environment.NewLine:"")+
                 (receipt.RuntimeSha is string runtime?"Runtime SHA-256: "+runtime+Environment.NewLine:"")+
+                (receipt.TlsCertificateSha is string peer?"Verified STARTTLS peer SHA-256: "+peer+Environment.NewLine+
+                    "Advertised client AUTH: "+receipt.TlsAuthMechanism+Environment.NewLine:"")+
                 (receipt.Source.Length>0?"Journal: "+receipt.Source+Environment.NewLine:"")+
                 "SMTP acceptance and Exchange trace do not prove inbox arrival. Never automatically resend.";
         }
-        async Task<SidecarDeliveryReceipt> Remote(string action,SidecarMailboxDeliveryRequest request,string? plan=null)
+        async Task<SidecarDeliveryReceipt> Remote(string action,SidecarMailboxDeliveryRequest request,string? plan=null,
+            SidecarTlsSelection? tls=null,string? password=null)
         {
             Guard();
             if(!MatchesIdentity(request) || !TryRequest(out var current) || current!=request)
                 throw new InvalidOperationException("Request changed.");
-            if(action is "preview" or "submit")Fresh();
+            if(action is "preview" or "submit")
+            {
+                Fresh();
+                if(CurrentTls()!=tls)throw new InvalidOperationException("SMTP ingress selection changed.");
+            }
             if(action=="submit" && (!traceOnly || lockedRequest!=request || traceSha!=plan))
                 throw new InvalidOperationException("Exact run lock required before submission.");
             string script=EmbeddedAssets.BuildSidecarMailboxDeliveryProbe(action,request.Json(),
-                action=="submit"?plan:null,action=="submit"?SidecarMailboxDeliveryClient.Confirm:null);
+                action=="submit"?plan:null,action=="submit"?SidecarMailboxDeliveryClient.Confirm:null,tls,password);
             var result=endpoint.Username=="root"
                 ? await SshRemote.ExecuteAsync(endpoint,"bash -s",script,TimeSpan.FromMinutes(9))
                 : await SshRemote.RunRootScriptAsync(endpoint,script,TimeSpan.FromMinutes(9));
             Guard();
             if(result.ExitCode!=0)throw new InvalidOperationException("Sidecar probe refused or observation unavailable.");
-            return SidecarMailboxDeliveryClient.Parse(result.StdOut,action,request,plan);
+            return SidecarMailboxDeliveryClient.Parse(result.StdOut,action,request,plan,tls);
         }
         async Task Execute(string message,Func<Task> work,bool submission=false)
         {
@@ -216,18 +242,22 @@ internal sealed partial class MainForm
         async Task Preview(SidecarMailboxDeliveryRequest request)
         {
             ClearReview();
+            var tls=CurrentTls();
             await Execute("Reviewing the exact installed Sidecar route (no mail)...",async ()=>{
-                var receipt=await Remote("preview",request);
+                var receipt=await Remote("preview",request,tls:tls);
                 Fresh();
-                approvedRequest=request;approval=receipt;ShowReceipt(receipt);
-                SetStatus("Exact private Sidecar route reviewed. Approve the two recipients before sending.",Color.SeaGreen);
+                if(CurrentTls()!=tls)throw new InvalidOperationException("SMTP ingress selection changed.");
+                approvedRequest=request;approval=receipt;approvedTls=tls;ShowReceipt(receipt);
+                SetStatus(tls is null?"Exact private Sidecar route reviewed. Approve recipients before sending.":
+                    "STARTTLS certificate and AUTH capability reviewed. Client credentials have not been tested.",Color.SeaGreen);
             });
         }
         review.Click+=async (_,_)=>{if(review.Enabled && TryRequest(out var request))await Preview(request);};
         send.Click+=async (_,_)=>{
             if(!send.Enabled || !TryRequest(out var request))return;
-            if(approvedRequest!=request || approval is null)await Preview(request);
-            if(!send.Enabled || approvedRequest!=request || approval is not {Port:int port} reviewed ||
+            var tls=CurrentTls();
+            if(approvedRequest!=request || approval is null || approvedTls!=tls)await Preview(request);
+            if(!send.Enabled || approvedRequest!=request || approvedTls!=tls || approval is not {Port:int port} reviewed ||
                 !TryRequest(out var current) || current!=request || !controlled.Checked)return;
             bool includeCloud=autoTrace.Checked;
             if(!ConfirmDestructive("Send two real Sidecar delivery tests",
@@ -236,14 +266,23 @@ internal sealed partial class MainForm
                 Environment.NewLine+"External: "+request.External+Environment.NewLine+"Run ID: "+request.RunId+
                 Environment.NewLine+"The reserved run cannot be submitted twice. Copy the trace request before sending. "+
                 "No primary Postfix, TLS downgrade or client AUTH bypass is allowed. "+
-                "Domain comparison is not tenant membership proof.",
+                "Domain comparison is not tenant membership proof."+
+                (tls is null?"":Environment.NewLine+"STARTTLS DNS name: "+tls.Hostname+
+                    Environment.NewLine+"SMTP username: "+tls.Username+
+                    Environment.NewLine+"Verified peer SHA-256: "+reviewed.TlsCertificateSha+
+                    Environment.NewLine+"The password is passed through protected SSH stdin, not saved by the manager. "+
+                    "Host-controlled SSH/sudo input auditing may record it; use a dedicated test credential."),
                 SidecarMailboxDeliveryClient.Confirm,dialog))return;
             if(!send.Enabled || !TryRequest(out current) || current!=request || approvedRequest!=request ||
-                approval!=reviewed || !controlled.Checked || autoTrace.Checked!=includeCloud)return;
+                approval!=reviewed || approvedTls!=tls || CurrentTls()!=tls || !controlled.Checked || autoTrace.Checked!=includeCloud)return;
+            string? password=tls is null?null:smtpPassword.Text;
+            if(tls is not null && !SidecarTlsSelection.ValidSecret(password))return;
             LockTrace(request,reviewed.PlanSha);
             WriteLine("Sidecar delivery probe approved. Retain Run ID: "+request.RunId);
             await Execute("Submitting through the exact reviewed Sidecar listener...",async ()=>{
-                var receipt=await Remote("submit",request,reviewed.PlanSha);
+                SidecarDeliveryReceipt receipt;
+                try{receipt=await Remote("submit",request,reviewed.PlanSha,tls,password);}
+                finally{password=null;}
                 ShowReceipt(receipt);
                 SetStatus("Submission observations recorded. Inbox delivery unverified.",SystemColors.ControlText);
                 if(includeCloud)await Refresh(request,true);
@@ -277,7 +316,11 @@ internal sealed partial class MainForm
         };
         foreach(var field in inputs)field.TextChanged+=(_,_)=>{ClearReview();results.Rows.Clear();Update();};
         controlled.CheckedChanged+=(_,_)=>{ClearReview();Update();};
-        dialog.FormClosing+=(_,e)=>{if(busy)e.Cancel=true;};
+        useTls.CheckedChanged+=(_,_)=>{ClearReview();if(!useTls.Checked)smtpPassword.Clear();Update();};
+        tlsName.TextChanged+=(_,_)=>{ClearReview();Update();};
+        smtpUser.TextChanged+=(_,_)=>{ClearReview();Update();};
+        smtpPassword.TextChanged+=(_,_)=>Update();
+        dialog.FormClosing+=(_,e)=>{if(busy)e.Cancel=true;else smtpPassword.Clear();};
         void Wrap()=>intro.MaximumSize=status.MaximumSize=controlled.MaximumSize=autoTrace.MaximumSize=
             new Size(Math.Max(200,dialog.ClientSize.Width-36),0);
         dialog.ClientSizeChanged+=(_,_)=>Wrap();Wrap();
