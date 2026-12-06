@@ -62,11 +62,12 @@ internal sealed partial class MainForm
             fields.Controls.Add(inputs[i],1,i);
         }
         var useTls=new CheckBox {AutoSize=true,Enabled=false,Text="Mandatory STARTTLS + client SMTP AUTH (detected)"};
-        var tlsName=Box("",253);var smtpUser=Box("",254);var smtpPassword=Box("",256);
+        ComboBox HintBox(int max)=>new(){Dock=DockStyle.Fill,DropDownStyle=ComboBoxStyle.DropDown,MaxLength=max};
+        var tlsName=HintBox(253);var smtpUser=HintBox(254);var smtpPassword=Box("",256);
         smtpPassword.UseSystemPasswordChar=true;
         fields.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         fields.Controls.Add(useTls,0,3);fields.SetColumnSpan(useTls,2);
-        TextBox[] tlsInputs=[tlsName,smtpUser,smtpPassword];
+        Control[] tlsInputs=[tlsName,smtpUser,smtpPassword];
         string[] tlsLabels=["TLS certificate DNS name","SMTP client username","SMTP client password (one run only)"];
         for(int i=0;i<tlsInputs.Length;i++)
         {
@@ -247,12 +248,13 @@ internal sealed partial class MainForm
         {
             if(busy || traceOnly)return;
             ingress=null;ClearReview();smtpPassword.Clear();useTls.Checked=false;
+            tlsName.Items.Clear();smtpUser.Items.Clear();tlsName.Text=smtpUser.Text="";
             results.Rows.Clear();details.Clear();
             await Execute("Detecting installed Sidecar ingress (no mail or client AUTH)...",async ()=>{
                 Fresh();
                 string nonce=Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
                 string script=EmbeddedAssets.BuildSidecarDeliveryRouteReview(sender,chosen.Tenant,chosen.Client,
-                    chosen.Certificate.Sha256,nonce);
+                    chosen.Certificate.Sha256,nonce,clientHints:true);
                 var result=endpoint.Username=="root"
                     ? await SshRemote.ExecuteAsync(endpoint,"bash -s",script,TimeSpan.FromMinutes(3))
                     : await SshRemote.RunRootScriptAsync(endpoint,script,TimeSpan.FromMinutes(3));
@@ -260,13 +262,20 @@ internal sealed partial class MainForm
                 if(result.ExitCode!=0)throw new InvalidDataException("Installed ingress not verified.");
                 var observed=SidecarIngressObservation.Parse(result.StdOut,nonce,chosen.Certificate.Sha256);
                 ingress=observed;useTls.Checked=observed.RequiresTls;
+                tlsName.Items.AddRange(observed.DnsNames.Cast<object>().ToArray());
+                smtpUser.Items.AddRange(observed.AccountNames.Cast<object>().ToArray());
+                if(observed.DnsNames.Length==1)tlsName.SelectedIndex=0;
+                if(observed.AccountNames.Length==1)smtpUser.SelectedIndex=0;
                 details.Text="Detected TCP port: "+observed.Port+Environment.NewLine+
                     "Ingress policy: "+observed.Mode+Environment.NewLine+"EHLO: "+observed.Greeting+
                     Environment.NewLine+"Route observation SHA-256: "+observed.RouteSha+Environment.NewLine+
-                    "No mail sent, no client AUTH tested, no changes applied. A fresh exact review is still required.";
+                    "Configured DNS SAN hints: "+observed.DnsNames.Length+
+                    " | Managed account file candidates: "+observed.AccountNames.Length+
+                    Environment.NewLine+"Hints are not proof of live certificate trust or client AUTH. No hashes are exported."+
+                    Environment.NewLine+"No mail sent, no client AUTH tested, no changes applied. A fresh exact review is still required.";
                 SetStatus(!observed.Supported?"Observed TLS without mandatory client AUTH is not supported by this probe.":
                     observed.RequiresTls?"Mandatory STARTTLS/AUTH detected on TCP "+observed.Port+
-                        ". Enter certificate DNS name and SMTP account.":"Private unauthenticated ingress detected on TCP "+
+                        ". Select detected DNS/account or enter manually; review verifies TLS.":"Private unauthenticated ingress detected on TCP "+
                         observed.Port+". Enter two authorized recipients.",
                     observed.Supported?Color.SeaGreen:Color.DarkOrange);
             });

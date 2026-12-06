@@ -53,6 +53,57 @@ class SidecarRouteTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             S.policy(vals.__getitem__, master.replace("sidecar-transport.py", "other.py"), "", 2525)
 
+    def test_dns_san_candidates_are_bounded_concrete_and_deduplicated(self):
+        header = b"X509v3 Subject Alternative Name:\n    "
+        self.assertEqual(S.dns_candidates(header + b"DNS:SMTP.example.org, DNS:*.example.org, DNS:smtp.example.org"),
+                         ["smtp.example.org"])
+        for raw in (b"CN=smtp.example.org", header + b"DNS:127.0.0.1",
+                    header + b"URI:https://x,DNS:other.example.org", header + b"DNS:a..example.org",
+                    header + b"DNS:*.example.org"):
+            self.assertEqual(S.dns_candidates(raw), [])
+        many = ", ".join("DNS:n%d.example.org" % i for i in range(33)).encode("ascii")
+        self.assertEqual(S.dns_candidates(header + many), [])
+
+    def test_optional_hints_only_export_candidate_names(self):
+        state = {"port": 2526, "mode": "client_tls_auth_required", "runtime": "x"}
+        args = ("a@example.org", "tenant", "client", "a"*64, "b"*64)
+        sample, hello = Mock(return_value=state), Mock(return_value="starttls_offered")
+        hints = Mock(return_value=(["smtp.example.org"], ["app-one"]))
+        receipt = S.observe(*args, sample=sample, hello=hello, include_hints=True, hints=hints)
+        self.assertEqual(receipt["tls_dns_names"], ["smtp.example.org"])
+        self.assertEqual(receipt["smtp_account_names"], ["app-one"])
+        self.assertFalse(receipt["mail_sent"])
+        self.assertFalse(receipt["client_auth_tested"])
+        self.assertEqual(hints.call_count, 2)
+        self.assertNotIn("smtp_account_names", S.observe(*args, sample=sample, hello=hello, hints=hints))
+        hints.side_effect = [(["smtp.example.org"], ["app-one"]), (["smtp.example.org"], ["app-two"])]
+        receipt = S.observe(*args, sample=sample, hello=hello, include_hints=True, hints=hints)
+        self.assertEqual(receipt["tls_dns_names"], [])
+        self.assertEqual(receipt["smtp_account_names"], [])
+
+    def test_fixed_managed_file_inventory_never_exports_hash(self):
+        state = {"mode": "client_tls_auth_required"}
+        password_hash = "{SHA512-CRYPT}$6$abcdefgh$" + "a"*86
+        raw = ("relay-user:" + password_hash + "\n").encode("ascii")
+        def read(path, *args, **kwargs):
+            if path.name == "fullchain.pem":
+                return b"-----BEGIN CERTIFICATE-----\nfixture"
+            if path.name == "dovecot.conf":
+                return b"args = /etc/linuxmailrelay365/smtp-auth/passwd\n"
+            if path.name == "passwd":
+                return raw
+            raise AssertionError("Unexpected path")
+        pf = Mock()
+        pf.run.return_value = str(S.AUTH / "fullchain.pem")
+        with patch.object(S.E, "trusted_directory"), patch.object(S.E, "secure_read", side_effect=read), \
+                patch.object(S.P, "Postfix", return_value=pf), patch.object(S.P, "trusted_invocation", return_value="/usr/bin/openssl"), \
+                patch.object(S.grp, "getgrnam", return_value=Mock(gr_gid=42)), \
+                patch.object(S.subprocess, "run", return_value=Mock(returncode=0, stdout=b"X509v3 Subject Alternative Name:\n DNS:smtp.example.org")):
+            observed = S.client_hints(state)
+        self.assertEqual(observed, (["smtp.example.org"], ["relay-user"]))
+        self.assertNotIn(password_hash, repr(observed))
+        self.assertEqual(S.client_hints({"mode": "private_no_client_auth"}), ([], []))
+
     def test_only_ehlo_no_auth_or_data_and_drift_refused(self):
         smtp = Mock()
         smtp.ehlo.return_value = (250, b"OK")

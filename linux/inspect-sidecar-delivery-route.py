@@ -2,6 +2,7 @@
 """Read-only installed Sidecar delivery-route observation. No SMTP envelope or DATA."""
 import argparse
 import importlib.util
+import grp
 import json
 import os
 from pathlib import Path
@@ -28,6 +29,7 @@ A, E = S.A, S.E
 CONF = Path(Q.SIDECAR_CONFIG)
 QUEUE = Path(Q.SIDECAR_QUEUE)
 UNIT = "linuxmailrelay365-sidecar.service"
+AUTH = Path("/etc/linuxmailrelay365/smtp-auth")
 PIPE = ("m365xoauth2 unix - n n - 2 pipe flags=q user=m365mailer "
         "argv=/usr/bin/python3 /usr/local/libexec/linuxmailrelay365-sidecar-transport.py "
         "--config /etc/linuxmailrelay365/sidecar-identity/app.json --recipient ${recipient}")
@@ -168,27 +170,99 @@ def greeting(port, mode):
         return "starttls_offered" if tls else "plaintext_greeting"
 
 
-def observe(mailbox, tenant, client, certificate_sha, nonce, sample=route_sample, hello=greeting):
+def dns_candidates(raw):
+    """Only concrete DNS SAN hints; no CN, IP or wildcard substitution."""
+    need(type(raw) is bytes and len(raw) <= 16384, "invalid_san_output")
+    lines = raw.decode("ascii").splitlines()
+    if not lines or lines[0].strip() not in (
+            "X509v3 Subject Alternative Name:", "X509v3 Subject Alternative Name: critical"):
+        return []
+    names = set()
+    for field in ",".join(line.strip() for line in lines[1:]).split(","):
+        field = field.strip()
+        # Ambiguous or unsupported SAN types cannot introduce DNS suggestions.
+        if not field.startswith("DNS:"):
+            return []
+        name = field[4:].lower()
+        if name.startswith("*."):
+            continue
+        if (len(name) <= 253 and
+                re.fullmatch(r"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)+", name) and
+                not re.fullmatch(r"[0-9.]+", name)):
+            names.add(name)
+        else:
+            return []
+    return sorted(names) if len(names) <= 32 else []
+
+
+def client_hints(state):
+    """Fixed managed files only. Hints are not proof of live AUTH or TLS."""
+    names, users = [], []
+    if state["mode"] != "client_tls_auth_required":
+        return names, users
+    try:
+        E.trusted_directory(AUTH)
+        pf = P.Postfix()
+        read = lambda key: pf.run(pf.postconf, "-c", str(CONF), "-h", "-x", key)
+        if read("smtpd_tls_cert_file") == str(AUTH / "fullchain.pem"):
+            cert = E.secure_read(AUTH / "fullchain.pem", 1048576, gid=0, modes=(0o644,))
+            if cert.startswith(b"-----BEGIN CERTIFICATE-----") and b"PRIVATE KEY" not in cert:
+                done = subprocess.run([P.trusted_invocation("/usr/bin/openssl"), "x509",
+                                       "-noout", "-ext", "subjectAltName"],
+                                      input=cert, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                                      timeout=10, check=False, env=dict(A.ENV))
+                if done.returncode == 0:
+                    names = dns_candidates(done.stdout)
+    except Exception:
+        names = []
+    try:
+        E.trusted_directory(AUTH)
+        # Parse the fixed managed store locally. Only usernames leave Linux.
+        manager = load("sidecar_account_hint_parser", "manage-sidecar-smtp-accounts.py")
+        conf = E.secure_read(AUTH / "dovecot.conf", 32768, gid=0, modes=(0o644,))
+        lines = [line.strip() for line in conf.decode("ascii").splitlines()]
+        refs = [line for line in lines if line in (
+            "args = /etc/linuxmailrelay365/smtp-auth/passwd",
+            "passwd_file_path = /etc/linuxmailrelay365/smtp-auth/passwd")]
+        if len(refs) == 1:
+            users = sorted(manager.load_accounts(E.secure_read(
+                AUTH / "passwd", 32768, gid=grp.getgrnam("dovecot").gr_gid, modes=(0o640,))).keys(),
+                key=str.lower)
+    except Exception:
+        users = []
+    return names, users
+
+
+def observe(mailbox, tenant, client, certificate_sha, nonce, sample=route_sample, hello=greeting,
+            include_hints=False, hints=client_hints):
     need(A.R.SHA.fullmatch(nonce) is not None, "invalid_nonce")
     before = sample(mailbox, tenant, client, certificate_sha)
     advertised = hello(before["port"], before["mode"])
+    candidates = hints(before) if include_hints else None
     need(sample(mailbox, tenant, client, certificate_sha) == before, "sidecar_route_changed")
-    return {"status": "sidecar_route_observed", "nonce": nonce, "certificate_sha256": certificate_sha,
+    receipt = {"status": "sidecar_route_observed", "nonce": nonce, "certificate_sha256": certificate_sha,
             "port": before["port"], "queue": str(QUEUE), "ingress": before["mode"],
             "greeting": advertised, "route_sha256": A.digest(before), "mail_sent": False,
             "client_auth_tested": False, "changes_applied": False}
+    if include_hints:
+        if hints(before) != candidates:
+            candidates = ([], [])
+        receipt.update(tls_dns_names=candidates[0], smtp_account_names=candidates[1])
+    return receipt
 
 
 def main():
     parser = argparse.ArgumentParser()
     for name in ("mailbox", "tenant-id", "client-id", "certificate-sha", "nonce"):
         parser.add_argument("--" + name, required=True)
+    parser.add_argument("--client-hints", action="store_true")
     args = parser.parse_args()
     try:
         need(os.geteuid() == 0, "root_required")
         fd = A.T.lock()
         try:
-            receipt = observe(args.mailbox, args.tenant_id, args.client_id, args.certificate_sha, args.nonce)
+            receipt = observe(args.mailbox, args.tenant_id, args.client_id, args.certificate_sha, args.nonce,
+                              include_hints=args.client_hints)
         finally:
             os.close(fd)
         print(json.dumps(receipt))

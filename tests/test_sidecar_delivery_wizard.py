@@ -70,6 +70,20 @@ class SidecarWizardContracts(unittest.TestCase):
         self.assertIn("SidecarIngressObservation.SelfTest()",model)
         self.assertIn('root.GetProperty("client_auth_tested").ValueKind!=JsonValueKind.False',model)
 
+    def test_detected_candidates_are_hints_and_single_choice_only(self):
+        ui=(SRC/"MainForm.SidecarMailboxDelivery.cs").read_text(encoding="utf-8")
+        model=(SRC/"SidecarMailboxDeliveryClient.cs").read_text(encoding="utf-8")
+        assets=(SRC/"EmbeddedAssets.cs").read_text(encoding="utf-8")
+        self.assertIn("clientHints:true",ui)
+        self.assertIn("if(observed.DnsNames.Length==1)tlsName.SelectedIndex=0",ui)
+        self.assertIn("if(observed.AccountNames.Length==1)smtpUser.SelectedIndex=0",ui)
+        self.assertIn("ComboBoxStyle.DropDown",ui)
+        self.assertIn("smtpPassword.Clear()",ui)
+        self.assertIn('ReadHints("tls_dns_names",32',model)
+        self.assertIn('ReadHints("smtp_account_names",64',model)
+        self.assertIn('--client-hints',assets)
+        self.assertIn("LinuxMailRelay365.linux.smtp-account-manager.py",assets)
+
     def test_receipt_is_sidecar_specific_and_requires_matching_ledger(self):
         model=(SRC/"SidecarMailboxDeliveryClient.cs").read_text(encoding="utf-8")
         for marker in ('"certificate_sha256"', 'requestSha==request.RequestSha()',

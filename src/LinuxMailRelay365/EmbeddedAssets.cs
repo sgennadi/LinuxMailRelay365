@@ -522,7 +522,7 @@ internal static class EmbeddedAssets
     }
 
     internal static string BuildSidecarDeliveryRouteReview(string mailbox, Guid tenant, Guid client,
-        string certificateSha, string nonce)
+        string certificateSha, string nonce, bool clientHints=false)
     {
         if (!PrimaryMailboxOfflineClient.IsSha(certificateSha))
             throw new ArgumentException("Exact Sidecar certificate required.");
@@ -535,8 +535,12 @@ internal static class EmbeddedAssets
                      "installed-sidecar-audit.py", "inspect-sidecar-delivery-route.py"})
             script.Append("base64 -d > \"$work/").Append(file).Append("\" <<'LMR365_SIDECAR_ROUTE_ASSET'\n")
                 .Append(Encode(Text("LinuxMailRelay365.linux." + file))).Append("\nLMR365_SIDECAR_ROUTE_ASSET\n");
+        if(clientHints)
+            script.Append("base64 -d > \"$work/manage-sidecar-smtp-accounts.py\" <<'LMR365_SIDECAR_HINT_ASSET'\n")
+                .Append(Encode(Text("LinuxMailRelay365.linux.smtp-account-manager.py"))).Append("\nLMR365_SIDECAR_HINT_ASSET\n");
         return script.Append("/usr/bin/python3 -I -B \"$work/inspect-sidecar-delivery-route.py\" ")
-            .Append(args).Append(" --certificate-sha=").Append(certificateSha).Append('\n').ToString();
+            .Append(args).Append(" --certificate-sha=").Append(certificateSha)
+            .Append(clientHints?" --client-hints":"").Append('\n').ToString();
     }
 
     internal static string BuildSidecarMailboxDeliveryProbe(string action,string request,string? expectedSha=null,
