@@ -53,6 +53,23 @@ class SidecarWizardContracts(unittest.TestCase):
         self.assertIn("SidecarTlsSelection.ValidSecret",assets)
         self.assertIn("tls_certificate_sha256",model)
 
+    def test_auto_detection_is_read_only_and_never_authorizes_send(self):
+        ui=(SRC/"MainForm.SidecarMailboxDelivery.cs").read_text(encoding="utf-8")
+        model=(SRC/"SidecarMailboxDeliveryClient.cs").read_text(encoding="utf-8")
+        detect=ui.split("async Task DetectIngress()",1)[1].split("async Task Preview",1)[0]
+        self.assertIn("dialog.Shown+=async (_,_)=>await DetectIngress()",ui)
+        self.assertIn("BuildSidecarDeliveryRouteReview",detect)
+        self.assertIn("SidecarIngressObservation.Parse",detect)
+        self.assertIn("useTls.Checked=observed.RequiresTls",detect)
+        self.assertIn("smtpPassword.Clear()",detect)
+        self.assertNotIn('Remote("submit"',detect)
+        self.assertIn("ingress is {Supported:true}",ui)
+        self.assertIn("useTls.Enabled=false",ui)
+        self.assertIn("observed.Port!=receipt.Port",ui)
+        self.assertIn('Read("queue")!="/var/spool/linuxmailrelay365-sidecar"',model)
+        self.assertIn("SidecarIngressObservation.SelfTest()",model)
+        self.assertIn('root.GetProperty("client_auth_tested").ValueKind!=JsonValueKind.False',model)
+
     def test_receipt_is_sidecar_specific_and_requires_matching_ledger(self):
         model=(SRC/"SidecarMailboxDeliveryClient.cs").read_text(encoding="utf-8")
         for marker in ('"certificate_sha256"', 'requestSha==request.RequestSha()',

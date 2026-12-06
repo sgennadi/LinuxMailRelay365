@@ -41,6 +41,64 @@ internal sealed record SidecarMailboxDeliveryRequest(string RunId,string Sender,
     }
 }
 
+// Observation only; never authorizes a submission or replaces the exact preview.
+internal sealed record SidecarIngressObservation(int Port,string Mode,string Greeting,string RouteSha)
+{
+    internal bool RequiresTls=>Mode=="client_tls_auth_required";
+    internal bool Supported=>RequiresTls ? Greeting=="starttls_offered" :
+        Mode=="private_no_client_auth" && Greeting=="plaintext_greeting";
+
+    internal static SidecarIngressObservation Parse(string raw,string nonce,string certificateSha)
+    {
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        PrimaryMailboxDeliveryClient.Exact(root,"status","nonce","certificate_sha256","port","queue",
+            "ingress","greeting","route_sha256","mail_sent","client_auth_tested","changes_applied");
+        string Read(string name)=>PrimaryMailboxDeliveryClient.Read(root,name);
+        string mode=Read("ingress"),greeting=Read("greeting"),route=Read("route_sha256");
+        int port=root.GetProperty("port").GetInt32();
+        if(!PrimaryMailboxOfflineClient.IsSha(nonce) || !PrimaryMailboxOfflineClient.IsSha(certificateSha) ||
+            Read("status")!="sidecar_route_observed" || Read("nonce")!=nonce ||
+            Read("certificate_sha256")!=certificateSha || Read("queue")!="/var/spool/linuxmailrelay365-sidecar" ||
+            !SmtpIngressPort.Supported(port) || !PrimaryMailboxOfflineClient.IsSha(route) ||
+            mode is not ("private_no_client_auth" or "client_tls_auth_required") ||
+            greeting is not ("plaintext_greeting" or "starttls_offered") ||
+            (mode=="client_tls_auth_required" && greeting!="starttls_offered") ||
+            root.GetProperty("mail_sent").ValueKind!=JsonValueKind.False ||
+            root.GetProperty("client_auth_tested").ValueKind!=JsonValueKind.False ||
+            root.GetProperty("changes_applied").ValueKind!=JsonValueKind.False)
+            throw new InvalidDataException("Unverified Sidecar ingress observation.");
+        return new(port,mode,greeting,route);
+    }
+
+    internal static bool SelfTest()
+    {
+        string nonce=new('a',64),cert=new('b',64),route=new('c',64);
+        string raw=JsonSerializer.Serialize(new {status="sidecar_route_observed",nonce,
+            certificate_sha256=cert,port=2526,queue="/var/spool/linuxmailrelay365-sidecar",
+            ingress="private_no_client_auth",greeting="plaintext_greeting",route_sha256=route,
+            mail_sent=false,client_auth_tested=false,changes_applied=false});
+        var plain=Parse(raw,nonce,cert);
+        if(!plain.Supported || plain.RequiresTls || plain.Port!=2526) return false;
+        string offered=raw.Replace("plaintext_greeting","starttls_offered",StringComparison.Ordinal);
+        if(Parse(offered,nonce,cert).Supported) return false;
+        string secured=offered.Replace("private_no_client_auth","client_tls_auth_required",StringComparison.Ordinal);
+        var tls=Parse(secured,nonce,cert);
+        if(!tls.Supported || !tls.RequiresTls) return false;
+        foreach(string bad in new[]{raw.Replace(nonce,new string('d',64)),raw.Replace(cert,new string('e',64)),
+            raw.Replace("/var/spool/linuxmailrelay365-sidecar","/var/spool/postfix"),
+            raw.Replace("2526","587"),raw.Replace("private_no_client_auth","client_tls_auth_required"),
+            raw.Replace("private_no_client_auth","unknown"),
+            raw.Replace("\"mail_sent\":false","\"mail_sent\":true"),
+            raw.Replace("\"client_auth_tested\":false","\"client_auth_tested\":true"),
+            raw.Replace("\"changes_applied\":false","\"changes_applied\":true")})
+        {
+            try{Parse(bad,nonce,cert);return false;}catch(InvalidDataException){}
+        }
+        return true;
+    }
+}
+
 internal sealed record SidecarTlsSelection(string Hostname,string Username)
 {
     internal bool Valid()=>Hostname.Length<=253 &&
@@ -193,6 +251,7 @@ internal static class SidecarMailboxDeliveryClient
 
     internal static bool SelfTest()
     {
+        if(!SidecarIngressObservation.SelfTest()) return false;
         string a=new('a',64),b=new('b',64),run=new('1',32);
         var req=new SidecarMailboxDeliveryRequest(run,"alerts@example.org","test@example.org","test@example.net",
             "example.org",a,Guid.Parse("11111111-1111-1111-1111-111111111111"),

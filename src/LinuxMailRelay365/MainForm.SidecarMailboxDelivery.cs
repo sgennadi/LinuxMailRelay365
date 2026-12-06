@@ -46,7 +46,7 @@ internal sealed partial class MainForm
         var intro=new Label {AutoSize=true,Text="Host: "+endpoint.Username+"@"+endpoint.Host+":"+endpoint.Port+
             Environment.NewLine+"Sender: "+sender+" | Tenant: "+chosen.Tenant+
             Environment.NewLine+"Only the reviewed private Sidecar SMTP listener and its separate queue are used. "+
-            "For mandatory TLS/AUTH choose STARTTLS, enter the certificate DNS name and SMTP account. "+
+            "The installed port and mandatory TLS/AUTH policy are detected automatically. Enter the certificate DNS name and SMTP account only when required. "+
             "Linux CA and hostname verification are required; no certificate bypass or anonymous fallback."};
         var fields=new TableLayoutPanel {Dock=DockStyle.Top,AutoSize=true,ColumnCount=2,RowCount=7};
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,38));fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,62));
@@ -61,7 +61,7 @@ internal sealed partial class MainForm
             fields.Controls.Add(new Label {Text=labels[i],AutoSize=true,Anchor=AnchorStyles.Left},0,i);
             fields.Controls.Add(inputs[i],1,i);
         }
-        var useTls=new CheckBox {AutoSize=true,Text="Mandatory STARTTLS + client SMTP AUTH"};
+        var useTls=new CheckBox {AutoSize=true,Enabled=false,Text="Mandatory STARTTLS + client SMTP AUTH (detected)"};
         var tlsName=Box("",253);var smtpUser=Box("",254);var smtpPassword=Box("",256);
         smtpPassword.UseSystemPasswordChar=true;
         fields.RowStyles.Add(new RowStyle(SizeType.AutoSize));
@@ -78,7 +78,7 @@ internal sealed partial class MainForm
             Text="I control or have permission for both recipients; unrelated submissions are blocked."};
         var autoTrace=new CheckBox {AutoSize=true,Dock=DockStyle.Top,Checked=true,
             Text="After a confirmed submission, read Sidecar queue/journal and Exchange Message Trace (sign-in may be required)."};
-        var status=new Label {AutoSize=true,Text="Enter two authorized recipients. The installed port is detected during review."};
+        var status=new Label {AutoSize=true,Text="Detecting installed Sidecar ingress..."};
         var results=new DataGridView {Dock=DockStyle.Top,Height=160,ReadOnly=true,AllowUserToAddRows=false,
             AllowUserToDeleteRows=false,RowHeadersVisible=false,AutoSizeColumnsMode=DataGridViewAutoSizeColumnsMode.Fill};
         foreach(string name in new[]{"Role","Submission","SMTP queue ID","Journal queue ID","Transport","Queue","DSN","Exchange trace"})
@@ -89,6 +89,7 @@ internal sealed partial class MainForm
         resultPanel.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
         resultPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));resultPanel.RowStyles.Add(new RowStyle(SizeType.Percent,100));
         resultPanel.Controls.Add(results,0,0);resultPanel.Controls.Add(details,0,1);
+        var detect=new Button {Text="Detect installed ingress",AutoSize=true};
         var review=new Button {Text="Review route (no mail)",AutoSize=true};
         var send=new Button {Text="Review + send two tests...",AutoSize=true};
         var trace=new Button {Text="Refresh trace (no send)",AutoSize=true};
@@ -97,11 +98,12 @@ internal sealed partial class MainForm
         var resume=new Button {Text="Resume trace from clipboard",AutoSize=true};
         var close=new Button {Text="Close",AutoSize=true,DialogResult=DialogResult.Cancel};
         var buttons=new FlowLayoutPanel {Dock=DockStyle.Fill,AutoSize=true,WrapContents=true};
-        buttons.Controls.AddRange([review,send,trace,cloud,copy,resume,close]);
+        buttons.Controls.AddRange([detect,review,send,trace,cloud,copy,resume,close]);
         bool busy=false,traceOnly=false;
         SidecarMailboxDeliveryRequest? approvedRequest=null,lockedRequest=null;
         SidecarDeliveryReceipt? approval=null;
         SidecarTlsSelection? approvedTls=null;
+        SidecarIngressObservation? ingress=null;
         SidecarTlsSelection? CurrentTls()=>useTls.Checked?new(tlsName.Text.Trim().ToLowerInvariant(),smtpUser.Text.Trim()):null;
         string? traceSha=null;
         bool MatchesIdentity(SidecarMailboxDeliveryRequest request)=>
@@ -119,14 +121,16 @@ internal sealed partial class MainForm
         {
             bool valid=TryRequest(out var request);
             var tls=CurrentTls();
-            review.Enabled=!busy && !traceOnly && valid && controlled.Checked && (tls?.Valid() ?? true);
+            detect.Enabled=!busy && !traceOnly;
+            review.Enabled=!busy && !traceOnly && ingress is {Supported:true} && valid && controlled.Checked && (tls?.Valid() ?? true);
             send.Enabled=review.Enabled && (tls is null || SidecarTlsSelection.ValidSecret(smtpPassword.Text));
             send.Text=approvedRequest==request && approval is not null && approvedTls==tls?"Send two reviewed tests...":"Review + send two tests...";
             trace.Enabled=cloud.Enabled=!busy && valid && traceOnly;
             copy.Enabled=!busy && valid;resume.Enabled=!busy && !traceOnly;
             internalRecipient.ReadOnly=externalRecipient.ReadOnly=busy || traceOnly;
-            controlled.Enabled=autoTrace.Enabled=useTls.Enabled=!busy && !traceOnly;
-            foreach(var field in tlsInputs)field.Enabled=!busy && !traceOnly && useTls.Checked;
+            controlled.Enabled=autoTrace.Enabled=!busy && !traceOnly;
+            useTls.Enabled=false;
+            foreach(var field in tlsInputs)field.Enabled=!busy && !traceOnly && ingress is {RequiresTls:true};
             close.Enabled=!busy;
         }
         void LockTrace(SidecarMailboxDeliveryRequest request,string? plan)
@@ -239,6 +243,34 @@ internal sealed partial class MainForm
                 SetStatus("Exchange trace unavailable; local observations retained. Do not resend.",Color.DarkOrange);
             }
         }
+        async Task DetectIngress()
+        {
+            if(busy || traceOnly)return;
+            ingress=null;ClearReview();smtpPassword.Clear();useTls.Checked=false;
+            results.Rows.Clear();details.Clear();
+            await Execute("Detecting installed Sidecar ingress (no mail or client AUTH)...",async ()=>{
+                Fresh();
+                string nonce=Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+                string script=EmbeddedAssets.BuildSidecarDeliveryRouteReview(sender,chosen.Tenant,chosen.Client,
+                    chosen.Certificate.Sha256,nonce);
+                var result=endpoint.Username=="root"
+                    ? await SshRemote.ExecuteAsync(endpoint,"bash -s",script,TimeSpan.FromMinutes(3))
+                    : await SshRemote.RunRootScriptAsync(endpoint,script,TimeSpan.FromMinutes(3));
+                Fresh();
+                if(result.ExitCode!=0)throw new InvalidDataException("Installed ingress not verified.");
+                var observed=SidecarIngressObservation.Parse(result.StdOut,nonce,chosen.Certificate.Sha256);
+                ingress=observed;useTls.Checked=observed.RequiresTls;
+                details.Text="Detected TCP port: "+observed.Port+Environment.NewLine+
+                    "Ingress policy: "+observed.Mode+Environment.NewLine+"EHLO: "+observed.Greeting+
+                    Environment.NewLine+"Route observation SHA-256: "+observed.RouteSha+Environment.NewLine+
+                    "No mail sent, no client AUTH tested, no changes applied. A fresh exact review is still required.";
+                SetStatus(!observed.Supported?"Observed TLS without mandatory client AUTH is not supported by this probe.":
+                    observed.RequiresTls?"Mandatory STARTTLS/AUTH detected on TCP "+observed.Port+
+                        ". Enter certificate DNS name and SMTP account.":"Private unauthenticated ingress detected on TCP "+
+                        observed.Port+". Enter two authorized recipients.",
+                    observed.Supported?Color.SeaGreen:Color.DarkOrange);
+            });
+        }
         async Task Preview(SidecarMailboxDeliveryRequest request)
         {
             ClearReview();
@@ -246,12 +278,19 @@ internal sealed partial class MainForm
             await Execute("Reviewing the exact installed Sidecar route (no mail)...",async ()=>{
                 var receipt=await Remote("preview",request,tls:tls);
                 Fresh();
-                if(CurrentTls()!=tls)throw new InvalidOperationException("SMTP ingress selection changed.");
+                if(CurrentTls()!=tls || ingress is not {Supported:true} observed ||
+                    observed.Port!=receipt.Port || observed.RequiresTls!=(tls is not null))
+                {
+                    ingress=null;useTls.Checked=false;smtpPassword.Clear();
+                    throw new InvalidOperationException("Installed ingress changed. Detect again.");
+                }
                 approvedRequest=request;approval=receipt;approvedTls=tls;ShowReceipt(receipt);
                 SetStatus(tls is null?"Exact private Sidecar route reviewed. Approve recipients before sending.":
                     "STARTTLS certificate and AUTH capability reviewed. Client credentials have not been tested.",Color.SeaGreen);
             });
         }
+        detect.Click+=async (_,_)=>await DetectIngress();
+        dialog.Shown+=async (_,_)=>await DetectIngress();
         review.Click+=async (_,_)=>{if(review.Enabled && TryRequest(out var request))await Preview(request);};
         send.Click+=async (_,_)=>{
             if(!send.Enabled || !TryRequest(out var request))return;
