@@ -247,7 +247,8 @@ def observe(mailbox, tenant, client, certificate_sha, nonce, sample=route_sample
     if include_hints:
         if hints(before) != candidates:
             candidates = ([], [])
-        receipt.update(tls_dns_names=candidates[0], smtp_account_names=candidates[1])
+        receipt.update(tls_dns_names=candidates[0], smtp_account_names=candidates[1],
+                       runtime_sha256=before["runtime"])
     return receipt
 
 

@@ -101,6 +101,22 @@ class SidecarWizardContracts(unittest.TestCase):
         self.assertIn("SidecarClientAuthResult.SelfTest()",model)
         self.assertIn('BuildSidecarProbeScript("client-auth",payload,null,SidecarClientAuthRequest.Confirm)',assets)
 
+    def test_combined_checks_require_exact_runtime_and_no_mail(self):
+        ui=(SRC/"MainForm.SidecarMailboxDelivery.cs").read_text(encoding="utf-8")
+        model=(SRC/"SidecarMailboxDeliveryClient.cs").read_text(encoding="utf-8")
+        combined=ui.split("async Task RunNoMailChecks()",1)[1].split("allChecks.Click+=",1)[0]
+        self.assertLess(combined.index("ConfirmDestructive("),combined.index("await TestClientAuth()"))
+        self.assertLess(combined.index("await TestClientAuth()"),combined.index("BuildSidecarOAuthAuthOnly"))
+        self.assertIn("!clientAuthPassed",combined)
+        self.assertIn("!=observed.RuntimeSha",combined)
+        self.assertIn("observed.SameRoute",combined)
+        self.assertNotIn('Remote("submit"',combined)
+        self.assertNotIn("LockTrace(",combined)
+        self.assertIn("Independent delivery review remains required.",combined)
+        self.assertIn("RuntimeSha==other.RuntimeSha",model)
+        self.assertIn("smtpPassword.TextChanged+=(_,_)=>{clientAuthPassed=false",ui)
+        self.assertIn("Delivery: Exchange reported; inbox unverified",ui)
+
     def test_receipt_is_sidecar_specific_and_requires_matching_ledger(self):
         model=(SRC/"SidecarMailboxDeliveryClient.cs").read_text(encoding="utf-8")
         for marker in ('"certificate_sha256"', 'requestSha==request.RequestSha()',

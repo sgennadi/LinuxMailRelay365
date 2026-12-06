@@ -43,7 +43,7 @@ internal sealed record SidecarMailboxDeliveryRequest(string RunId,string Sender,
 
 // Observation only; never authorizes a submission or replaces the exact preview.
 internal sealed record SidecarIngressObservation(int Port,string Mode,string Greeting,string RouteSha,
-    string[] DnsNames,string[] AccountNames)
+    string[] DnsNames,string[] AccountNames,string RuntimeSha)
 {
     internal bool RequiresTls=>Mode=="client_tls_auth_required";
     internal bool Supported=>RequiresTls ? Greeting=="starttls_offered" :
@@ -55,14 +55,14 @@ internal sealed record SidecarIngressObservation(int Port,string Mode,string Gre
         var root=doc.RootElement;
         PrimaryMailboxDeliveryClient.Exact(root,"status","nonce","certificate_sha256","port","queue",
             "ingress","greeting","route_sha256","mail_sent","client_auth_tested","changes_applied",
-            "tls_dns_names","smtp_account_names");
+            "tls_dns_names","smtp_account_names","runtime_sha256");
         string Read(string name)=>PrimaryMailboxDeliveryClient.Read(root,name);
-        string mode=Read("ingress"),greeting=Read("greeting"),route=Read("route_sha256");
+        string mode=Read("ingress"),greeting=Read("greeting"),route=Read("route_sha256"),runtime=Read("runtime_sha256");
         int port=root.GetProperty("port").GetInt32();
         if(!PrimaryMailboxOfflineClient.IsSha(nonce) || !PrimaryMailboxOfflineClient.IsSha(certificateSha) ||
             Read("status")!="sidecar_route_observed" || Read("nonce")!=nonce ||
             Read("certificate_sha256")!=certificateSha || Read("queue")!="/var/spool/linuxmailrelay365-sidecar" ||
-            !SmtpIngressPort.Supported(port) || !PrimaryMailboxOfflineClient.IsSha(route) ||
+            !SmtpIngressPort.Supported(port) || !PrimaryMailboxOfflineClient.IsSha(route) || !PrimaryMailboxOfflineClient.IsSha(runtime) ||
             mode is not ("private_no_client_auth" or "client_tls_auth_required") ||
             greeting is not ("plaintext_greeting" or "starttls_offered") ||
             (mode=="client_tls_auth_required" && greeting!="starttls_offered") ||
@@ -90,19 +90,24 @@ internal sealed record SidecarIngressObservation(int Port,string Mode,string Gre
             Regex.IsMatch(x,@"\A[A-Za-z0-9][A-Za-z0-9._@-]{2,63}\z"));
         if(mode!="client_tls_auth_required" && (dns.Length!=0 || accounts.Length!=0))
             throw new InvalidDataException("Unexpected Sidecar input hints.");
-        return new(port,mode,greeting,route,dns,accounts);
+        return new(port,mode,greeting,route,dns,accounts,runtime);
     }
+
+    internal bool SameRoute(SidecarIngressObservation other)=>Port==other.Port && Mode==other.Mode &&
+        Greeting==other.Greeting && RouteSha==other.RouteSha && RuntimeSha==other.RuntimeSha;
 
     internal static bool SelfTest()
     {
-        string nonce=new('a',64),cert=new('b',64),route=new('c',64);
+        string nonce=new('a',64),cert=new('b',64),route=new('c',64),runtime=new('f',64);
         string raw=JsonSerializer.Serialize(new {status="sidecar_route_observed",nonce,
             certificate_sha256=cert,port=2526,queue="/var/spool/linuxmailrelay365-sidecar",
             ingress="private_no_client_auth",greeting="plaintext_greeting",route_sha256=route,
             mail_sent=false,client_auth_tested=false,changes_applied=false,
-            tls_dns_names=Array.Empty<string>(),smtp_account_names=Array.Empty<string>()});
+            tls_dns_names=Array.Empty<string>(),smtp_account_names=Array.Empty<string>(),runtime_sha256=runtime});
         var plain=Parse(raw,nonce,cert);
-        if(!plain.Supported || plain.RequiresTls || plain.Port!=2526) return false;
+        if(!plain.Supported || plain.RequiresTls || plain.Port!=2526 || plain.RuntimeSha!=runtime ||
+            !plain.SameRoute(plain with {AccountNames=["new-user"]}) || plain.SameRoute(plain with {RuntimeSha=route}) ||
+            plain.SameRoute(plain with {RouteSha=runtime}) || plain.SameRoute(plain with {Port=2527})) return false;
         string offered=raw.Replace("plaintext_greeting","starttls_offered",StringComparison.Ordinal);
         if(Parse(offered,nonce,cert).Supported) return false;
         string secured=offered.Replace("private_no_client_auth","client_tls_auth_required",StringComparison.Ordinal);
@@ -113,7 +118,7 @@ internal sealed record SidecarIngressObservation(int Port,string Mode,string Gre
         var hints=Parse(hinted,nonce,cert);
         if(!hints.DnsNames.SequenceEqual(new[]{"smtp.example.org"}) ||
             !hints.AccountNames.SequenceEqual(new[]{"relay-user"})) return false;
-        foreach(string bad in new[]{hinted.Replace("smtp.example.org","*.example.org"),
+        foreach(string bad in new[]{raw.Replace(runtime,"bad"),hinted.Replace("smtp.example.org","*.example.org"),
             hinted.Replace("relay-user","relay-user:secret"),
             hinted.Replace("\"relay-user\"","\"relay-user\",\"RELAY-USER\""),
             hinted.Replace("client_tls_auth_required","private_no_client_auth"),raw.Replace(nonce,new string('d',64)),raw.Replace(cert,new string('e',64)),

@@ -72,6 +72,7 @@ class SidecarRouteTests(unittest.TestCase):
         receipt = S.observe(*args, sample=sample, hello=hello, include_hints=True, hints=hints)
         self.assertEqual(receipt["tls_dns_names"], ["smtp.example.org"])
         self.assertEqual(receipt["smtp_account_names"], ["app-one"])
+        self.assertEqual(receipt["runtime_sha256"], state["runtime"])
         self.assertFalse(receipt["mail_sent"])
         self.assertFalse(receipt["client_auth_tested"])
         self.assertEqual(hints.call_count, 2)
