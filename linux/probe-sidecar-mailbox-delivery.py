@@ -33,6 +33,7 @@ P = D.P
 # instance is private to this CLI; no caller-supplied filesystem path.
 P.ROOT = Path("/var/lib/linuxmailrelay365-sidecar-probes")
 CONFIRM = "SEND_REVIEWED_SIDECAR_MAILBOX_TESTS"
+AUTH_CONFIRM = "CHECK_SIDECAR_CLIENT_AUTH_WITHOUT_MAIL"
 FIELDS = {"run_id", "sender", "internal", "external", "accepted_domain",
           "tenant_id", "client_id", "certificate_sha256"}
 SCOPE = "postfix-lmr365"
@@ -119,6 +120,81 @@ def authenticate(smtp, mechanism, username, password):
         need(code == 235, "client_auth_not_accepted")
     finally:
         smtp.user = smtp.password = ""
+
+
+def validate_client_auth_request(req):
+    fields = {"sender", "tenant_id", "client_id", "certificate_sha256", "nonce", "route_sha256", "port"}
+    need(type(req) is dict and set(req) == fields and type(req["port"]) is int and
+         all(type(req[k]) is str for k in fields - {"port"}), "invalid_client_auth_request")
+    R.A.R.parse(R.A.R.encode({"mailbox": req["sender"], "nonce": req["nonce"]}))
+    R.A.exact_guid(req["tenant_id"])
+    R.A.exact_guid(req["client_id"])
+    need(all(P.SHA.fullmatch(req[k]) for k in ("certificate_sha256", "nonce", "route_sha256")),
+         "invalid_client_auth_binding")
+    R.port_value(str(req["port"]).encode("ascii"))
+
+
+def client_auth_check(req, tls, secret, confirmation, sample=exact_route, smtp_factory=smtplib.SMTP):
+    """One explicit local AUTH attempt, no envelope, DATA, ledger or retry."""
+    validate_client_auth_request(req)
+    validate_tls(tls, secret, submitting=True)
+    need(confirmation == AUTH_CONFIRM, "explicit_client_auth_approval_required")
+    attempted = False
+    observed = {}
+    outcome = None
+    stage = "connection"
+    def report(status, code=0):
+        return {"status": status, "nonce": req["nonce"], "route_sha256": req["route_sha256"],
+                "port": req["port"], "smtp_code": code, "client_auth_attempted": attempted,
+                "tls_certificate_sha256": observed.get("tls_certificate_sha256", ""),
+                "tls_auth_mechanism": observed.get("tls_auth_mechanism", ""),
+                "mail_sent": False, "changes_applied": False, "automatic_retry": False}
+    try:
+        before = sample(req)
+    except Exception:
+        return report("route_unverified")
+    if (before["port"] != req["port"] or before["mode"] != "client_tls_auth_required" or
+            R.A.digest(before) != req["route_sha256"]):
+        return report("route_changed")
+    def unchanged():
+        try:
+            return sample(req) == before
+        except Exception:
+            return False
+    try:
+        with smtp_factory("127.0.0.1", req["port"], timeout=30) as smtp:
+            stage = "tls"
+            observed = starttls(smtp, tls)
+            if not unchanged():
+                outcome = report("route_changed")
+                return outcome
+            stage = "auth"
+            attempted = True
+            code = 0
+            try:
+                authenticate(smtp, observed["tls_auth_mechanism"], tls["username"], secret)
+                status, code = "client_auth_accepted", 235
+            except smtplib.SMTPAuthenticationError as ex:
+                # Never emit the server's free-form response (may contain secrets).
+                code = ex.smtp_code if type(ex.smtp_code) is int and 400 <= ex.smtp_code <= 599 else 0
+                status = ("client_auth_temporary_failure" if 400 <= code < 500 else
+                          "client_auth_rejected" if code >= 500 else "client_auth_uncertain")
+            except (OSError, ValueError, smtplib.SMTPException):
+                status = "client_auth_uncertain"
+            if not unchanged():
+                outcome = report("route_changed")
+            else:
+                outcome = report(status, code)
+            return outcome
+    except (OSError, ValueError, smtplib.SMTPException) as ex:
+        # A QUIT failure does not erase an already verified AUTH observation.
+        if outcome is not None:
+            return outcome
+        if stage == "auth":
+            return report("client_auth_uncertain")
+        if isinstance(ex, ssl.SSLCertVerificationError):
+            return report("tls_certificate_untrusted")
+        return report("tls_or_protocol_unavailable" if stage == "tls" else "connection_unavailable")
 
 
 def reviewed(req, sample=exact_route, hello=R.greeting, tls=None, probe=tls_probe):
@@ -279,7 +355,7 @@ def trace(req, journal=D.journal_rows, queue_reader=queue_rows, ledger_reader=le
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
-    parser.add_argument("action", choices=("preview", "submit", "trace"))
+    parser.add_argument("action", choices=("preview", "submit", "trace", "client-auth"))
     parser.add_argument("--expected-sha")
     parser.add_argument("--confirm")
     args = parser.parse_args(argv)
@@ -292,6 +368,14 @@ def main(argv=None):
         raw = sys.stdin.buffer.read(8193)
         need(0 < len(raw) <= 8192, "request_size")
         payload = json.loads(raw, object_pairs_hook=P.strict_object)
+        if args.action == "client-auth":
+            need(args.expected_sha is None and type(payload) is dict and
+                 set(payload) == {"request", "tls", "secret"}, "invalid_client_auth_payload")
+            signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(ValueError("probe_timeout")))
+            signal.alarm(480)
+            fd = R.A.T.lock()
+            print(json.dumps(client_auth_check(payload["request"], payload["tls"], payload["secret"], args.confirm)))
+            return 0
         tls = secret = None
         if type(payload) is dict and set(payload) == {"request", "tls", "secret"}:
             need(args.action in ("preview", "submit"), "credentials_not_allowed_for_trace")

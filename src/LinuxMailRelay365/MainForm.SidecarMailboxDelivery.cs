@@ -47,7 +47,8 @@ internal sealed partial class MainForm
             Environment.NewLine+"Sender: "+sender+" | Tenant: "+chosen.Tenant+
             Environment.NewLine+"Only the reviewed private Sidecar SMTP listener and its separate queue are used. "+
             "The installed port and mandatory TLS/AUTH policy are detected automatically. Enter the certificate DNS name and SMTP account only when required. "+
-            "Linux CA and hostname verification are required; no certificate bypass or anonymous fallback."};
+            "Linux CA and hostname verification are required; no certificate bypass or anonymous fallback. "+
+            "Test client AUTH performs one login without mail. Host-controlled SSH/sudo input auditing may record it."};
         var fields=new TableLayoutPanel {Dock=DockStyle.Top,AutoSize=true,ColumnCount=2,RowCount=7};
         fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,38));fields.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,62));
         TextBox Box(string value,int max)=>new(){Text=value,MaxLength=max,Dock=DockStyle.Fill};
@@ -91,6 +92,7 @@ internal sealed partial class MainForm
         resultPanel.RowStyles.Add(new RowStyle(SizeType.AutoSize));resultPanel.RowStyles.Add(new RowStyle(SizeType.Percent,100));
         resultPanel.Controls.Add(results,0,0);resultPanel.Controls.Add(details,0,1);
         var detect=new Button {Text="Detect installed ingress",AutoSize=true};
+        var clientAuth=new Button {Text="Test client AUTH (no mail)",AutoSize=true};
         var review=new Button {Text="Review route (no mail)",AutoSize=true};
         var send=new Button {Text="Review + send two tests...",AutoSize=true};
         var trace=new Button {Text="Refresh trace (no send)",AutoSize=true};
@@ -99,7 +101,7 @@ internal sealed partial class MainForm
         var resume=new Button {Text="Resume trace from clipboard",AutoSize=true};
         var close=new Button {Text="Close",AutoSize=true,DialogResult=DialogResult.Cancel};
         var buttons=new FlowLayoutPanel {Dock=DockStyle.Fill,AutoSize=true,WrapContents=true};
-        buttons.Controls.AddRange([detect,review,send,trace,cloud,copy,resume,close]);
+        buttons.Controls.AddRange([detect,clientAuth,review,send,trace,cloud,copy,resume,close]);
         bool busy=false,traceOnly=false;
         SidecarMailboxDeliveryRequest? approvedRequest=null,lockedRequest=null;
         SidecarDeliveryReceipt? approval=null;
@@ -123,6 +125,8 @@ internal sealed partial class MainForm
             bool valid=TryRequest(out var request);
             var tls=CurrentTls();
             detect.Enabled=!busy && !traceOnly;
+            clientAuth.Enabled=detect.Enabled && ingress is {Supported:true,RequiresTls:true} &&
+                tls?.Valid()==true && SidecarTlsSelection.ValidSecret(smtpPassword.Text);
             review.Enabled=!busy && !traceOnly && ingress is {Supported:true} && valid && controlled.Checked && (tls?.Valid() ?? true);
             send.Enabled=review.Enabled && (tls is null || SidecarTlsSelection.ValidSecret(smtpPassword.Text));
             send.Text=approvedRequest==request && approval is not null && approvedTls==tls?"Send two reviewed tests...":"Review + send two tests...";
@@ -298,6 +302,46 @@ internal sealed partial class MainForm
                     "STARTTLS certificate and AUTH capability reviewed. Client credentials have not been tested.",Color.SeaGreen);
             });
         }
+        async Task TestClientAuth()
+        {
+            if(!clientAuth.Enabled || ingress is not {Supported:true,RequiresTls:true} observed ||
+                CurrentTls() is not { } tls || !tls.Valid())return;
+            string? password=smtpPassword.Text;
+            if(!SidecarTlsSelection.ValidSecret(password))return;
+            ClearReview();
+            await Execute("Testing one Sidecar client SMTP AUTH without sending mail...",async ()=>{
+                try
+                {
+                    Fresh();
+                    string nonce=Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+                    var request=new SidecarClientAuthRequest(sender,chosen.Tenant,chosen.Client,chosen.Certificate.Sha256,
+                        nonce,observed.RouteSha,observed.Port);
+                    string script=EmbeddedAssets.BuildSidecarClientAuthCheck(request,tls,password!);
+                    var result=endpoint.Username=="root"
+                        ? await SshRemote.ExecuteAsync(endpoint,"bash -s",script,TimeSpan.FromMinutes(9))
+                        : await SshRemote.RunRootScriptAsync(endpoint,script,TimeSpan.FromMinutes(9));
+                    Fresh();
+                    if(result.ExitCode!=0 || CurrentTls()!=tls || ingress!=observed)
+                        throw new InvalidDataException("Unverified client AUTH result.");
+                    var receipt=SidecarClientAuthResult.Parse(result.StdOut,request);
+                    if(!receipt.Accepted)smtpPassword.Clear();
+                    if(receipt.Status is "route_changed" or "route_unverified")
+                    {
+                        ingress=null;useTls.Checked=false;
+                    }
+                    SetStatus(receipt.Guidance(),receipt.Accepted?Color.SeaGreen:Color.DarkOrange);
+                    details.AppendText(Environment.NewLine+"Client AUTH only: "+receipt.Guidance()+
+                        Environment.NewLine+"No envelope, DATA, queue entry or automatic retry.");
+                }
+                catch
+                {
+                    smtpPassword.Clear();
+                    throw;
+                }
+                finally{password=null;}
+            });
+        }
+        clientAuth.Click+=async (_,_)=>await TestClientAuth();
         detect.Click+=async (_,_)=>await DetectIngress();
         dialog.Shown+=async (_,_)=>await DetectIngress();
         review.Click+=async (_,_)=>{if(review.Enabled && TryRequest(out var request))await Preview(request);};

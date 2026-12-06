@@ -543,6 +543,18 @@ internal static class EmbeddedAssets
             .Append(clientHints?" --client-hints":"").Append('\n').ToString();
     }
 
+    internal static string BuildSidecarClientAuthCheck(SidecarClientAuthRequest request,SidecarTlsSelection tls,string secret)
+    {
+        if(!request.Valid() || !tls.Valid() || !SidecarTlsSelection.ValidSecret(secret))
+            throw new ArgumentException("Invalid Sidecar client AUTH request.");
+        string payload=System.Text.Json.JsonSerializer.Serialize(new {
+            request=new {sender=request.Sender,tenant_id=request.Tenant.ToString("D"),
+                client_id=request.Client.ToString("D"),certificate_sha256=request.CertificateSha,
+                nonce=request.Nonce,route_sha256=request.RouteSha,port=request.Port},
+            tls=new {hostname=tls.Hostname,username=tls.Username},secret});
+        return BuildSidecarProbeScript("client-auth",payload,null,SidecarClientAuthRequest.Confirm);
+    }
+
     internal static string BuildSidecarMailboxDeliveryProbe(string action,string request,string? expectedSha=null,
         string? confirmation=null,SidecarTlsSelection? tls=null,string? secret=null)
     {
@@ -562,6 +574,11 @@ internal static class EmbeddedAssets
             payload=System.Text.Json.JsonSerializer.Serialize(new {
                 request=parsed.RootElement,tls=new {hostname=tls.Hostname,username=tls.Username},secret});
         }
+        return BuildSidecarProbeScript(action,payload,expectedSha,action=="submit"?confirm:null);
+    }
+
+    private static string BuildSidecarProbeScript(string action,string payload,string? expectedSha,string? confirmation)
+    {
         if(Encoding.UTF8.GetByteCount(payload)>8192)throw new ArgumentException("Sidecar request too large.");
         // Disable ordinary shell tracing before receiving the secret-bearing
         // stdin payload. Host-controlled SSH/sudo auditing may still record it.
@@ -572,7 +589,8 @@ internal static class EmbeddedAssets
                 .Append(Encode(Text("LinuxMailRelay365.linux."+file))).Append("\nLMR365_SIDECAR_DELIVERY_ASSET\n");
         script.Append("base64 -d <<'LMR365_SIDECAR_DELIVERY_REQUEST' | /usr/bin/python3 -I -B \"$work/probe-sidecar-mailbox-delivery.py\" ")
             .Append(action);
-        if(action=="submit") script.Append(" --expected-sha=").Append(expectedSha).Append(" --confirm=").Append(confirm);
+        if(action=="submit") script.Append(" --expected-sha=").Append(expectedSha);
+        if(confirmation is not null) script.Append(" --confirm=").Append(confirmation);
         return script.Append('\n').Append(Encode(payload)).Append("\nLMR365_SIDECAR_DELIVERY_REQUEST\n").ToString();
     }
 

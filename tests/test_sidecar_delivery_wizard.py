@@ -84,6 +84,23 @@ class SidecarWizardContracts(unittest.TestCase):
         self.assertIn('--client-hints',assets)
         self.assertIn("LinuxMailRelay365.linux.smtp-account-manager.py",assets)
 
+    def test_client_auth_check_is_independent_of_recipients_and_delivery(self):
+        ui=(SRC/"MainForm.SidecarMailboxDelivery.cs").read_text(encoding="utf-8")
+        model=(SRC/"SidecarMailboxDeliveryClient.cs").read_text(encoding="utf-8")
+        assets=(SRC/"EmbeddedAssets.cs").read_text(encoding="utf-8")
+        auth=ui.split("async Task TestClientAuth()",1)[1].split("clientAuth.Click+=",1)[0]
+        self.assertIn("BuildSidecarClientAuthCheck",auth)
+        self.assertIn("SidecarClientAuthResult.Parse",auth)
+        self.assertIn("observed.RouteSha,observed.Port",auth)
+        self.assertNotIn("TryRequest(",auth)
+        self.assertNotIn("LockTrace(",auth)
+        self.assertNotIn('Remote("submit"',auth)
+        self.assertIn("if(!receipt.Accepted)smtpPassword.Clear()",auth)
+        self.assertIn("finally{password=null;}",auth)
+        self.assertIn("CHECK_SIDECAR_CLIENT_AUTH_WITHOUT_MAIL",model)
+        self.assertIn("SidecarClientAuthResult.SelfTest()",model)
+        self.assertIn('BuildSidecarProbeScript("client-auth",payload,null,SidecarClientAuthRequest.Confirm)',assets)
+
     def test_receipt_is_sidecar_specific_and_requires_matching_ledger(self):
         model=(SRC/"SidecarMailboxDeliveryClient.cs").read_text(encoding="utf-8")
         for marker in ('"certificate_sha256"', 'requestSha==request.RequestSha()',

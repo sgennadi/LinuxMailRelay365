@@ -243,6 +243,51 @@ class SidecarDeliveryTests(unittest.TestCase):
                     self.assertNotIn(b"MAIL", events)
                     self.assertNotIn(b"DATA", events)
 
+    def test_independent_client_auth_without_envelope_or_retry(self):
+        state = dict(self.state, mode="client_tls_auth_required")
+        req = {k: self.req[k] for k in ("sender", "tenant_id", "client_id", "certificate_sha256")}
+        req.update(nonce="f"*64, route_sha256=S.R.A.digest(state), port=state["port"])
+        tls = {"hostname": "smtp.example.org", "username": "relay-user"}
+        peer = {"tls_certificate_sha256": "c"*64, "tls_auth_mechanism": "PLAIN"}
+        smtp = Mock()
+        session = Mock()
+        session.__enter__ = Mock(return_value=smtp)
+        session.__exit__ = Mock(return_value=False)
+        factory = Mock(return_value=session)
+        def check(sample, auth_error=None, tls_error=None):
+            with patch.object(S, "starttls", return_value=peer, side_effect=tls_error), \
+                    patch.object(S, "authenticate", side_effect=auth_error) as auth, \
+                    patch.object(S.P, "reserve") as reserve:
+                result = S.client_auth_check(req, tls, "fixture-secret", S.AUTH_CONFIRM,
+                                             sample=sample, smtp_factory=factory)
+                reserve.assert_not_called()
+                self.assertFalse(result["mail_sent"])
+                self.assertFalse(result["changes_applied"])
+                self.assertFalse(result["automatic_retry"])
+                self.assertNotIn("fixture-secret", repr(result))
+                self.assertEqual(auth.call_count, int(result["client_auth_attempted"]))
+                for command in (smtp.mail, smtp.rcpt, smtp.data, smtp.sendmail):
+                    command.assert_not_called()
+                return result
+        result = check(Mock(return_value=state))
+        self.assertEqual((result["status"], result["smtp_code"]), ("client_auth_accepted", 235))
+        for code, status in ((535, "client_auth_rejected"), (454, "client_auth_temporary_failure")):
+            result = check(Mock(return_value=state), S.smtplib.SMTPAuthenticationError(code, b"fixture-secret"))
+            self.assertEqual((result["status"], result["smtp_code"]), (status, code))
+        result = check(Mock(return_value=state), tls_error=S.ssl.SSLCertVerificationError())
+        self.assertEqual(result["status"], "tls_certificate_untrusted")
+        changed = dict(state, port=2526)
+        result = check(Mock(side_effect=[state, changed]))
+        self.assertEqual(result["status"], "route_changed")
+        self.assertFalse(result["client_auth_attempted"])
+        result = check(Mock(side_effect=[state, state, changed]))
+        self.assertEqual(result["status"], "route_changed")
+        self.assertTrue(result["client_auth_attempted"])
+        result = check(Mock(return_value=state), S.smtplib.SMTPServerDisconnected("lost reply"))
+        self.assertEqual(result["status"], "client_auth_uncertain")
+        with self.assertRaises(ValueError):
+            S.client_auth_check(req, tls, "fixture-secret", "wrong", sample=Mock(), smtp_factory=factory)
+
     def test_fixed_loopback_and_no_data_on_security_drift(self):
         smtp = Mock()
         smtp.ehlo.return_value = (250, b"OK")

@@ -140,6 +140,80 @@ internal sealed record SidecarTlsSelection(string Hostname,string Username)
         secret.All(c=>c>=32 && c<=126);
 }
 
+internal sealed record SidecarClientAuthRequest(string Sender,Guid Tenant,Guid Client,string CertificateSha,
+    string Nonce,string RouteSha,int Port)
+{
+    internal const string Confirm="CHECK_SIDECAR_CLIENT_AUTH_WITHOUT_MAIL";
+    internal bool Valid()=>PrimaryCloudMailboxReceipt.ValidAddress(Sender) && Tenant!=Guid.Empty && Client!=Guid.Empty &&
+        PrimaryMailboxOfflineClient.IsSha(CertificateSha) && PrimaryMailboxOfflineClient.IsSha(Nonce) &&
+        PrimaryMailboxOfflineClient.IsSha(RouteSha) && SmtpIngressPort.Supported(Port);
+}
+internal sealed record SidecarClientAuthResult(string Status,int SmtpCode,bool Attempted,string CertificateSha,string Mechanism)
+{
+    internal bool Accepted=>Status=="client_auth_accepted";
+    internal static SidecarClientAuthResult Parse(string raw,SidecarClientAuthRequest request)
+    {
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        PrimaryMailboxDeliveryClient.Exact(root,"status","nonce","route_sha256","port","smtp_code",
+            "client_auth_attempted","tls_certificate_sha256","tls_auth_mechanism","mail_sent","changes_applied","automatic_retry");
+        string Read(string key)=>PrimaryMailboxDeliveryClient.Read(root,key);
+        string status=Read("status"),peer=Read("tls_certificate_sha256"),mechanism=Read("tls_auth_mechanism");
+        int code=root.GetProperty("smtp_code").GetInt32();
+        bool attempted=root.GetProperty("client_auth_attempted").GetBoolean();
+        bool peerObserved=PrimaryMailboxOfflineClient.IsSha(peer) && mechanism is "PLAIN" or "LOGIN";
+        bool noPeer=peer.Length==0 && mechanism.Length==0;
+        bool validStatus=status switch {
+            "client_auth_accepted"=>attempted && code==235 && peerObserved,
+            "client_auth_rejected"=>attempted && code is >=500 and <=599 && peerObserved,
+            "client_auth_temporary_failure"=>attempted && code is >=400 and <=499 && peerObserved,
+            "client_auth_uncertain"=>attempted && code==0 && peerObserved,
+            "route_changed"=>code==0 && (attempted?peerObserved:peerObserved||noPeer),
+            "route_unverified" or "tls_certificate_untrusted" or "tls_or_protocol_unavailable" or
+                "connection_unavailable"=>!attempted && code==0 && noPeer,
+            _=>false};
+        if(!request.Valid() || Read("nonce")!=request.Nonce || Read("route_sha256")!=request.RouteSha ||
+            root.GetProperty("port").GetInt32()!=request.Port || !validStatus ||
+            root.GetProperty("mail_sent").ValueKind!=JsonValueKind.False ||
+            root.GetProperty("changes_applied").ValueKind!=JsonValueKind.False ||
+            root.GetProperty("automatic_retry").ValueKind!=JsonValueKind.False)
+            throw new InvalidDataException("Unverified Sidecar client AUTH observation.");
+        return new(status,code,attempted,peer,mechanism);
+    }
+    internal string Guidance()=>Status switch {
+        "client_auth_accepted"=>"Client SMTP AUTH accepted (235). No mail sent; Microsoft 365 delivery is not tested.",
+        "client_auth_rejected"=>"Client AUTH rejected ("+SmtpCode+"). Check account, password and Dovecot policy.",
+        "client_auth_temporary_failure"=>"Temporary SMTP AUTH failure ("+SmtpCode+"). Check Dovecot service and logs before retrying.",
+        "client_auth_uncertain"=>"AUTH outcome uncertain. Check server logs before trying again.",
+        "route_changed"=>"Installed ingress changed. Detect it again before testing.",
+        "route_unverified"=>"Installed Sidecar route could not be verified. Refresh Linux discovery.",
+        "tls_certificate_untrusted"=>"TLS certificate not trusted or DNS name mismatch. Check Linux CA trust and SAN.",
+        "tls_or_protocol_unavailable"=>"STARTTLS or supported AUTH capability unavailable. Check the listener configuration.",
+        _=>"Sidecar loopback SMTP connection unavailable. Check service and installed port."};
+    internal static bool SelfTest()
+    {
+        string a=new('a',64),b=new('b',64),c=new('c',64);
+        var req=new SidecarClientAuthRequest("relay@example.org",Guid.Parse("11111111-1111-1111-1111-111111111111"),
+            Guid.Parse("22222222-2222-2222-2222-222222222222"),a,b,c,2526);
+        string raw=JsonSerializer.Serialize(new {status="client_auth_accepted",nonce=b,route_sha256=c,port=2526,
+            smtp_code=235,client_auth_attempted=true,tls_certificate_sha256=a,tls_auth_mechanism="PLAIN",
+            mail_sent=false,changes_applied=false,automatic_retry=false});
+        if(!Parse(raw,req).Accepted) return false;
+        string denied=raw.Replace("client_auth_accepted","client_auth_rejected").Replace("235","535");
+        if(Parse(denied,req).Accepted || Parse(denied,req).SmtpCode!=535) return false;
+        foreach(string bad in new[]{raw.Replace(b,a),raw.Replace("2526","2525"),
+            raw.Replace("235","535"),raw.Replace("\"mail_sent\":false","\"mail_sent\":true"),
+            raw.Replace("\"client_auth_attempted\":true","\"client_auth_attempted\":false"),
+            raw.Replace("PLAIN","CRAM-MD5")})
+        {
+            try{Parse(bad,req);return false;}catch(InvalidDataException){}
+        }
+        string script=EmbeddedAssets.BuildSidecarClientAuthCheck(req,new("smtp.example.org","relay-user"),"fixture-secret");
+        return script.Contains("client-auth --confirm="+SidecarClientAuthRequest.Confirm,StringComparison.Ordinal) &&
+            !script.Contains("fixture-secret",StringComparison.Ordinal);
+    }
+}
+
 internal sealed record SidecarDeliveryRow(string Role,string Submission,string SmtpQueueId,string JournalQueueId,
     string Transport,string Queue,string Dsn);
 internal sealed record SidecarDeliveryReceipt(string PlanSha,int? Port,string? RuntimeSha,string Source,
@@ -282,7 +356,7 @@ internal static class SidecarMailboxDeliveryClient
 
     internal static bool SelfTest()
     {
-        if(!SidecarIngressObservation.SelfTest()) return false;
+        if(!SidecarIngressObservation.SelfTest() || !SidecarClientAuthResult.SelfTest()) return false;
         string a=new('a',64),b=new('b',64),run=new('1',32);
         var req=new SidecarMailboxDeliveryRequest(run,"alerts@example.org","test@example.org","test@example.net",
             "example.org",a,Guid.Parse("11111111-1111-1111-1111-111111111111"),
