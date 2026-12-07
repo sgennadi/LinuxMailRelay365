@@ -13,6 +13,27 @@ SHELL = ROOT / "windows" / "Inspect-LinuxMailRelay365Objects.ps1"
 
 
 class CloudObjectsIdentityContracts(unittest.TestCase):
+    def test_configuration_doctor_is_exact_and_read_only(self):
+        src=FORM.parent
+        ui=(src/"MainForm.ConfigurationDoctor.cs").read_text(encoding="utf-8")
+        model=(src/"ConfigurationDoctor.cs").read_text(encoding="utf-8")
+        graph=(ROOT/"src/Microsoft365Auth/EntraGraphInventoryClient.cs").read_text(encoding="utf-8")
+        main=(src/"MainForm.cs").read_text(encoding="utf-8")
+        for marker in ("CurrentChosenConfiguredOAuth()", "RequireSameArchiveConnection(endpoint)",
+                       "inspectSmtpGrant:true", "BuildActiveOAuthCertificateBundle", "Guard()",
+                       "observed.Sha256!=chosen.Certificate.Sha256", "ConfigurationDoctor.Build"):
+            self.assertIn(marker,ui)
+        for forbidden in ("SetupM365Async(", "PrepareAsync(", "ApplyAsync(", "BuildLinuxBundle(", "SendTestAsync("):
+            self.assertNotIn(forbidden,ui)
+        self.assertIn("OpenConfigurationDoctorAsync, false",main)
+        self.assertIn("appRoleAssignments?$select=principalId,principalType,resourceId,appRoleId",graph)
+        self.assertIn("ExchangeResourceAppId",graph)
+        self.assertIn('root.TryGetProperty("@odata.nextLink",out _)',graph)
+        self.assertIn("SmtpGrantSelfTest()",graph)
+        self.assertIn("Direct Entra grant",model)
+        self.assertIn("not proof of a mailbox restriction",model)
+        self.assertIn("ConfigurationDoctor.SelfTest",(src/"Program.cs").read_text(encoding="utf-8"))
+
     def test_ssh_and_m365_identity_do_not_cross_tenants_or_apps(self):
         source = FORM.read_text(encoding="utf-8")
         self.assertIn("string requestedClientField = existingAppId.Text.Trim();", source)

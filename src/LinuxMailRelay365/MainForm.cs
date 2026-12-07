@@ -3040,6 +3040,8 @@ internal sealed partial class MainForm : Form
                     ShowExistingOAuthReview(page);
                     AddAction(page, T("Выполнить все проверки (без отправки письма)...", "Run all verification checks (no mail)...", "בצע את כל הבדיקות ללא שליחת דואר"),
                         RunExistingOAuthChecksAsync, true, "check", "existing-oauth-combined");
+                    AddAction(page, T("Microsoft 365 Configuration Doctor (только чтение)", "Microsoft 365 Configuration Doctor (read-only)", "אבחון תצורת Microsoft 365 לקריאה בלבד"),
+                        OpenConfigurationDoctorAsync, false, "check", "configuration-doctor");
                     AddAction(page, T("Проверить существующую конфигурацию (только чтение)", "Inspect existing configuration (read-only)", "בדיקת תצורה קיימת לקריאה בלבד"),
                         InspectCloudObjectsAsync, false, "cloud", "cloud-objects");
                     if (TryGetCloudSnapshot(out _))

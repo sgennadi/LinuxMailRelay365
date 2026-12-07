@@ -35,7 +35,7 @@ internal sealed record CloudObjectsInventory(
     IReadOnlyList<CloudConnectorObject> Connectors,
     IReadOnlyList<CloudScopeObject> Scopes,
     IReadOnlyList<CloudAssignmentObject> RoleAssignments,
-    CloudSmtpMailboxAudit? MailboxAudit = null)
+    CloudSmtpMailboxAudit? MailboxAudit = null,string EnterpriseEnabled="unverified",string SmtpAppGrant="not_checked")
 {
     internal static CloudObjectsInventory Parse(string json, Guid expectedTenant, Guid? expectedClient,
         string? expectedMailbox = null, Guid? expectedEnterprise = null)

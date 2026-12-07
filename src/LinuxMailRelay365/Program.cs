@@ -460,6 +460,7 @@ internal static class Program
                 catch (ArgumentException) { return true; }
             }),
             ("Microsoft 365 read-only inventory parser", CloudObjectsInventory.SelfTest),
+            ("Microsoft 365 configuration doctor evidence", ConfigurationDoctor.SelfTest),
             ("Multi-mailbox source/runtime identity inventory", MultiMailboxIdentityInventory.SelfTest),
             ("Multi-mailbox guided setup evidence and navigation", MultiMailboxWizardProgress.SelfTest),
             ("Selected multi-mailbox cloud observation identity binding", MultiMailboxCloudObservation.SelfTest),

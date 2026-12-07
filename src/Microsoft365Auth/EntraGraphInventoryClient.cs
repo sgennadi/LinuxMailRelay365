@@ -11,10 +11,11 @@ namespace Microsoft365Auth;
 public static class EntraGraphInventoryClient
 {
     private const int MaxBytes = 256_000;
+    private static readonly Guid ExchangeResourceAppId = Guid.Parse("00000002-0000-0ff1-ce00-000000000000");
 
     public static async Task<EntraApplicationInventory> InspectAsync(
         Guid tenantId, Guid appId, Guid? bootstrapPublicClientId,
-        Func<DeviceCodeResult, Task> showDeviceCode, CancellationToken ct)
+        Func<DeviceCodeResult, Task> showDeviceCode, CancellationToken ct, bool inspectSmtpGrant = false)
     {
         if (tenantId == Guid.Empty || appId == Guid.Empty)
             throw new EntraDiscoveryException("invalid_graph_selection");
@@ -59,8 +60,9 @@ public static class EntraGraphInventoryClient
 
         Guid? enterpriseId = null;
         string enterpriseStatus = "unverified";
+        string enterpriseEnabled = "unverified";
         var spUrl = "https://graph.microsoft.com/v1.0/servicePrincipals(appId='" +
-                    appId.ToString("D") + "')?$select=id,appId";
+                    appId.ToString("D") + "')?$select=id,appId" + (inspectSmtpGrant ? ",accountEnabled" : "");
         using (var sp = await GetJsonAsync(http, spUrl, token, true, ct).ConfigureAwait(false))
         {
             if (sp is not null)
@@ -69,10 +71,96 @@ public static class EntraGraphInventoryClient
                     throw new EntraDiscoveryException("enterprise_application_mismatch");
                 enterpriseId = GuidProperty(sp.RootElement, "id");
                 enterpriseStatus = "found";
+                if(inspectSmtpGrant && sp.RootElement.TryGetProperty("accountEnabled",out var enabled))
+                    enterpriseEnabled = enabled.ValueKind switch { JsonValueKind.True=>"enabled", JsonValueKind.False=>"disabled", _=>"unverified" };
+            }
+        }
+        string grant = "not_checked";
+        if(inspectSmtpGrant)
+        {
+            grant = "unverified";
+            if(enterpriseId is Guid exactEnterprise)
+            {
+                try { grant = await InspectSmtpGrantAsync(http,token,exactEnterprise,ct).ConfigureAwait(false); }
+                catch(OperationCanceledException) when(!ct.IsCancellationRequested) { }
+                catch(EntraDiscoveryException) { }
+                catch(HttpRequestException) { }
+                catch(IOException) { }
+                catch(JsonException) { }
             }
         }
         return new EntraApplicationInventory(appId, objectId, name,
-            enterpriseStatus, enterpriseId, certificates);
+            enterpriseStatus, enterpriseId, certificates,enterpriseEnabled,grant);
+    }
+
+    private static async Task<string> InspectSmtpGrantAsync(HttpClient http,string token,Guid enterprise,CancellationToken ct)
+    {
+        // Resolve the well-known Exchange resource and the current role ID in
+        // this tenant; do not trust display names, requested API permissions or
+        // app registration IDs as evidence of an actual consented app role.
+        string resourceUrl="https://graph.microsoft.com/v1.0/servicePrincipals(appId='"+
+            ExchangeResourceAppId.ToString("D")+"')?$select=id,appId,appRoles";
+        using var resource=await GetJsonAsync(http,resourceUrl,token,true,ct).ConfigureAwait(false);
+        if(resource is null)return "unverified";
+        var (resourceId,roleId)=ReadSmtpRole(resource.RootElement);
+        string assignmentUrl="https://graph.microsoft.com/v1.0/servicePrincipals/"+
+            enterprise.ToString("D")+"/appRoleAssignments?$select=principalId,principalType,resourceId,appRoleId";
+        using var assignments=await GetJsonAsync(http,assignmentUrl,token,false,ct).ConfigureAwait(false);
+        return assignments is null?"unverified":ReadSmtpGrant(assignments.RootElement,enterprise,resourceId,roleId);
+    }
+
+    private static (Guid Resource,Guid Role) ReadSmtpRole(JsonElement resource)
+    {
+        if(GuidProperty(resource,"appId")!=ExchangeResourceAppId ||
+            !resource.TryGetProperty("appRoles",out var roles) || roles.ValueKind!=JsonValueKind.Array ||
+            roles.GetArrayLength()>256)
+            throw new EntraDiscoveryException("exchange_resource_not_verified");
+        Guid resourceId=GuidProperty(resource,"id");
+        var matches=roles.EnumerateArray().Where(x=>LimitedString(x,"value",128)=="SMTP.SendAsApp").ToArray();
+        if(matches.Length!=1 || !matches[0].TryGetProperty("isEnabled",out var enabled) ||
+            enabled.ValueKind!=JsonValueKind.True || !matches[0].TryGetProperty("allowedMemberTypes",out var types) ||
+            types.ValueKind!=JsonValueKind.Array || !types.EnumerateArray().Any(x=>x.ValueKind==JsonValueKind.String && x.GetString()=="Application"))
+            throw new EntraDiscoveryException("exchange_smtp_role_not_verified");
+        return (resourceId,GuidProperty(matches[0],"id"));
+    }
+
+    private static string ReadSmtpGrant(JsonElement root,Guid enterprise,Guid resource,Guid role)
+    {
+        if(root.ValueKind!=JsonValueKind.Object || !root.TryGetProperty("value",out var rows) ||
+            rows.ValueKind!=JsonValueKind.Array || rows.GetArrayLength()>512)
+            return "unverified";
+        bool granted=false;
+        foreach(var row in rows.EnumerateArray())
+        {
+            if(GuidProperty(row,"principalId")!=enterprise ||
+                LimitedString(row,"principalType",32)!="ServicePrincipal")
+                return "unverified";
+            // A default zero role is valid on other resources, but not a
+            // match for this application permission.
+            if(!row.TryGetProperty("appRoleId",out var roleValue) || roleValue.ValueKind!=JsonValueKind.String ||
+                !Guid.TryParse(roleValue.GetString(),out Guid assignmentRole))
+                return "unverified";
+            if(GuidProperty(row,"resourceId")==resource && assignmentRole==role)granted=true;
+        }
+        if(granted)return "granted";
+        // No negative inference from a partial page. Never follow a server
+        // supplied link with our bearer token.
+        return root.TryGetProperty("@odata.nextLink",out _)?"unverified":"not_granted";
+    }
+
+    private static bool SmtpGrantSelfTest()
+    {
+        Guid principal=Guid.NewGuid(),resource=Guid.NewGuid(),role=Guid.NewGuid();
+        using var definition=JsonDocument.Parse(JsonSerializer.Serialize(new {
+            appId=ExchangeResourceAppId,id=resource,appRoles=new[]{new {id=role,value="SMTP.SendAsApp",isEnabled=true,allowedMemberTypes=new[]{"Application"}}}}));
+        if(ReadSmtpRole(definition.RootElement)!=(resource,role))return false;
+        string raw=JsonSerializer.Serialize(new {value=new[]{new {principalId=principal,principalType="ServicePrincipal",resourceId=resource,appRoleId=role}}});
+        string Read(string json){using var doc=JsonDocument.Parse(json);return ReadSmtpGrant(doc.RootElement,principal,resource,role);}
+        return Read(raw)=="granted" && Read(raw.Replace(role.ToString(),Guid.NewGuid().ToString()))=="not_granted" &&
+            Read(raw.Replace(principal.ToString(),Guid.NewGuid().ToString()))=="unverified" &&
+            Read(raw.Replace("ServicePrincipal","User"))=="unverified" &&
+            Read("{\"value\":[]}")=="not_granted" &&
+            Read("{\"value\":[],\"@odata.nextLink\":\"https://example.invalid\"}")=="unverified";
     }
 
     private static async Task<JsonDocument?> GetJsonAsync(
@@ -164,7 +252,7 @@ public static class EntraGraphInventoryClient
         using var missing = JsonDocument.Parse("{\"key\":null}");
         using var trailing = JsonDocument.Parse(JsonSerializer.Serialize(new
             { key = Convert.ToBase64String(cert.RawData.Concat(new byte[] { 0 }).ToArray()) }));
-        return EntraTenantDiscoveryClient.DefaultGraphClientId != Guid.Empty &&
+        return SmtpGrantSelfTest() && EntraTenantDiscoveryClient.DefaultGraphClientId != Guid.Empty &&
             GuidProperty(document.RootElement, "id") != Guid.Empty &&
             PublicCertificateSha256(key.RootElement, "AsymmetricX509Cert", "Verify") == sha &&
             PublicCertificateSha256(key.RootElement, "AsymmetricX509Cert", "Sign") is null &&
@@ -182,4 +270,4 @@ public sealed record EntraCertificateMetadata(
 public sealed record EntraApplicationInventory(
     Guid ClientId, Guid AppObjectId, string DisplayName,
     string EnterpriseStatus, Guid? EnterpriseObjectId,
-    IReadOnlyList<EntraCertificateMetadata> Certificates);
+    IReadOnlyList<EntraCertificateMetadata> Certificates,string EnterpriseEnabled="unverified",string SmtpAppGrant="not_checked");

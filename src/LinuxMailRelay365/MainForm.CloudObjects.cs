@@ -176,7 +176,7 @@ internal sealed partial class MainForm
     }
 
     private async Task<CloudObjectsInventory> QueryCloudObjectsAsync(
-        Guid tenantId, Guid? clientId, bool connectorOnly = false)
+        Guid tenantId, Guid? clientId, bool connectorOnly = false,bool inspectSmtpGrant=false)
     {
         if (connectorOnly && clientId.HasValue)
             throw new ArgumentException("Connector-only inspection does not accept an application ID.");
@@ -212,7 +212,7 @@ internal sealed partial class MainForm
             }
             WriteLine("Microsoft Graph App/SP/certificates: native C# MSAL read-only inspection (Application.Read.All).");
             nativeGraph = await WithNativeMicrosoftSignInAsync((show, ct) =>
-                EntraGraphInventoryClient.InspectAsync(tenantId, exactApp, bootstrap, show, ct));
+                EntraGraphInventoryClient.InspectAsync(tenantId, exactApp, bootstrap, show, ct,inspectSmtpGrant));
             ValidateCloudInventorySelection(tenantId, clientId, requestedClientField, requestedConnectorName, connectorOnly);
             if (!string.Equals(requestedBootstrap, entraSignInClientId.Text.Trim(), StringComparison.Ordinal))
                 throw new InvalidOperationException("Microsoft sign-in client changed during read-only inspection.");
@@ -280,6 +280,8 @@ internal sealed partial class MainForm
                     ApplicationName = nativeGraph.DisplayName,
                     ServicePrincipalStatus = nativeGraph.EnterpriseStatus,
                     ServicePrincipalObjectId = nativeGraph.EnterpriseObjectId,
+                    EnterpriseEnabled = nativeGraph.EnterpriseEnabled,
+                    SmtpAppGrant = nativeGraph.SmtpAppGrant,
                     Certificates = nativeGraph.Certificates.Select(c =>
                         new CloudCredentialObject(c.KeyId, c.Label, c.Type,
                             c.Usage, c.ValidFrom, c.ValidUntil, c.CertificateSha256)).ToArray()
