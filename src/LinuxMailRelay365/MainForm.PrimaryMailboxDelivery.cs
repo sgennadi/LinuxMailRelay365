@@ -25,9 +25,9 @@ internal sealed partial class MainForm
             ClientSize=PreferredDialogSize(Screen.FromControl(this).WorkingArea.Size,DeviceDpi,920,740),
             MinimumSize=PreferredDialogSize(Screen.FromControl(this).WorkingArea.Size,DeviceDpi,480,400)
         };
-        var layout=new TableLayoutPanel {Dock=DockStyle.Fill,ColumnCount=1,RowCount=7,Padding=new Padding(12),AutoScroll=true};
+        var layout=new TableLayoutPanel {Dock=DockStyle.Fill,ColumnCount=1,RowCount=8,Padding=new Padding(12),AutoScroll=true};
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
-        for(int i=0;i<5;i++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        for(int i=0;i<6;i++) layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         var intro=new Label {AutoSize=true,Text="Host: "+endpoint.Username+"@"+endpoint.Host+":"+endpoint.Port+
@@ -58,7 +58,23 @@ internal sealed partial class MainForm
             Text="I control or have permission for both recipients; unrelated submissions are blocked."};
         var autoTrace=new CheckBox {AutoSize=true,Dock=DockStyle.Top,Checked=true,
             Text="After successful submission, read Postfix queue / journal and Exchange Message Trace (admin sign-in may be required)."};
-        var status=new Label {AutoSize=true,Text="Enter the recovery SHA from Apply / Start, then review or run the two-message test."};
+        var status=new Label {AutoSize=true,Text="Find the matching recovery record, then run no-mail checks or review delivery."};
+        var stages=new FlowLayoutPanel {Dock=DockStyle.Top,AutoSize=true,WrapContents=true};
+        Label Stage(string text)
+        {
+            var label=new Label {AutoSize=true,Text=text,Padding=new Padding(4),Margin=new Padding(2)};
+            stages.Controls.Add(label);return label;
+        }
+        var linuxStage=Stage("Linux / Postfix: not checked");
+        var authStage=Stage("Microsoft 365 STARTTLS / XOAUTH2: not checked");
+        var deliveryStage=Stage("Delivery: not checked");
+        void StageState(Label label,string text,Color color)
+        {label.Text=text;label.ForeColor=color;}
+        void ResetChecks()
+        {
+            StageState(linuxStage,"Linux / Postfix: not checked",SystemColors.ControlText);
+            StageState(authStage,"Microsoft 365 STARTTLS / XOAUTH2: not checked",SystemColors.ControlText);
+        }
         var results=new DataGridView {Dock=DockStyle.Top,Height=140,ReadOnly=true,AllowUserToAddRows=false,
             AllowUserToDeleteRows=false,AllowUserToOrderColumns=false,RowHeadersVisible=false,
             AutoSizeColumnsMode=DataGridViewAutoSizeColumnsMode.Fill,SelectionMode=DataGridViewSelectionMode.FullRowSelect};
@@ -72,6 +88,7 @@ internal sealed partial class MainForm
         resultPanel.RowStyles.Add(new RowStyle(SizeType.Percent,100));
         resultPanel.Controls.Add(results,0,0);resultPanel.Controls.Add(details,0,1);
         var detectRecovery=new Button {Text="Find matching recovery SHA",AutoSize=true};
+        var allChecks=new Button {Text="Run no-mail checks...",AutoSize=true};
         var review=new Button {Text="Review running route",AutoSize=true};
         var send=new Button {Text="Review + send two tests...",AutoSize=true};
         var trace=new Button {Text="Refresh trace (no send)",AutoSize=true};
@@ -81,7 +98,7 @@ internal sealed partial class MainForm
         var resume=new Button {Text="Resume trace from clipboard",AutoSize=true};
         var close=new Button {Text="Close",AutoSize=true,DialogResult=DialogResult.Cancel};
         var buttons=new FlowLayoutPanel {Dock=DockStyle.Fill,AutoSize=true,WrapContents=true};
-        buttons.Controls.AddRange([detectRecovery,review,send,trace,cloudTrace,localMailbox,copy,resume,close]);
+        buttons.Controls.AddRange([allChecks,detectRecovery,review,send,trace,cloudTrace,localMailbox,copy,resume,close]);
         bool busy=false,traceOnly=false;
         PrimaryMailboxDeliveryRequest? approvedRequest=null,lockedRequest=null;
         string? approvedSha=null,traceSha=null;
@@ -115,6 +132,7 @@ internal sealed partial class MainForm
         {
             bool valid=TryRequest(out var request);
             detectRecovery.Enabled=!busy && !traceOnly && TryRecoveryIdentity(out _);
+            allChecks.Enabled=detectRecovery.Enabled && (backup.Text.Trim().Length==0 || PrimaryMailboxOfflineClient.IsSha(backup.Text.Trim()));
             review.Enabled=!busy && !traceOnly && controlled.Checked && valid;
             send.Enabled=review.Enabled;
             send.Text=approvedRequest==request && PrimaryMailboxOfflineClient.IsSha(approvedSha)
@@ -129,7 +147,9 @@ internal sealed partial class MainForm
         }
         void LockTrace(PrimaryMailboxDeliveryRequest request,string? sha)
         {
-            lockedRequest=request;traceSha=sha;traceOnly=true;ClearReview();Update();
+            lockedRequest=request;traceSha=sha;traceOnly=true;ClearReview();ResetChecks();
+            StageState(linuxStage,"Linux / Postfix: trace only",SystemColors.ControlText);
+            StageState(deliveryStage,"Delivery: awaiting trace",Color.DarkOrange);Update();
         }
         void ShowReceipt(PrimaryMailboxDeliveryReceipt receipt)
         {
@@ -177,7 +197,7 @@ internal sealed partial class MainForm
         {
             if(!detectRecovery.Enabled || !TryRecoveryIdentity(out var identity)) return;
             string original=backup.Text.Trim();
-            ClearReview();
+            ClearReview();ResetChecks();
             await Execute("Finding one exact recovery record for the running primary Postfix...",async ()=>{
                 string nonce=Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
                 string script=EmbeddedAssets.BuildPrimaryRecoveryDiscovery(identity.Mailbox,identity.Tenant,identity.Client,nonce);
@@ -201,9 +221,63 @@ internal sealed partial class MainForm
                 if(!TryRecoveryIdentity(out current) || current!=identity || backup.Text.Trim()!=original)
                     throw new InvalidOperationException("Recovery selection changed.");
                 backup.Text=found;
-                SetStatus("Matching recovery SHA found. Enter authorized test recipients; a fresh route preview is still required.",Color.SeaGreen);
+                StageState(linuxStage,"Linux / Postfix: matching recovery observed",Color.SeaGreen);
+                SetStatus("Matching recovery SHA found. Run no-mail checks or enter authorized recipients for a separate delivery review.",Color.SeaGreen);
             });
         }
+        async Task RunNoMailChecks()
+        {
+            if(!allChecks.Enabled || !TryRecoveryIdentity(out var identity))return;
+            if(backup.Text.Trim().Length==0)
+                await DetectRecoveryAsync();
+            string revision=backup.Text.Trim();
+            if(!allChecks.Enabled || !PrimaryMailboxOfflineClient.IsSha(revision) ||
+                !TryRecoveryIdentity(out var selected) || selected!=identity)return;
+            if(!ConfirmDestructive("Run primary Postfix no-mail checks",
+                "Host: "+endpoint.Host+Environment.NewLine+"Mailbox: "+identity.Mailbox+
+                Environment.NewLine+"Tenant: "+identity.Tenant+Environment.NewLine+"Recovery SHA: "+revision+
+                Environment.NewLine+"Verify the applied primary Postfix configuration and perform one installed-service Microsoft 365 STARTTLS/XOAUTH2 check. "+
+                "No message, queue action, service change or configuration change is authorized. "+
+                "This does not exercise the live Postfix pipe.",
+                PrimaryRunningAuthRequest.Confirm,dialog))return;
+            if(!allChecks.Enabled || backup.Text.Trim()!=revision ||
+                !TryRecoveryIdentity(out selected) || selected!=identity)return;
+            ClearReview();ResetChecks();
+            await Execute("Checking the applied primary route and Microsoft 365 AUTH (no mail)...",async ()=>{
+                try
+                {
+                    string nonce=Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
+                    var request=new PrimaryRunningAuthRequest(identity.Mailbox,identity.Tenant,identity.Client,revision,nonce);
+                    string script=EmbeddedAssets.BuildPrimaryRunningAuthCheck(request);
+                    var result=endpoint.Username=="root"
+                        ? await SshRemote.ExecuteAsync(endpoint,"bash -s",script,TimeSpan.FromMinutes(9))
+                        : await SshRemote.RunRootScriptAsync(endpoint,script,TimeSpan.FromMinutes(9));
+                    Guard();
+                    if(result.ExitCode!=0 || backup.Text.Trim()!=revision ||
+                        !TryRecoveryIdentity(out var current) || current!=identity)
+                        throw new InvalidDataException("Exact running primary route not verified.");
+                    var receipt=PrimaryRunningAuthResult.Parse(result.StdOut,request);
+                    StageState(linuxStage,"Linux / Postfix: applied configuration observed",Color.SeaGreen);
+                    StageState(authStage,receipt.AuthObserved?"Microsoft 365 STARTTLS / XOAUTH2: observed":
+                        "Microsoft 365 STARTTLS / XOAUTH2: unverified",receipt.AuthObserved?Color.SeaGreen:Color.DarkOrange);
+                    details.Text="Recovery SHA-256: "+revision+Environment.NewLine+
+                        "Installed runtime SHA-256: "+receipt.RuntimeSha+Environment.NewLine+
+                        "Primary Postfix is active and its exact applied configuration was rechecked."+Environment.NewLine+
+                        (receipt.AuthObserved?"Installed-service Microsoft 365 STARTTLS and XOAUTH2 observed.":
+                        "Microsoft 365 AUTH unavailable or rejected; inspect tenant permissions, certificate, outbound TLS and connectivity.")+
+                        Environment.NewLine+"Live Postfix pipe, recipients and inbox delivery are not verified. No automatic retry.";
+                    SetStatus(receipt.AuthObserved?"No-mail checks observed; independent delivery review still required.":
+                        "Applied configuration observed; Microsoft 365 AUTH not verified.",receipt.AuthObserved?Color.SeaGreen:Color.DarkOrange);
+                }
+                catch
+                {
+                    StageState(linuxStage,"Linux / Postfix: unverified",Color.DarkOrange);
+                    StageState(authStage,"Microsoft 365 STARTTLS / XOAUTH2: unverified",Color.DarkOrange);
+                    throw;
+                }
+            });
+        }
+        allChecks.Click+=async (_,_)=>await RunNoMailChecks();
         detectRecovery.Click+=async (_,_)=>await DetectRecoveryAsync();
         // A blank field can be filled automatically, but no test is sent here.
         dialog.Shown+=async (_,_)=>{
@@ -250,6 +324,8 @@ internal sealed partial class MainForm
                 details.AppendText(Environment.NewLine+Environment.NewLine+"Exchange Online (service-reported):"+
                     Environment.NewLine+raw+Environment.NewLine+
                     "Delivered is service-reported; inbox arrival is not verified. Not observed can mean trace latency.");
+                StageState(deliveryStage,allReportedDelivered?"Delivery: Exchange reported; inbox unverified":
+                    "Delivery: Exchange trace requires review",Color.DarkOrange);
                 SetStatus(allReportedDelivered
                     ? "Both messages reported delivered by Exchange; confirm inbox receipt separately."
                     : "Exchange trace observed; one or more recipients require follow-up. Do not resend.",
@@ -308,7 +384,8 @@ internal sealed partial class MainForm
             WriteLine("Primary XOAUTH2 delivery probe requested. Retain run ID: "+request.RunId);
             await Execute("Submitting two explicitly approved messages through native Postfix...",async ()=>{
                 var receipt=await Remote("submit",request,sha,PrimaryMailboxDeliveryClient.Confirm);
-                ShowReceipt(receipt);SetStatus("Local submission results recorded; delivery not yet verified.",SystemColors.ControlText);
+                ShowReceipt(receipt);StageState(deliveryStage,"Delivery: submission recorded",Color.DarkOrange);
+                SetStatus("Local submission results recorded; delivery not yet verified.",SystemColors.ControlText);
                 if(refreshAfterSubmit)
                     await RefreshCombinedTraceAsync(request);
             },submission:true);
@@ -320,6 +397,7 @@ internal sealed partial class MainForm
             await Execute("Reading the protected run ledger, matching journal and queue...",async ()=>{
                 var receipt=await Remote("trace",request,traceSha);
                 traceSha=receipt.PlanSha;ShowReceipt(receipt);
+                StageState(deliveryStage,"Delivery: local trace observed; inbox unverified",Color.DarkOrange);
                 SetStatus("Trace observed; no new message submitted. Inbox arrival remains unverified.",Color.SeaGreen);
             });
         };
@@ -377,13 +455,18 @@ internal sealed partial class MainForm
             }
             catch(Exception){SetStatus("Clipboard request invalid or tenant mismatch.",Color.DarkOrange);}
         };
-        foreach(var field in inputs) field.TextChanged+=(_,_)=>{ClearReview();results.Rows.Clear();Update();};
+        foreach(var field in inputs) field.TextChanged+=(_,_)=>{
+            ClearReview();results.Rows.Clear();
+            if(field==sender || field==tenantInput || field==clientInput || field==backup)ResetChecks();
+            StageState(deliveryStage,"Delivery: not checked",SystemColors.ControlText);Update();
+        };
         controlled.CheckedChanged+=(_,_)=>{ClearReview();Update();};
         dialog.FormClosing+=(_,e)=>{if(busy)e.Cancel=true;};
         void Wrap()=>intro.MaximumSize=status.MaximumSize=controlled.MaximumSize=autoTrace.MaximumSize=new Size(Math.Max(200,dialog.ClientSize.Width-36),0);
         dialog.ClientSizeChanged+=(_,_)=>Wrap();Wrap();
         layout.Controls.Add(intro,0,0);layout.Controls.Add(fields,0,1);layout.Controls.Add(controlled,0,2);
-        layout.Controls.Add(autoTrace,0,3);layout.Controls.Add(status,0,4);layout.Controls.Add(resultPanel,0,5);layout.Controls.Add(buttons,0,6);
+        layout.Controls.Add(autoTrace,0,3);layout.Controls.Add(stages,0,4);layout.Controls.Add(status,0,5);
+        layout.Controls.Add(resultPanel,0,6);layout.Controls.Add(buttons,0,7);
         dialog.Controls.Add(layout);dialog.CancelButton=close;Update();dialog.ShowDialog(this);
         return Task.CompletedTask;
     }

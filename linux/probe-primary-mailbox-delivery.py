@@ -28,6 +28,7 @@ C=load("primary_probe_offline","manage-primary-mailbox-offline.py")
 P=load("primary_probe_existing","review-postfix-m365-delivery.py")
 X,A,O=C.X,C.A,C.O
 CONFIRM="SEND_REVIEWED_PRIMARY_MAILBOX_TESTS"
+RUNNING_AUTH_CONFIRM="CHECK_REVIEWED_PRIMARY_RUNNING_AUTH_WITHOUT_MAIL"
 LOCAL_CONFIRM="SEND_REVIEWED_PRIMARY_LOCAL_TEST"
 LOCAL_ACTIONS=("local-discover","local-diagnose","local-preview","local-submit","local-trace","local-mailbox")
 KEYS={"run_id","sender","internal","external","accepted_domain","backup_sha256",
@@ -204,6 +205,47 @@ def discover_recovery(req,config,queue,parent):
                 "mail_sent":False,"changes_applied":False}
     finally:
         os.close(base)
+
+
+def validate_running_auth_request(req):
+    need(type(req) is dict and set(req)=={"mailbox","tenant_id","client_id","nonce","backup_sha256"} and
+         all(type(v) is str for v in req.values()),"invalid_running_auth_request")
+    validate_recovery_discovery({k:v for k,v in req.items() if k!="backup_sha256"})
+    need(X.sha(req["backup_sha256"]),"invalid_running_auth_recovery")
+    return req
+
+
+def check_running_auth(req,config,queue,parent,confirmation,context=running_backup_context,
+                       snapshot=None,authenticate=None):
+    """Exact running configuration and one installed-service AUTH, not live pipe proof."""
+    validate_running_auth_request(req)
+    need(confirmation==RUNNING_AUTH_CONFIRM,"explicit_running_auth_confirmation_required")
+    info,verify,phase,selinux=context(req["backup_sha256"],config,queue,parent)
+    need(info["mailbox"]==req["mailbox"],"backup_mailbox_mismatch")
+    snapshot=snapshot or (C.enforcing_pem_snapshot if selinux is not None else A.installed_snapshot)
+    authenticate=authenticate or A.run_auth
+    def sample():
+        state=snapshot(req["mailbox"],req["tenant_id"],req["client_id"])
+        need(A.digest(state)==info["runtime_sha256"],"installed_runtime_changed")
+        return state
+    before=sample()
+    verify()
+    need(phase()=="after" and sample()==before,"running_route_changed_before_auth")
+    observed=False
+    try:
+        authenticate(before)
+        observed=True
+    except Exception:
+        # Never return provider responses, tokens or exception text.
+        pass
+    verify()
+    need(phase()=="after" and sample()==before,"running_route_changed_during_auth")
+    verify()
+    return {"status":"running_auth_observed" if observed else "running_auth_unverified",
+            "nonce":req["nonce"],"backup_sha256":req["backup_sha256"],
+            "runtime_sha256":info["runtime_sha256"],"route_verified":True,
+            "smtp_auth":"observed" if observed else "unverified",
+            "mail_sent":False,"changes_applied":False,"automatic_retry":False}
 
 
 def prepare(req,config,queue,parent,adapter=None):
@@ -430,7 +472,7 @@ def local_operation(action,req,config,queue,parent,expected,confirm):
 
 def main(argv=None):
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action",choices=("preview","submit","trace","discover-recovery")+LOCAL_ACTIONS)
+    parser.add_argument("action",choices=("preview","submit","trace","discover-recovery","check-running-auth")+LOCAL_ACTIONS)
     parser.add_argument("--expected-sha")
     parser.add_argument("--confirm")
     args=parser.parse_args(argv)
@@ -446,12 +488,16 @@ def main(argv=None):
         is_local=args.action in LOCAL_ACTIONS
         if args.action=="discover-recovery":
             validate_recovery_discovery(req)
+        elif args.action=="check-running-auth":
+            validate_running_auth_request(req)
         elif is_local:
             local_context(req,args.action)
         else:
             validate_request(req)
         run=req.get("run_id")
-        if args.action not in ("submit","local-submit"):
+        if args.action=="check-running-auth":
+            need(args.expected_sha is None and args.confirm==RUNNING_AUTH_CONFIRM,"approval_required")
+        elif args.action not in ("submit","local-submit"):
             need(args.expected_sha is None and args.confirm is None,"unexpected_approval")
         else:
             need(X.sha(args.expected_sha) and args.confirm==(LOCAL_CONFIRM if is_local else CONFIRM),
@@ -474,6 +520,8 @@ def main(argv=None):
                 return prepare(request,config,queue,parent)
             if args.action=="discover-recovery":
                 report=discover_recovery(req,config,queue,parent)
+            elif args.action=="check-running-auth":
+                report=check_running_auth(req,config,queue,parent,args.confirm)
             elif is_local:
                 report=local_operation(args.action,req,config,queue,parent,args.expected_sha,args.confirm)
             elif args.action=="preview":

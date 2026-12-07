@@ -693,6 +693,15 @@ internal static class EmbeddedAssets
             .Append(Encode(json)).Append("\nLMR365_PRIMARY_RECOVERY_DISCOVERY\n").ToString();
     }
 
+    internal static string BuildPrimaryRunningAuthCheck(PrimaryRunningAuthRequest request)
+    {
+        string json=request.Json();
+        return PrimaryMailboxBundle(true)
+            .Append("base64 -d <<'LMR365_PRIMARY_RUNNING_AUTH' | /usr/bin/python3 -I -B \"$work/probe-primary-mailbox-delivery.py\" check-running-auth --confirm=")
+            .Append(PrimaryRunningAuthRequest.Confirm).Append('\n')
+            .Append(Encode(json)).Append("\nLMR365_PRIMARY_RUNNING_AUTH\n").ToString();
+    }
+
     internal static string BuildPrimaryMailboxDeliveryProbe(string action,PrimaryMailboxDeliveryRequest request,
         string? sha,string? confirmation)
     {

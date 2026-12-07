@@ -59,6 +59,65 @@ internal sealed record PrimaryMailboxDeliveryRow(string Role,string Submission,s
 internal sealed record PrimaryMailboxDeliveryReceipt(string PlanSha,string? RuntimeSha,string Source,PrimaryMailboxDeliveryRow[] Rows,
     long? StartedUnix=null,string? RequestSha=null);
 
+internal sealed record PrimaryRunningAuthRequest(string Mailbox,Guid Tenant,Guid Client,string BackupSha,string Nonce)
+{
+    internal const string Confirm="CHECK_REVIEWED_PRIMARY_RUNNING_AUTH_WITHOUT_MAIL";
+    internal bool Valid()=>PrimaryMailboxRoutePreview.ValidMailbox(Mailbox) && Tenant!=Guid.Empty && Client!=Guid.Empty &&
+        PrimaryMailboxOfflineClient.IsSha(BackupSha) && PrimaryMailboxOfflineClient.IsSha(Nonce);
+    internal string Json()
+    {
+        if(!Valid())throw new ArgumentException("Exact running primary mailbox identity required.");
+        return JsonSerializer.Serialize(new {mailbox=Mailbox,tenant_id=Tenant.ToString("D"),client_id=Client.ToString("D"),
+            backup_sha256=BackupSha,nonce=Nonce});
+    }
+}
+
+internal sealed record PrimaryRunningAuthResult(string RuntimeSha,bool AuthObserved)
+{
+    internal static PrimaryRunningAuthResult Parse(string raw,PrimaryRunningAuthRequest request)
+    {
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        PrimaryMailboxDeliveryClient.Exact(root,"status","nonce","backup_sha256","runtime_sha256","route_verified",
+            "smtp_auth","mail_sent","changes_applied","automatic_retry");
+        string Read(string key)=>PrimaryMailboxDeliveryClient.Read(root,key);
+        string status=Read("status"),runtime=Read("runtime_sha256");
+        if(!request.Valid() || Read("nonce")!=request.Nonce || Read("backup_sha256")!=request.BackupSha ||
+            !PrimaryMailboxOfflineClient.IsSha(runtime) ||
+            status is not ("running_auth_observed" or "running_auth_unverified") ||
+            Read("smtp_auth")!=(status=="running_auth_observed"?"observed":"unverified") ||
+            root.GetProperty("route_verified").ValueKind!=JsonValueKind.True ||
+            root.GetProperty("mail_sent").ValueKind!=JsonValueKind.False ||
+            root.GetProperty("changes_applied").ValueKind!=JsonValueKind.False ||
+            root.GetProperty("automatic_retry").ValueKind!=JsonValueKind.False)
+            throw new InvalidDataException("Unverified primary running AUTH receipt.");
+        return new(runtime,status=="running_auth_observed");
+    }
+    internal static bool SelfTest()
+    {
+        string a=new('a',64),b=new('b',64),c=new('c',64);
+        var request=new PrimaryRunningAuthRequest("relay@example.org",Guid.Parse("11111111-1111-1111-1111-111111111111"),
+            Guid.Parse("22222222-2222-2222-2222-222222222222"),a,b);
+        string raw=JsonSerializer.Serialize(new {status="running_auth_observed",nonce=b,backup_sha256=a,
+            runtime_sha256=c,route_verified=true,smtp_auth="observed",mail_sent=false,changes_applied=false,automatic_retry=false});
+        if(Parse(raw,request)!=new PrimaryRunningAuthResult(c,true)) return false;
+        string failed=raw.Replace("running_auth_observed","running_auth_unverified")
+            .Replace("\"smtp_auth\":\"observed\"","\"smtp_auth\":\"unverified\"");
+        if(Parse(failed,request).AuthObserved)return false;
+        foreach(string bad in new[]{raw.Replace(b,a),raw.Replace(a,c),raw.Replace(c,"bad"),
+            raw.Replace("\"smtp_auth\":\"observed\"","\"smtp_auth\":\"unverified\""),
+            raw.Replace("\"route_verified\":true","\"route_verified\":false"),
+            raw.Replace("\"mail_sent\":false","\"mail_sent\":true"),
+            raw.Replace("\"changes_applied\":false","\"changes_applied\":true"),
+            raw.Replace("\"automatic_retry\":false","\"automatic_retry\":true")})
+        {
+            try{Parse(bad,request);return false;}catch(InvalidDataException){}
+        }
+        return EmbeddedAssets.BuildPrimaryRunningAuthCheck(request).Contains(
+            "check-running-auth --confirm="+PrimaryRunningAuthRequest.Confirm,StringComparison.Ordinal);
+    }
+}
+
 internal static class PrimaryMailboxDeliveryClient
 {
     internal const string Confirm="SEND_REVIEWED_PRIMARY_MAILBOX_TESTS";
@@ -209,6 +268,7 @@ internal static class PrimaryMailboxDeliveryClient
 
     internal static bool SelfTest()
     {
+        if(!PrimaryRunningAuthResult.SelfTest()) return false;
         string a=new('a',64),b=new('b',64),run=new('1',32);
         var request=new PrimaryMailboxDeliveryRequest(run,"alerts@example.org","test@example.org",
             "test@example.net","example.org",a,Guid.Parse("11111111-1111-1111-1111-111111111111"),
