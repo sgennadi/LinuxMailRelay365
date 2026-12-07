@@ -11,6 +11,7 @@ import json
 import os
 from pathlib import Path
 import pwd
+import re
 import stat
 import subprocess
 import tempfile
@@ -311,6 +312,68 @@ def installed_snapshot(mailbox, tenant, client):
         raise Refused("primary_runtime_not_verified") from None
 
 
+AUTH_FAILURES = frozenset(("signing_failed","entra_token_rejected","entra_token_temporary",
+    "entra_unreachable","entra_token_missing","tls_certificate_untrusted","starttls_missing",
+    "xoauth2_missing","exchange_auth_rejected","exchange_auth_temporary",
+    "exchange_connection_unavailable","diagnostic_unavailable","auth_unverified"))
+
+
+class AuthDiagnosticFailure(Refused):
+    def __init__(self, message, reason):
+        super().__init__(message)
+        self.reason = reason if reason in AUTH_FAILURES else "auth_unverified"
+
+
+def auth_failure_reason(error):
+    # Do not use str(error): it may contain a token or other private data.
+    return error.reason if isinstance(error, AuthDiagnosticFailure) else "auth_unverified"
+
+
+def classify_auth_result(result):
+    """Allowlist the installed transport's sanitized failure formats.
+
+    Never forward child output or infer an exact tenant/mailbox setting from
+    a generic HTTP or SMTP rejection. Unknown formats remain unverified.
+    """
+    if (result.returncode != 75 or result.stdout != b"" or
+            type(result.stderr) is not bytes or not 0 < len(result.stderr) <= 512):
+        return "auth_unverified"
+    raw = result.stderr
+    if raw == b"4.3.0 OpenSSL operation failed; verify the certificate and key\n":
+        return "signing_failed"
+    match = re.fullmatch(rb"4\.3\.0 Entra token endpoint HTTP ([45][0-9]{2})\n", raw)
+    if match:
+        code = int(match[1])
+        return "entra_token_temporary" if code in (408,429) or code >= 500 else "entra_token_rejected"
+    if raw in (b"4.3.0 Cannot reach Entra token endpoint: URLError\n",
+               b"4.3.0 Cannot reach Entra token endpoint: TimeoutError\n"):
+        return "entra_unreachable"
+    if raw == b"4.3.0 Entra did not issue an access token\n":
+        return "entra_token_missing"
+    # OSError-derived TLS exceptions contain OS/provider detail. Only the
+    # exception class prefix is used; no detail leaves the Linux process.
+    if re.fullmatch(rb"4\.3\.0 SSLCertVerificationError: [^\r\n]*\n", raw):
+        return "tls_certificate_untrusted"
+    if raw == b"4.3.0 Microsoft 365 did not offer STARTTLS\n":
+        return "starttls_missing"
+    if raw == b"4.3.0 Microsoft 365 did not advertise AUTH XOAUTH2\n":
+        return "xoauth2_missing"
+    if raw == b"4.3.0 Microsoft 365 rejected staged XOAUTH2 token (334)\n":
+        return "exchange_auth_rejected"
+    match = re.fullmatch(rb"4\.3\.0 Microsoft 365 staged XOAUTH2 authentication failed \(SMTP ([45][0-9]{2})\)\n", raw)
+    if match:
+        return "exchange_auth_temporary" if match[1].startswith(b"4") else "exchange_auth_rejected"
+    if re.fullmatch(rb"4\.3\.0 (?:ConnectionRefusedError|TimeoutError|gaierror|ConnectionResetError): [^\r\n]*\n", raw):
+        return "exchange_connection_unavailable"
+    return "auth_unverified"
+
+
+def require_auth_result(result, message):
+    if result.returncode == 0 and result.stdout == SUCCESS and result.stderr == b"":
+        return
+    raise AuthDiagnosticFailure(message, classify_auth_result(result))
+
+
 def run_auth(state, runner=subprocess.run):
     uid,gid = state["uid"],state["gid"]
     drop=service_privilege_drop(uid,gid,state["groups"])
@@ -322,9 +385,8 @@ def run_auth(state, runner=subprocess.run):
         result = runner(args,input=b"",stdout=subprocess.PIPE,stderr=subprocess.PIPE,
                         timeout=120,check=False,env=dict(ENV),cwd="/",preexec_fn=drop)
     except (OSError,subprocess.SubprocessError):
-        raise Refused("primary_smtp_auth_unavailable") from None
-    need(result.returncode == 0 and result.stdout == SUCCESS and not result.stderr,
-         "primary_smtp_auth_not_verified")
+        raise AuthDiagnosticFailure("primary_smtp_auth_unavailable", "diagnostic_unavailable") from None
+    require_auth_result(result, "primary_smtp_auth_not_verified")
 
 
 class RuntimeGuard:

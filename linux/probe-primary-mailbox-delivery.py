@@ -232,19 +232,19 @@ def check_running_auth(req,config,queue,parent,confirmation,context=running_back
     verify()
     need(phase()=="after" and sample()==before,"running_route_changed_before_auth")
     observed=False
+    reason="none"
     try:
         authenticate(before)
         observed=True
-    except Exception:
-        # Never return provider responses, tokens or exception text.
-        pass
+    except Exception as exc:
+        reason=A.auth_failure_reason(exc)
     verify()
     need(phase()=="after" and sample()==before,"running_route_changed_during_auth")
     verify()
     return {"status":"running_auth_observed" if observed else "running_auth_unverified",
             "nonce":req["nonce"],"backup_sha256":req["backup_sha256"],
             "runtime_sha256":info["runtime_sha256"],"route_verified":True,
-            "smtp_auth":"observed" if observed else "unverified",
+            "smtp_auth":"observed" if observed else "unverified","diagnostic":reason,
             "mail_sent":False,"changes_applied":False,"automatic_retry":False}
 
 

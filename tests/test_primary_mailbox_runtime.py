@@ -109,6 +109,36 @@ class RuntimeGuardTests(unittest.TestCase):
             with self.assertRaises(A.Refused):
                 A.run_auth(self.state,runner)
 
+    def test_safe_auth_failure_classification_never_exports_raw_child_data(self):
+        cases = (
+            (b"4.3.0 OpenSSL operation failed; verify the certificate and key\n", "signing_failed"),
+            (b"4.3.0 Entra token endpoint HTTP 401\n", "entra_token_rejected"),
+            (b"4.3.0 Entra token endpoint HTTP 429\n", "entra_token_temporary"),
+            (b"4.3.0 Entra token endpoint HTTP 503\n", "entra_token_temporary"),
+            (b"4.3.0 Cannot reach Entra token endpoint: URLError\n", "entra_unreachable"),
+            (b"4.3.0 Entra did not issue an access token\n", "entra_token_missing"),
+            (b"4.3.0 SSLCertVerificationError: private detail\n", "tls_certificate_untrusted"),
+            (b"4.3.0 Microsoft 365 did not offer STARTTLS\n", "starttls_missing"),
+            (b"4.3.0 Microsoft 365 did not advertise AUTH XOAUTH2\n", "xoauth2_missing"),
+            (b"4.3.0 Microsoft 365 rejected staged XOAUTH2 token (334)\n", "exchange_auth_rejected"),
+            (b"4.3.0 Microsoft 365 staged XOAUTH2 authentication failed (SMTP 535)\n", "exchange_auth_rejected"),
+            (b"4.3.0 Microsoft 365 staged XOAUTH2 authentication failed (SMTP 454)\n", "exchange_auth_temporary"),
+            (b"4.3.0 ConnectionRefusedError: private detail\n", "exchange_connection_unavailable"),
+            (b"token=private detail\n", "auth_unverified"),
+            (b"4.3.0 Entra token endpoint HTTP 401\nprivate detail\n", "auth_unverified"))
+        for raw, expected in cases:
+            result=Mock(returncode=75,stdout=b"",stderr=raw)
+            self.assertEqual(A.classify_auth_result(result),expected)
+            with self.assertRaises(A.Refused) as raised:
+                A.require_auth_result(result,"generic failure")
+            self.assertEqual(A.auth_failure_reason(raised.exception),expected)
+            self.assertEqual(str(raised.exception),"generic failure")
+        for result in (Mock(returncode=0,stdout=b"",stderr=cases[0][0]),
+                       Mock(returncode=75,stdout=b"private",stderr=cases[0][0]),
+                       Mock(returncode=75,stdout=b"",stderr=b"x"*513)):
+            self.assertEqual(A.classify_auth_result(result),"auth_unverified")
+        self.assertEqual(A.auth_failure_reason(RuntimeError("private detail")),"auth_unverified")
+
     def test_runtime_snapshot_matches_bundle_and_exact_identity(self):
         account=Mock(pw_name="m365mailer",pw_uid=998,pw_gid=998)
         group=Mock(gr_gid=998)

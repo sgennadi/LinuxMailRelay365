@@ -263,8 +263,7 @@ internal sealed partial class MainForm
                     details.Text="Recovery SHA-256: "+revision+Environment.NewLine+
                         "Installed runtime SHA-256: "+receipt.RuntimeSha+Environment.NewLine+
                         "Primary Postfix is active and its exact applied configuration was rechecked."+Environment.NewLine+
-                        (receipt.AuthObserved?"Installed-service Microsoft 365 STARTTLS and XOAUTH2 observed.":
-                        "Microsoft 365 AUTH unavailable or rejected; inspect tenant permissions, certificate, outbound TLS and connectivity.")+
+                        "Diagnostic: "+receipt.Diagnostic+Environment.NewLine+OAuthAuthDiagnostic.Guidance(receipt.Diagnostic)+
                         Environment.NewLine+"Live Postfix pipe, recipients and inbox delivery are not verified. No automatic retry.";
                     SetStatus(receipt.AuthObserved?"No-mail checks observed; independent delivery review still required.":
                         "Applied configuration observed; Microsoft 365 AUTH not verified.",receipt.AuthObserved?Color.SeaGreen:Color.DarkOrange);

@@ -503,7 +503,7 @@ internal static class EmbeddedAssets
     }
 
     internal static string BuildSidecarOAuthAuthOnly(string mailbox, Guid tenant, Guid client,
-        string certificateSha, string nonce, string confirmation)
+        string certificateSha, string nonce, string confirmation,bool diagnostic=false)
     {
         if (confirmation != PrimaryMailboxOfflineClient.SidecarAuthOnly ||
             !PrimaryMailboxOfflineClient.IsSha(certificateSha))
@@ -518,7 +518,7 @@ internal static class EmbeddedAssets
         script.Append("base64 -d > \"$work/").Append(file).Append("\" <<'LMR365_SIDECAR_AUTH_ASSET'\n")
             .Append(Encode(Text("LinuxMailRelay365.linux." + file))).Append("\nLMR365_SIDECAR_AUTH_ASSET\n");
         return script.Append("/usr/bin/python3 -I -B \"$work/").Append(file).Append("\" ")
-            .Append(args).Append(" --certificate-sha=").Append(certificateSha).Append('\n').ToString();
+            .Append(args).Append(" --certificate-sha=").Append(certificateSha).Append(diagnostic?" --diagnostic":"").Append('\n').ToString();
     }
 
     internal static string BuildSidecarDeliveryRouteReview(string mailbox, Guid tenant, Guid client,

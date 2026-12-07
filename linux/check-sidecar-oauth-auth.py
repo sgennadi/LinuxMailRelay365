@@ -4,6 +4,7 @@ import argparse
 import grp
 import hashlib
 import importlib.util
+import json
 import os
 from pathlib import Path
 import pwd
@@ -92,27 +93,34 @@ def run_auth(state, runner=subprocess.run):
         done = runner(argv, input=b"", stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                       timeout=120, check=False, env=dict(A.ENV), cwd="/", preexec_fn=drop)
     except (OSError, subprocess.SubprocessError):
-        raise A.Refused("sidecar_smtp_auth_unavailable") from None
-    A.need(done.returncode == 0 and done.stdout == A.SUCCESS and not done.stderr,
-           "sidecar_smtp_auth_not_verified")
+        raise A.AuthDiagnosticFailure("sidecar_smtp_auth_unavailable", "diagnostic_unavailable") from None
+    A.require_auth_result(done, "sidecar_smtp_auth_not_verified")
 
 
 def observe(mailbox, tenant, client, certificate_sha, confirmation,
-            sample=snapshot, authenticate=run_auth):
+            sample=snapshot, authenticate=run_auth, diagnostic=False):
     A.need(confirmation == CONFIRM, "explicit_sidecar_auth_confirmation_required")
     before = sample(mailbox, tenant, client, certificate_sha)
     A.need(before.get("target") == "sidecar" and
            before.get("certificate_sha256") == certificate_sha, "sidecar_snapshot_mismatch")
-    authenticate(before)
+    reason = "none"
+    try:
+        authenticate(before)
+    except Exception as exc:
+        if not diagnostic:
+            raise
+        reason = A.auth_failure_reason(exc)
     A.need(sample(mailbox, tenant, client, certificate_sha) == before,
            "sidecar_runtime_changed_during_auth")
-    return A.digest(before)
+    runtime = A.digest(before)
+    return (runtime, reason) if diagnostic else runtime
 
 
 def main(argv=None):
     parser = argparse.ArgumentParser()
     for name in ("mailbox", "tenant-id", "client-id", "certificate-sha", "nonce", "confirm"):
         parser.add_argument("--" + name, required=True)
+    parser.add_argument("--diagnostic", action="store_true")
     args = parser.parse_args(argv)
     try:
         A.need(A.R.SHA.fullmatch(args.nonce) is not None, "invalid_nonce")
@@ -123,9 +131,16 @@ def main(argv=None):
         fd = A.T.lock()
         try:
             runtime = observe(args.mailbox, args.tenant_id, args.client_id,
-                              args.certificate_sha, args.confirm)
+                              args.certificate_sha, args.confirm, diagnostic=args.diagnostic)
         finally:
             os.close(fd)
+        if args.diagnostic:
+            runtime, reason = runtime
+            print(json.dumps({"status": "auth_only_observed" if reason == "none" else "auth_only_unverified",
+                              "nonce": args.nonce, "certificate_sha256": args.certificate_sha,
+                              "runtime_sha256": runtime, "diagnostic": reason,
+                              "mail_sent": False, "changes_applied": False, "automatic_retry": False}))
+            return 0
         for name, value in (("STATUS", "auth_only_observed"), ("NONCE", args.nonce),
                             ("CERT_SHA256", args.certificate_sha), ("RUNTIME_SHA256", runtime),
                             ("SMTP_AUTH", "observed"), ("POSTFIX_CHANGED", "no"),

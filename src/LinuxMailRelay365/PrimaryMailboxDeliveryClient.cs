@@ -72,26 +72,55 @@ internal sealed record PrimaryRunningAuthRequest(string Mailbox,Guid Tenant,Guid
     }
 }
 
-internal sealed record PrimaryRunningAuthResult(string RuntimeSha,bool AuthObserved)
+internal static class OAuthAuthDiagnostic
+{
+    internal static bool Valid(string reason,bool observed)=>observed?reason=="none":reason is
+        "signing_failed" or "entra_token_rejected" or "entra_token_temporary" or
+        "entra_unreachable" or "entra_token_missing" or "tls_certificate_untrusted" or
+        "starttls_missing" or "xoauth2_missing" or "exchange_auth_rejected" or
+        "exchange_auth_temporary" or "exchange_connection_unavailable" or
+        "diagnostic_unavailable" or "auth_unverified";
+
+    internal static string Guidance(string reason)=>reason switch
+    {
+        "none"=>"Installed-service Microsoft 365 STARTTLS and XOAUTH2 observed.",
+        "signing_failed"=>"Local certificate/signing failed. Verify the installed certificate/key pair, permissions, validity and hardware signer if selected.",
+        "entra_token_rejected"=>"Entra rejected the token request. Check the selected tenant and application IDs, uploaded public certificate, validity and service principal. Review Entra sign-in logs for the exact cause.",
+        "entra_token_temporary"=>"Entra token service returned a temporary HTTP error or throttling. Check service status and sign-in logs before another manual test.",
+        "entra_unreachable"=>"Entra token endpoint unavailable. Check Linux DNS, HTTPS connectivity, CA trust and proxy policy.",
+        "entra_token_missing"=>"Entra response did not contain an access token. Verify application configuration and review tenant sign-in logs.",
+        "tls_certificate_untrusted"=>"TLS certificate verification failed. Check the Linux CA bundle, system time and TLS inspection policy. Do not disable certificate validation.",
+        "starttls_missing"=>"Microsoft 365 SMTP STARTTLS was not offered. Check the outbound SMTP endpoint, firewall and any intervening proxy.",
+        "xoauth2_missing"=>"Exchange did not advertise XOAUTH2 after STARTTLS. Verify the endpoint and SMTP AUTH configuration.",
+        "exchange_auth_rejected"=>"Exchange rejected XOAUTH2. Check SMTP.SendAsApp application permission and consent, Exchange service principal registration, mailbox access and effective SMTP AUTH policy. The exact cause requires tenant evidence.",
+        "exchange_auth_temporary"=>"Exchange returned a temporary SMTP AUTH failure. Check service health and throttling before another manual test.",
+        "exchange_connection_unavailable"=>"SMTP connection could not be completed. Check Linux DNS and outbound TCP 587, firewall and proxy policy.",
+        "diagnostic_unavailable"=>"The installed-service diagnostic could not complete. Check its service account, executable availability and timeout.",
+        _=>"Authentication not verified. Review certificate, tenant, app permissions, mailbox access and connectivity; no precise cause was established."
+    };
+}
+
+internal sealed record PrimaryRunningAuthResult(string RuntimeSha,bool AuthObserved,string Diagnostic)
 {
     internal static PrimaryRunningAuthResult Parse(string raw,PrimaryRunningAuthRequest request)
     {
         using var doc=PrimaryMailboxDeliveryClient.Document(raw);
         var root=doc.RootElement;
         PrimaryMailboxDeliveryClient.Exact(root,"status","nonce","backup_sha256","runtime_sha256","route_verified",
-            "smtp_auth","mail_sent","changes_applied","automatic_retry");
+            "smtp_auth","mail_sent","changes_applied","automatic_retry","diagnostic");
         string Read(string key)=>PrimaryMailboxDeliveryClient.Read(root,key);
-        string status=Read("status"),runtime=Read("runtime_sha256");
+        string status=Read("status"),runtime=Read("runtime_sha256"),diagnostic=Read("diagnostic");
         if(!request.Valid() || Read("nonce")!=request.Nonce || Read("backup_sha256")!=request.BackupSha ||
             !PrimaryMailboxOfflineClient.IsSha(runtime) ||
             status is not ("running_auth_observed" or "running_auth_unverified") ||
             Read("smtp_auth")!=(status=="running_auth_observed"?"observed":"unverified") ||
+            !OAuthAuthDiagnostic.Valid(diagnostic,status=="running_auth_observed") ||
             root.GetProperty("route_verified").ValueKind!=JsonValueKind.True ||
             root.GetProperty("mail_sent").ValueKind!=JsonValueKind.False ||
             root.GetProperty("changes_applied").ValueKind!=JsonValueKind.False ||
             root.GetProperty("automatic_retry").ValueKind!=JsonValueKind.False)
             throw new InvalidDataException("Unverified primary running AUTH receipt.");
-        return new(runtime,status=="running_auth_observed");
+        return new(runtime,status=="running_auth_observed",diagnostic);
     }
     internal static bool SelfTest()
     {
@@ -99,12 +128,15 @@ internal sealed record PrimaryRunningAuthResult(string RuntimeSha,bool AuthObser
         var request=new PrimaryRunningAuthRequest("relay@example.org",Guid.Parse("11111111-1111-1111-1111-111111111111"),
             Guid.Parse("22222222-2222-2222-2222-222222222222"),a,b);
         string raw=JsonSerializer.Serialize(new {status="running_auth_observed",nonce=b,backup_sha256=a,
-            runtime_sha256=c,route_verified=true,smtp_auth="observed",mail_sent=false,changes_applied=false,automatic_retry=false});
-        if(Parse(raw,request)!=new PrimaryRunningAuthResult(c,true)) return false;
+            runtime_sha256=c,route_verified=true,smtp_auth="observed",diagnostic="none",mail_sent=false,changes_applied=false,automatic_retry=false});
+        if(Parse(raw,request)!=new PrimaryRunningAuthResult(c,true,"none")) return false;
         string failed=raw.Replace("running_auth_observed","running_auth_unverified")
-            .Replace("\"smtp_auth\":\"observed\"","\"smtp_auth\":\"unverified\"");
-        if(Parse(failed,request).AuthObserved)return false;
+            .Replace("\"smtp_auth\":\"observed\"","\"smtp_auth\":\"unverified\"")
+            .Replace("\"diagnostic\":\"none\"","\"diagnostic\":\"exchange_auth_rejected\"");
+        if(Parse(failed,request).AuthObserved || Parse(failed,request).Diagnostic!="exchange_auth_rejected")return false;
         foreach(string bad in new[]{raw.Replace(b,a),raw.Replace(a,c),raw.Replace(c,"bad"),
+            raw.Replace("\"diagnostic\":\"none\"","\"diagnostic\":\"auth_unverified\""),
+            failed.Replace("exchange_auth_rejected","none"),failed.Replace("exchange_auth_rejected","secret_detail"),
             raw.Replace("\"smtp_auth\":\"observed\"","\"smtp_auth\":\"unverified\""),
             raw.Replace("\"route_verified\":true","\"route_verified\":false"),
             raw.Replace("\"mail_sent\":false","\"mail_sent\":true"),

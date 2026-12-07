@@ -415,14 +415,15 @@ internal sealed partial class MainForm
                         throw new InvalidOperationException("Ingress selection changed.");
                     string nonce=Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
                     string script=EmbeddedAssets.BuildSidecarOAuthAuthOnly(sender,chosen.Tenant,chosen.Client,
-                        chosen.Certificate.Sha256,nonce,PrimaryMailboxOfflineClient.SidecarAuthOnly);
+                        chosen.Certificate.Sha256,nonce,PrimaryMailboxOfflineClient.SidecarAuthOnly,diagnostic:true);
                     var result=endpoint.Username=="root"
                         ? await SshRemote.ExecuteAsync(endpoint,"bash -s",script,TimeSpan.FromMinutes(4))
                         : await SshRemote.RunRootScriptAsync(endpoint,script,TimeSpan.FromMinutes(4));
                     Fresh();
-                    if(result.ExitCode!=0 || PrimaryMailboxOfflineClient.ParseSidecarAuthOnly(
-                        result.StdOut,nonce,chosen.Certificate.Sha256)!=observed.RuntimeSha)
-                        throw new InvalidDataException("Upstream AUTH or exact runtime not verified.");
+                    if(result.ExitCode!=0)throw new InvalidDataException("Upstream diagnostic unavailable.");
+                    var upstream=SidecarUpstreamAuthResult.Parse(result.StdOut,nonce,chosen.Certificate.Sha256);
+                    if(upstream.RuntimeSha!=observed.RuntimeSha)
+                        throw new InvalidDataException("Exact upstream runtime not verified.");
                     // Re-observe the route after the independently checked OAuth session.
                     string routeNonce=Convert.ToHexString(System.Security.Cryptography.RandomNumberGenerator.GetBytes(32)).ToLowerInvariant();
                     string routeScript=EmbeddedAssets.BuildSidecarDeliveryRouteReview(sender,chosen.Tenant,chosen.Client,
@@ -438,9 +439,12 @@ internal sealed partial class MainForm
                         StageState(linuxStage,"Linux / Postfix: changed or unverified",Color.DarkOrange);
                         throw new InvalidDataException("Route changed during no-mail checks.");
                     }
-                    StageState(upstreamStage,"Microsoft 365 OAuth: observed",Color.SeaGreen);
-                    SetStatus("Applicable no-mail checks observed. Actual message delivery is not verified.",Color.SeaGreen);
-                    details.AppendText(Environment.NewLine+"Microsoft 365 SMTP AUTH observed for the exact Sidecar runtime."+
+                    StageState(upstreamStage,upstream.AuthObserved?"Microsoft 365 OAuth: observed":"Microsoft 365 OAuth: unverified",
+                        upstream.AuthObserved?Color.SeaGreen:Color.DarkOrange);
+                    SetStatus(upstream.AuthObserved?"Applicable no-mail checks observed. Actual message delivery is not verified.":
+                        "Sidecar route observed; Microsoft 365 AUTH not verified.",upstream.AuthObserved?Color.SeaGreen:Color.DarkOrange);
+                    details.AppendText(Environment.NewLine+"Diagnostic: "+upstream.Diagnostic+Environment.NewLine+
+                        OAuthAuthDiagnostic.Guidance(upstream.Diagnostic)+
                         Environment.NewLine+"No message submitted. Independent delivery review remains required.");
                 }
                 catch

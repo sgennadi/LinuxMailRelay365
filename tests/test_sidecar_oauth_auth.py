@@ -30,6 +30,22 @@ class SidecarAuthTests(unittest.TestCase):
             S.observe(*args, "wrong", sample=never, authenticate=Mock())
         never.assert_not_called()
 
+    def test_optional_diagnostics_require_stable_runtime_even_on_failure(self):
+        state={"target":"sidecar","certificate_sha256":"a"*64,"runtime":"one"}
+        args=("a@example.org","tenant","app","a"*64,S.CONFIRM)
+        auth=Mock(side_effect=S.A.AuthDiagnosticFailure("private detail","entra_token_rejected"))
+        sample=Mock(return_value=state)
+        result=S.observe(*args,sample=sample,authenticate=auth,diagnostic=True)
+        self.assertEqual(result,(S.A.digest(state),"entra_token_rejected"))
+        self.assertNotIn("private detail",repr(result))
+        self.assertEqual(sample.call_count,2)
+        auth.assert_called_once_with(state)
+        with self.assertRaises(S.A.Refused):
+            S.observe(*args,sample=sample,authenticate=auth)
+        with self.assertRaises(S.A.Refused):
+            S.observe(*args,sample=Mock(side_effect=[state,dict(state,runtime="two")]),
+                      authenticate=auth,diagnostic=True)
+
     def test_managed_tpm_scope_rejects_primary_and_unmanaged_providers(self):
         root = S.ROOT
         identity = {"tenant_id": "11111111-1111-1111-1111-111111111111",

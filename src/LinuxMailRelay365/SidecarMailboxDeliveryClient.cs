@@ -225,6 +225,48 @@ internal sealed record SidecarDeliveryReceipt(string PlanSha,int? Port,string? R
     SidecarDeliveryRow[] Rows,long? StartedUnix=null,string? RequestSha=null,
     string? TlsCertificateSha=null,string? TlsAuthMechanism=null);
 
+internal sealed record SidecarUpstreamAuthResult(string RuntimeSha,bool AuthObserved,string Diagnostic)
+{
+    internal static SidecarUpstreamAuthResult Parse(string raw,string nonce,string certificateSha)
+    {
+        using var doc=PrimaryMailboxDeliveryClient.Document(raw);
+        var root=doc.RootElement;
+        PrimaryMailboxDeliveryClient.Exact(root,"status","nonce","certificate_sha256","runtime_sha256",
+            "diagnostic","mail_sent","changes_applied","automatic_retry");
+        string Read(string key)=>PrimaryMailboxDeliveryClient.Read(root,key);
+        string status=Read("status"),runtime=Read("runtime_sha256"),reason=Read("diagnostic");
+        if(!PrimaryMailboxOfflineClient.IsSha(nonce) || !PrimaryMailboxOfflineClient.IsSha(certificateSha) ||
+            Read("nonce")!=nonce || Read("certificate_sha256")!=certificateSha ||
+            !PrimaryMailboxOfflineClient.IsSha(runtime) || status is not ("auth_only_observed" or "auth_only_unverified") ||
+            !OAuthAuthDiagnostic.Valid(reason,status=="auth_only_observed") ||
+            root.GetProperty("mail_sent").ValueKind!=JsonValueKind.False ||
+            root.GetProperty("changes_applied").ValueKind!=JsonValueKind.False ||
+            root.GetProperty("automatic_retry").ValueKind!=JsonValueKind.False)
+            throw new InvalidDataException("Unverified Sidecar upstream AUTH receipt.");
+        return new(runtime,status=="auth_only_observed",reason);
+    }
+    internal static bool SelfTest()
+    {
+        string a=new('a',64),b=new('b',64),c=new('c',64);
+        string raw=JsonSerializer.Serialize(new {status="auth_only_observed",nonce=a,certificate_sha256=b,
+            runtime_sha256=c,diagnostic="none",mail_sent=false,changes_applied=false,automatic_retry=false});
+        if(Parse(raw,a,b)!=new SidecarUpstreamAuthResult(c,true,"none"))return false;
+        string failed=raw.Replace("auth_only_observed","auth_only_unverified")
+            .Replace("\"diagnostic\":\"none\"","\"diagnostic\":\"entra_token_rejected\"");
+        if(Parse(failed,a,b)!=new SidecarUpstreamAuthResult(c,false,"entra_token_rejected"))return false;
+        foreach(string bad in new[]{raw.Replace(a,c),raw.Replace(b,c),raw.Replace(c,"bad"),
+            raw.Replace("\"diagnostic\":\"none\"","\"diagnostic\":\"entra_token_rejected\""),
+            failed.Replace("entra_token_rejected","none"),failed.Replace("entra_token_rejected","secret_detail"),
+            raw.Replace("\"mail_sent\":false","\"mail_sent\":true"),
+            raw.Replace("\"changes_applied\":false","\"changes_applied\":true"),
+            raw.Replace("\"automatic_retry\":false","\"automatic_retry\":true")})
+        {
+            try{Parse(bad,a,b);return false;}catch(InvalidDataException){}
+        }
+        return true;
+    }
+}
+
 internal static class SidecarMailboxDeliveryClient
 {
     internal const string Confirm="SEND_REVIEWED_SIDECAR_MAILBOX_TESTS";
@@ -361,7 +403,7 @@ internal static class SidecarMailboxDeliveryClient
 
     internal static bool SelfTest()
     {
-        if(!SidecarIngressObservation.SelfTest() || !SidecarClientAuthResult.SelfTest()) return false;
+        if(!SidecarIngressObservation.SelfTest() || !SidecarClientAuthResult.SelfTest() || !SidecarUpstreamAuthResult.SelfTest()) return false;
         string a=new('a',64),b=new('b',64),run=new('1',32);
         var req=new SidecarMailboxDeliveryRequest(run,"alerts@example.org","test@example.org","test@example.net",
             "example.org",a,Guid.Parse("11111111-1111-1111-1111-111111111111"),

@@ -47,9 +47,19 @@ class PrimaryRunningAuthTests(unittest.TestCase):
         self.auth.side_effect=RuntimeError("private-provider-detail")
         result=self.check()
         self.assertEqual(result["smtp_auth"],"unverified")
+        self.assertEqual(result["diagnostic"],"auth_unverified")
         self.assertTrue(result["route_verified"])
         self.assertNotIn("private-provider-detail",repr(result))
         self.auth.assert_called_once()
+
+    def test_allowlisted_diagnosis_only_after_route_revalidation(self):
+        self.auth.side_effect=M.A.AuthDiagnosticFailure("private detail","exchange_auth_rejected")
+        result=self.check()
+        self.assertEqual(result["diagnostic"],"exchange_auth_rejected")
+        self.assertNotIn("private detail",repr(result))
+        self.snapshot.side_effect=[self.state,self.state,{"version":2}]
+        with self.assertRaises(ValueError):
+            self.check()
 
     def test_wrong_approval_or_runtime_never_reaches_auth(self):
         with self.assertRaises(ValueError):
