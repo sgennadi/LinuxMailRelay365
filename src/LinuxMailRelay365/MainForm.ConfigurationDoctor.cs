@@ -80,10 +80,29 @@ internal sealed partial class MainForm
                     "Observed"=>Color.DarkGreen,"Review"=>Color.DarkOrange,
                     _=>SystemColors.ControlText};
         }
+        var repair=new Button {Text="Configuration Repair Plan...",AutoSize=true};
         var copy=new Button {Text="Copy diagnostic report",AutoSize=true};
         var close=new Button {Text="Close",AutoSize=true,DialogResult=DialogResult.Cancel};
         var buttons=new FlowLayoutPanel {Dock=DockStyle.Fill,AutoSize=true,WrapContents=true};
-        buttons.Controls.AddRange([copy,close]);
+        buttons.Controls.AddRange([repair,copy,close]);
+        repair.Click+=(_,_)=>{
+            try
+            {
+                Guard();
+                if(OpenConfigurationRepairPlan(modal,chosen,inventory,comparison,now,Guard))
+                {
+                    // A write was attempted, even if its final state is unknown.
+                    // Do not keep displaying the preceding Doctor snapshot.
+                    ClearExistingOAuthReviewEvidence();cloudSnapshotSelection=null;
+                    modal.Close();
+                }
+            }
+            catch(Exception)
+            {
+                MessageBox.Show(modal,"Repair plan unavailable or selection expired. Refresh Configuration Doctor.",
+                    "Configuration Doctor",MessageBoxButtons.OK,MessageBoxIcon.Warning);
+            }
+        };
         copy.Click+=(_,_)=>{
             try
             {

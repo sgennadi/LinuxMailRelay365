@@ -34,6 +34,35 @@ class CloudObjectsIdentityContracts(unittest.TestCase):
         self.assertIn("not proof of a mailbox restriction",model)
         self.assertIn("ConfigurationDoctor.SelfTest",(src/"Program.cs").read_text(encoding="utf-8"))
 
+    def test_repair_plan_only_executes_fresh_mailbox_policy_change(self):
+        src=FORM.parent
+        ui=(src/"MainForm.ConfigurationRepairPlan.cs").read_text(encoding="utf-8")
+        model=(src/"ConfigurationRepairPlan.cs").read_text(encoding="utf-8")
+        doctor=(src/"MainForm.ConfigurationDoctor.cs").read_text(encoding="utf-8")
+        program=(src/"Program.cs").read_text(encoding="utf-8")
+        self.assertIn("OpenConfigurationRepairPlan",doctor)
+        self.assertIn("ClearExistingOAuthReviewEvidence();cloudSnapshotSelection=null;",doctor)
+        self.assertIn("modal.Close()",doctor)
+        self.assertIn("ConfigurationRepairPlan.SelfTest",program)
+        for marker in ("ConfigurationRepairPlan.Build", "TimeSpan.FromMinutes(5)",
+                       "RunPrimaryCloudMailboxAsync(chosen.Tenant,chosen.Certificate.Mailbox,displayName,\"Inspect\")",
+                       "plan.AcceptsPreview(preview)", "ConfirmDestructive(", "attempted=true",
+                       '"EnableSmtp",preview', "No automatic retry", "Guard();"):
+            self.assertIn(marker,ui)
+        self.assertLess(ui.index(',"Inspect")'),ui.index("ConfirmDestructive("))
+        self.assertLess(ui.index("ConfirmDestructive("),ui.index("attempted=true"))
+        self.assertLess(ui.index("attempted=true"),ui.index('"EnableSmtp",preview'))
+        self.assertEqual(ui.count('"EnableSmtp",preview'),1)
+        for marker in ("preview.CanReviewWrite", "preview.MailboxPolicy==MailboxPolicy",
+                       "preview.OrganizationPolicy==OrganizationPolicy", "preview.EffectivePolicy==\"disabled\"",
+                       "preview.Address==Mailbox","preview.MailboxGuid",
+                       "audit.MailboxIdentity==\"verified\"", "audit.EffectivePolicy==\"disabled\""):
+            self.assertIn(marker,model)
+        for forbidden in ("New-Mailbox", "Set-TransportConfig", "New-ServicePrincipal",
+                          "New-ManagementRoleAssignment", "SetupM365Async(", "PrepareAsync(",
+                          "BuildLinuxBundle(", "SendTestAsync(", '"Create",'):
+            self.assertNotIn(forbidden,ui)
+
     def test_ssh_and_m365_identity_do_not_cross_tenants_or_apps(self):
         source = FORM.read_text(encoding="utf-8")
         self.assertIn("string requestedClientField = existingAppId.Text.Trim();", source)
