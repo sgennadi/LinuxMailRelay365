@@ -63,6 +63,31 @@ class CloudObjectsIdentityContracts(unittest.TestCase):
                           "BuildLinuxBundle(", "SendTestAsync(", '"Create",'):
             self.assertNotIn(forbidden,ui)
 
+    def test_repair_scope_reuses_guarded_single_mailbox_manager(self):
+        src=FORM.parent
+        ui=(src/"MainForm.ConfigurationRepairPlan.cs").read_text(encoding="utf-8")
+        model=(src/"ConfigurationRepairPlan.cs").read_text(encoding="utf-8")
+        block=ui.split("scope.Click+=async",1)[1].split("void Wrap()",1)[0]
+        self.assertLess(block.index("RunMailboxSmtpScopeAsync(req,null"),block.index("ConfirmDestructive("))
+        self.assertLess(block.index("ConfirmDestructive("),block.index("attempted=true"))
+        self.assertLess(block.index("attempted=true"),block.index("RunMailboxSmtpScopeAsync(req,preview"))
+        self.assertEqual(block.count("RunMailboxSmtpScopeAsync(req,preview"),1)
+        self.assertGreaterEqual(block.count("await CheckGraph()"),2)
+        self.assertGreaterEqual(block.count("await CheckLinux()"),4)
+        self.assertIn("inspectSmtpGrant:true",block)
+        self.assertIn("plan.AcceptsScopePreview(req,preview)",block)
+        self.assertIn("SMTP AUTH policy unchanged",block)
+        self.assertIn('inventory.SmtpAppGrant=="not_granted"',model)
+        self.assertIn('graph.SmtpAppGrant=="not_granted"',model)
+        self.assertIn('!req.EnableMailboxSmtp',model)
+        self.assertIn('!preview.EnableMailboxSmtp',model)
+        self.assertIn('preview.Principal=="create" && preview.ExistingRoles==0',model)
+        self.assertIn('preview.Principal=="reuse"',model)
+        self.assertIn("preview.ExistingInScope==0",model)
+        self.assertIn("preview.ScopeName==req.ScopeName(preview.MailboxGuid)",model)
+        self.assertIn("preview.MailboxPolicy==MailboxPolicy",model)
+        self.assertIn("No automatic retry",block)
+
     def test_ssh_and_m365_identity_do_not_cross_tenants_or_apps(self):
         source = FORM.read_text(encoding="utf-8")
         self.assertIn("string requestedClientField = existingAppId.Text.Trim();", source)

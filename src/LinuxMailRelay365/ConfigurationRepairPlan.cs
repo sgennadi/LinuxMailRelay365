@@ -1,10 +1,14 @@
+using Microsoft365Auth;
+
 namespace LinuxMailRelay365;
 
 internal sealed record ConfigurationRepairItem(string Priority,string Check,string Action,string Mode);
 internal sealed record ConfigurationRepairPlan(Guid Tenant,Guid Client,string Mailbox,
     string OrganizationPolicy,string MailboxPolicy,bool CanReviewMailboxSmtp,
-    IReadOnlyList<ConfigurationRepairItem> Items)
+    IReadOnlyList<ConfigurationRepairItem> Items,Guid? ScopeEnterprise,Guid? ScopeAppObject,
+    string ExchangePrincipal,string SmtpRbac,string CertificateSha)
 {
+    internal bool CanReviewScopedRbac=>ScopeEnterprise.HasValue && ScopeAppObject.HasValue;
     internal static ConfigurationRepairPlan Build(ConfiguredOAuthIdentity selected,
         CloudObjectsInventory inventory,ActiveOAuthCertificateAudit? certificate,DateTimeOffset now)
     {
@@ -15,6 +19,21 @@ internal sealed record ConfigurationRepairPlan(Guid Tenant,Guid Client,string Ma
             (audit.OrganizationPolicy is "enabled" or "disabled") &&
             (audit.MailboxPolicy is "disabled" or "inherit") &&
             CloudSmtpMailboxAudit.Effective(audit.OrganizationPolicy,audit.MailboxPolicy)=="disabled";
+        // Only propose a scoped repair when the selected app, enabled enterprise
+        // identity and current public certificate are known and no direct SMTP
+        // app-role assignment was found. An unverified Exchange principal is
+        // not proof of absence: the independent Exchange preview must prove it.
+        bool scopeCandidate=audit is not null && audit.MailboxIdentity=="verified" &&
+            inventory.ApplicationStatus=="found" && inventory.ApplicationObjectId is Guid appObject && appObject!=Guid.Empty &&
+            inventory.ServicePrincipalStatus=="found" && inventory.ServicePrincipalObjectId is Guid enterprise &&
+            enterprise!=Guid.Empty && enterprise!=selected.Client && inventory.EnterpriseEnabled=="enabled" &&
+            inventory.SmtpAppGrant=="not_granted" && certificate is {Status:"match_current"} &&
+            certificate.ValidFrom<=now && now<certificate.ValidUntil &&
+            (audit.OrganizationPolicy is "enabled" or "disabled") &&
+            (audit.MailboxPolicy is "enabled" or "disabled" or "inherit") &&
+            audit.EffectivePolicy==CloudSmtpMailboxAudit.Effective(audit.OrganizationPolicy,audit.MailboxPolicy) &&
+            ((audit.ExchangePrincipal=="unverified" && audit.SmtpRbac=="unverified") ||
+             (audit.ExchangePrincipal=="verified" && audit.SmtpRbac is ("no_smtp_role" or "out_of_scope")));
         var items=new List<ConfigurationRepairItem>();
         foreach(var row in findings.Where(x=>x.State=="Unverified"))
             items.Add(new("1 - Investigate",row.Check,row.NextStep,"Read-only / manual"));
@@ -25,12 +44,18 @@ internal sealed record ConfigurationRepairPlan(Guid Tenant,Guid Client,string Ma
                 "Fresh exact mailbox inspection, then review the mailbox-only SMTP AUTH override.":row.NextStep,
                 mailbox?"Reviewed mailbox change":"Manual review"));
         }
+        if(scopeCandidate)
+            items.Add(new("2 - Review","Exchange scoped SMTP authorization",
+                "Fresh Graph and Exchange preview: register the exact Exchange principal if absent and create only a single-mailbox SMTP RBAC assignment. Existing permissions are not removed.",
+                "Reviewed scoped RBAC change"));
         items.Add(new("3 - Validate","Live SMTP AUTH","Run a separate no-mail AUTH test after resolving relevant issues.",
             "Independent test"));
         items.Add(new("4 - Validate","Delivery","Review and approve a delivery test; verify actual inbox receipt.",
             "Independent test"));
         return new(selected.Tenant,selected.Client,selected.Certificate.Mailbox,
-            audit?.OrganizationPolicy??"unverified",audit?.MailboxPolicy??"unverified",candidate,items);
+            audit?.OrganizationPolicy??"unverified",audit?.MailboxPolicy??"unverified",candidate,items,
+            scopeCandidate?inventory.ServicePrincipalObjectId:null,scopeCandidate?inventory.ApplicationObjectId:null,
+            audit?.ExchangePrincipal??"unverified",audit?.SmtpRbac??"unverified",selected.Certificate.Sha256);
     }
 
     internal bool AcceptsPreview(PrimaryCloudMailboxReceipt preview)=>CanReviewMailboxSmtp &&
@@ -40,6 +65,25 @@ internal sealed record ConfigurationRepairPlan(Guid Tenant,Guid Client,string Ma
         preview.MailboxPolicy==MailboxPolicy && preview.OrganizationPolicy==OrganizationPolicy &&
         preview.EffectivePolicy=="disabled" && preview.Permission=="not_checked" &&
         PrimaryMailboxOfflineClient.IsSha(preview.PlanSha);
+
+    internal bool AcceptsScopeGraph(EntraApplicationInventory graph,DateTimeOffset now)=>CanReviewScopedRbac &&
+        graph.ClientId==Client && graph.AppObjectId==ScopeAppObject &&
+        graph.EnterpriseStatus=="found" && graph.EnterpriseObjectId==ScopeEnterprise &&
+        graph.EnterpriseEnabled=="enabled" && graph.SmtpAppGrant=="not_granted" &&
+        graph.Certificates.Any(k=>k.Type=="AsymmetricX509Cert" && k.Usage=="Verify" &&
+            k.CertificateSha256==CertificateSha && k.ValidFrom<=now && now<k.ValidUntil);
+
+    internal bool AcceptsScopePreview(MultiMailboxSmtpScopeRequest req,MultiMailboxSmtpScopePlan preview)=>
+        CanReviewScopedRbac && req.Valid && req.Tenant==Tenant && req.Client==Client &&
+        req.Enterprise==ScopeEnterprise && req.Mailbox==Mailbox && !req.EnableMailboxSmtp &&
+        preview.MailboxGuid!=Guid.Empty && preview.ScopeName==req.ScopeName(preview.MailboxGuid) &&
+        PrimaryMailboxOfflineClient.IsSha(preview.PlanSha) && preview.CreateRole && !preview.EnableMailboxSmtp &&
+        preview.ExistingInScope==0 && preview.OrganizationPolicy==OrganizationPolicy &&
+        preview.MailboxPolicy==MailboxPolicy && preview.EffectivePolicy==CloudSmtpMailboxAudit.Effective(OrganizationPolicy,MailboxPolicy) &&
+        (ExchangePrincipal=="unverified" ? preview.Principal=="create" && preview.ExistingRoles==0 :
+            ExchangePrincipal=="verified" && preview.Principal=="reuse" &&
+            (SmtpRbac=="no_smtp_role" ? preview.ExistingRoles==0 :
+                SmtpRbac=="out_of_scope" && preview.ExistingRoles>0));
 
     internal static bool SelfTest()
     {
@@ -70,6 +114,36 @@ internal sealed record ConfigurationRepairPlan(Guid Tenant,Guid Client,string Ma
             if(Build(chosen,other,cert,now).CanReviewMailboxSmtp)return false;
         var unknown=Build(chosen,cloud,null,now);
         if(unknown.Items.First().Priority!="1 - Investigate")return false;
-        return true;
+        var scopedCloud=cloud with {SmtpAppGrant="not_granted",MailboxAudit=audit with {
+            ExchangePrincipal="unverified",SmtpRbac="unverified"}};
+        var scoped=Build(chosen,scopedCloud,cert,now);
+        if(!scoped.CanReviewScopedRbac || scoped.ScopeEnterprise!=enterprise ||
+            scoped.Items.Count(x=>x.Mode=="Reviewed scoped RBAC change")!=1 || plan.CanReviewScopedRbac)return false;
+        var req=new MultiMailboxSmtpScopeRequest(tenant,client,enterprise,cert.Mailbox,new string('c',64),false);
+        Guid mailboxId=Guid.NewGuid();
+        var scope=new MultiMailboxSmtpScopePlan(new string('d',64),mailboxId,req.ScopeName(mailboxId),
+            "create",0,0,"disabled","inherit","disabled",true,false,"fixture");
+        if(!scoped.AcceptsScopePreview(req,scope))return false;
+        foreach(var bad in new[]{scope with {Principal="reuse"},scope with {ExistingRoles=1},
+            scope with {ExistingInScope=1},scope with {CreateRole=false},scope with {EnableMailboxSmtp=true},
+            scope with {MailboxPolicy="disabled"},scope with {ScopeName="other"}})
+            if(scoped.AcceptsScopePreview(req,bad))return false;
+        if(scoped.AcceptsScopePreview(req with {Enterprise=Guid.NewGuid()},scope) ||
+            scoped.AcceptsScopePreview(req with {EnableMailboxSmtp=true},scope))return false;
+        var existing=Build(chosen,scopedCloud with {MailboxAudit=audit with {SmtpRbac="out_of_scope"}},cert,now);
+        if(!existing.AcceptsScopePreview(req,scope with {Principal="reuse",ExistingRoles=1}) ||
+            existing.AcceptsScopePreview(req,scope))return false;
+        foreach(var bad in new[]{scopedCloud with {SmtpAppGrant="unverified"},scopedCloud with {SmtpAppGrant="granted"},
+            scopedCloud with {EnterpriseEnabled="disabled"},scopedCloud with {MailboxAudit=audit},
+            scopedCloud with {MailboxAudit=audit with {SmtpRbac="unverified"}}})
+            if(Build(chosen,bad,cert,now).CanReviewScopedRbac)return false;
+        if(Build(chosen,scopedCloud,null,now).CanReviewScopedRbac)return false;
+        var graph=new EntraApplicationInventory(client,scopedCloud.ApplicationObjectId!.Value,"fixture","found",enterprise,
+            new[]{new EntraCertificateMetadata(Guid.NewGuid(),"fixture","AsymmetricX509Cert","Verify",
+                now.AddDays(-1),now.AddDays(1),cert.Sha256)},"enabled","not_granted");
+        return scoped.AcceptsScopeGraph(graph,now) &&
+            !scoped.AcceptsScopeGraph(graph with {SmtpAppGrant="granted"},now) &&
+            !scoped.AcceptsScopeGraph(graph with {EnterpriseObjectId=Guid.NewGuid()},now) &&
+            !scoped.AcceptsScopeGraph(graph with {Certificates=Array.Empty<EntraCertificateMetadata>()},now);
     }
 }

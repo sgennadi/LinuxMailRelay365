@@ -1,4 +1,6 @@
 using System.Drawing;
+using System.Security.Cryptography;
+using Microsoft365Auth;
 using System.Text;
 using System.Windows.Forms;
 
@@ -31,7 +33,7 @@ internal sealed partial class MainForm
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         var header=new Label {AutoSize=true,Dock=DockStyle.Fill,
             Text="Tenant: "+plan.Tenant+" | App: "+plan.Client+Environment.NewLine+"Mailbox: "+plan.Mailbox+
-                Environment.NewLine+"Prioritized recommendations. A fresh review is required for the one supported mailbox change. No automatic grants, certificate replacement or mail."};
+                Environment.NewLine+"Prioritized recommendations. Each supported mailbox policy or scoped RBAC change requires fresh review. No broad grants, certificate replacement or mail."};
         var grid=new DataGridView {Dock=DockStyle.Fill,ReadOnly=true,AllowUserToAddRows=false,AllowUserToDeleteRows=false,
             RowHeadersVisible=false,AutoSizeColumnsMode=DataGridViewAutoSizeColumnsMode.Fill,
             AutoSizeRowsMode=DataGridViewAutoSizeRowsMode.AllCells};
@@ -44,21 +46,23 @@ internal sealed partial class MainForm
         foreach(var item in plan.Items)
         {
             int i=grid.Rows.Add(item.Priority,item.Check,item.Action,item.Mode);
-            if(!SystemInformation.HighContrast && item.Mode=="Reviewed mailbox change")
+            if(!SystemInformation.HighContrast && item.Mode is ("Reviewed mailbox change" or "Reviewed scoped RBAC change"))
                 grid.Rows[i].Cells[3].Style.ForeColor=Color.DarkOrange;
         }
         var status=new Label {AutoSize=true,Dock=DockStyle.Fill,
-            Text=plan.CanReviewMailboxSmtp?"Mailbox SMTP AUTH is disabled. Review the exact mailbox before changing it.":
+            Text=plan.CanReviewMailboxSmtp || plan.CanReviewScopedRbac?"A targeted repair can be reviewed. No change has been approved.":
                 "No supported automatic repair is established by this observation."};
         var repair=new Button {Text="Review mailbox SMTP change...",AutoSize=true,Enabled=plan.CanReviewMailboxSmtp};
+        var scope=new Button {Text="Review scoped Exchange RBAC...",AutoSize=true,Enabled=plan.CanReviewScopedRbac};
         var copy=new Button {Text="Copy plan",AutoSize=true};
         var close=new Button {Text="Close",AutoSize=true,DialogResult=DialogResult.Cancel};
         var buttons=new FlowLayoutPanel {Dock=DockStyle.Fill,AutoSize=true,WrapContents=true};
-        buttons.Controls.AddRange([repair,copy,close]);
+        buttons.Controls.AddRange([repair,scope,copy,close]);
         bool running=false,attempted=false,invalid=false;
         void Update()
         {
             repair.Enabled=!running && !attempted && !invalid && plan.CanReviewMailboxSmtp;
+            scope.Enabled=!running && !attempted && !invalid && plan.CanReviewScopedRbac;
             copy.Enabled=!running && !attempted && !invalid;close.Enabled=!running;
         }
         dialog.FormClosing+=(_,e)=>{if(running)e.Cancel=true;};
@@ -121,6 +125,82 @@ internal sealed partial class MainForm
                 invalid=true;
                 status.Text=attempted?"Write outcome unverified. No automatic retry. Close and inspect the actual mailbox policy before another change.":
                     "Fresh preview not verified or expired. No write requested. Close and refresh Doctor.";
+                status.ForeColor=Color.DarkOrange;
+            }
+            finally{running=false;Update();}
+        };
+        scope.Click+=async (_,_)=>{
+            if(!scope.Enabled || plan.ScopeEnterprise is not Guid enterprise)return;
+            running=true;Update();
+            var endpoint=Endpoint();
+            string bootstrapField=entraSignInClientId.Text.Trim();
+            void ValidateContext()
+            {
+                Guard();RequireSameArchiveConnection(endpoint);
+                if(bootstrapField!=entraSignInClientId.Text.Trim())
+                    throw new InvalidOperationException("Graph sign-in context changed.");
+            }
+            async Task CheckLinux()
+            {
+                ValidateContext();
+                string script=EmbeddedAssets.BuildActiveOAuthCertificateBundle(chosen.Certificate.Target);
+                var reply=endpoint.Username=="root"
+                    ? await SshRemote.ExecuteAsync(endpoint,"bash -s",script,TimeSpan.FromSeconds(150))
+                    : await SshRemote.RunRootScriptAsync(endpoint,script,TimeSpan.FromSeconds(150));
+                ValidateContext();
+                if(reply.ExitCode!=0)throw new InvalidDataException("Linux identity unverified.");
+                var current=ActiveOAuthCertificateAudit.Discover(reply.StdOut,chosen.Certificate.Target,DateTimeOffset.UtcNow);
+                if(current.Tenant!=chosen.Tenant || current.Client!=chosen.Client ||
+                    current.Certificate.Mailbox!=chosen.Certificate.Mailbox || current.Certificate.Sha256!=plan.CertificateSha)
+                    throw new InvalidDataException("Installed OAuth identity changed.");
+            }
+            async Task CheckGraph()
+            {
+                ValidateContext();
+                Guid bootstrap=ApprovedGraphPublicClientId();
+                var graph=await WithNativeMicrosoftSignInAsync((show,ct)=>
+                    EntraGraphInventoryClient.InspectAsync(chosen.Tenant,chosen.Client,bootstrap,show,ct,inspectSmtpGrant:true),
+                    signInOwner:dialog);
+                ValidateContext();
+                if(!plan.AcceptsScopeGraph(graph,DateTimeOffset.UtcNow))
+                    throw new InvalidDataException("Exact Graph application, public certificate, account state or direct grant changed.");
+            }
+            try
+            {
+                status.Text="Rechecking Linux and Entra application identity...";
+                await CheckLinux();await CheckGraph();await CheckLinux();
+                var req=new MultiMailboxSmtpScopeRequest(chosen.Tenant,chosen.Client,enterprise,plan.Mailbox,
+                    Convert.ToHexString(RandomNumberGenerator.GetBytes(32)).ToLowerInvariant(),false);
+                status.Text="Previewing exact single-mailbox Exchange scope...";
+                await ExchangePowerShell.EnsureAvailableAsync();ValidateContext();
+                var preview=await RunMailboxSmtpScopeAsync(req,null,ValidateContext);
+                if(!plan.AcceptsScopePreview(req,preview))
+                    throw new InvalidDataException("Scope preview differs from the Doctor observation.");
+                if(!ConfirmDestructive("Review single-mailbox Exchange SMTP authorization",
+                    preview.Describe(req)+Environment.NewLine+Environment.NewLine+
+                    "This adds only the reviewed single-mailbox role. If the Exchange principal is proven absent it will be registered. "+
+                    "SMTP AUTH policy remains unchanged. This does not prove exclusive access; other permissions may exist. "+
+                    "Do not create access unless the application is authorized to send as this mailbox. No automatic retry or rollback.",
+                    MultiMailboxSmtpScopeRequest.Confirmation,dialog))
+                {
+                    status.Text="Cancelled; no write requested.";return;
+                }
+                await CheckLinux();await CheckGraph();await CheckLinux();ValidateContext();
+                if(!plan.AcceptsScopePreview(req,preview))throw new InvalidDataException("Scope review changed.");
+                attempted=true;Update();
+                status.Text="Applying reviewed Exchange scope and checking exact assignment...";
+                var result=await RunMailboxSmtpScopeAsync(req,preview,ValidateContext);
+                await CheckLinux();ValidateContext();
+                if(result!=preview)throw new InvalidDataException("Scope readback unverified.");
+                status.Text="Reviewed Exchange principal and single-mailbox SMTP RBAC assignment verified. "+
+                    "SMTP AUTH policy unchanged. Close and refresh Doctor; live AUTH and delivery remain untested.";
+                status.ForeColor=Color.SeaGreen;
+            }
+            catch(Exception)
+            {
+                invalid=true;
+                status.Text=attempted?"Scoped Exchange write outcome unverified. No automatic retry. Inspect principal, scope and assignment before any further write.":
+                    "Scoped repair preview refused or expired. No write requested. Close and refresh Doctor.";
                 status.ForeColor=Color.DarkOrange;
             }
             finally{running=false;Update();}
