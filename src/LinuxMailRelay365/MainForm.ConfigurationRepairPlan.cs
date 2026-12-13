@@ -119,14 +119,14 @@ internal sealed partial class MainForm
                     result.Kind!=preview.Kind || result.MailboxPolicy!="enabled" || result.EffectivePolicy!="enabled")
                     throw new InvalidDataException("Mailbox policy write unverified.");
                 status.Text="Mailbox-only SMTP AUTH enabled and read back. Previous local setting: "+previous+
-                    ". Close and refresh Doctor. Live AUTH and delivery remain untested.";
+                    ". Close to refresh Doctor. Live AUTH and delivery remain untested.";
                 status.ForeColor=Color.SeaGreen;
             }
             catch(Exception)
             {
                 invalid=true;
-                status.Text=attempted?"Write outcome unverified. No automatic retry. Close and inspect the actual mailbox policy before another change.":
-                    "Fresh preview not verified or expired. No write requested. Close and refresh Doctor.";
+                status.Text=attempted?"Write outcome unverified. No automatic retry. Close to refresh and inspect the actual mailbox policy before another change.":
+                    "Fresh preview not verified or expired. No write requested. Close to refresh Doctor.";
                 status.ForeColor=Color.DarkOrange;
             }
             finally{running=false;Update();}
@@ -138,7 +138,7 @@ internal sealed partial class MainForm
             {
                 Guard();
                 attempted=await OpenCertificateRegistrationRecoveryAsync(dialog,chosen,appObject,Guard);
-                if(attempted)status.Text="Certificate handoff or changed cloud observation. Close and refresh Doctor before another repair.";
+                if(attempted)status.Text="Certificate handoff or changed cloud observation. Close to refresh Doctor before another repair.";
             }
             catch(Exception)
             {
@@ -211,14 +211,14 @@ internal sealed partial class MainForm
                 await CheckLinux();ValidateContext();
                 if(result!=preview)throw new InvalidDataException("Scope readback unverified.");
                 status.Text="Reviewed Exchange principal and single-mailbox SMTP RBAC assignment verified. "+
-                    "SMTP AUTH policy unchanged. Close and refresh Doctor; live AUTH and delivery remain untested.";
+                    "SMTP AUTH policy unchanged. Close to refresh Doctor; live AUTH and delivery remain untested.";
                 status.ForeColor=Color.SeaGreen;
             }
             catch(Exception)
             {
                 invalid=true;
                 status.Text=attempted?"Scoped Exchange write outcome unverified. No automatic retry. Inspect principal, scope and assignment before any further write.":
-                    "Scoped repair preview refused or expired. No write requested. Close and refresh Doctor.";
+                    "Scoped repair preview refused or expired. No write requested. Close to refresh Doctor.";
                 status.ForeColor=Color.DarkOrange;
             }
             finally{running=false;Update();}
@@ -231,6 +231,6 @@ internal sealed partial class MainForm
         dialog.ClientSizeChanged+=(_,_)=>Wrap();Wrap();
         layout.Controls.Add(header,0,0);layout.Controls.Add(grid,0,1);layout.Controls.Add(status,0,2);layout.Controls.Add(buttons,0,3);
         dialog.Controls.Add(layout);dialog.CancelButton=close;Update();dialog.ShowDialog(owner);
-        return attempted;
+        return attempted || invalid;
     }
 }

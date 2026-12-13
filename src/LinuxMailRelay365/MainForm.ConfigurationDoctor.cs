@@ -6,6 +6,9 @@ namespace LinuxMailRelay365;
 
 internal sealed partial class MainForm
 {
+    private sealed record DoctorSnapshot(CloudObjectsInventory Inventory,ActiveOAuthCertificateAudit Comparison,
+        DateTimeOffset ObservedAt,IReadOnlyList<ConfigurationDoctorFinding> Rows);
+
     private async Task OpenConfigurationDoctorAsync()
     {
         var chosen=CurrentChosenConfiguredOAuth() ??
@@ -18,111 +21,194 @@ internal sealed partial class MainForm
                 throw new InvalidOperationException("OAuth selection changed or expired. Refresh Linux discovery.");
         }
         Guard();
-        WriteLine("Configuration Doctor: fresh Microsoft 365 read-only inventory; admin sign-in may be required.");
-        var inventory=await QueryCloudObjectsAsync(chosen.Tenant,chosen.Client,inspectSmtpGrant:true);
-        Guard();
-        if(inventory.Tenant!=chosen.Tenant || inventory.Client!=chosen.Client)
-            throw new InvalidDataException("Configuration Doctor tenant or application mismatch.");
-        ActiveOAuthCertificateAudit? comparison=null;
-        try
-        {
-            string script=EmbeddedAssets.BuildActiveOAuthCertificateBundle(chosen.Certificate.Target);
-            var result=endpoint.Username=="root"
-                ? await SshRemote.ExecuteAsync(endpoint,"bash -s",script,TimeSpan.FromSeconds(150))
-                : await SshRemote.RunRootScriptAsync(endpoint,script,TimeSpan.FromSeconds(150));
-            Guard();
-            if(result.ExitCode==0)
-            {
-                var observed=ActiveOAuthCertificateAudit.Parse(result.StdOut,chosen.Certificate.Target,
-                    chosen.Tenant,chosen.Client,chosen.Certificate.Mailbox,inventory.Certificates,DateTimeOffset.UtcNow);
-                if(observed.Sha256!=chosen.Certificate.Sha256)
-                    throw new InvalidDataException("Installed certificate changed.");
-                comparison=observed;
-            }
-        }
-        catch(Exception)
-        {
-            // Partial observation: do not label missing Linux evidence as a
-            // certificate mismatch or print raw remote exceptions.
-            WriteLine("Configuration Doctor: fresh Linux certificate comparison unavailable.");
-        }
-        Guard();
-        var now=DateTimeOffset.UtcNow;
-        var rows=ConfigurationDoctor.Build(chosen,inventory,comparison,now);
         using var modal=new Form {
             Text="Microsoft 365 Configuration Doctor | Read-only",StartPosition=FormStartPosition.CenterParent,
             AutoScaleMode=AutoScaleMode.Dpi,
             ClientSize=PreferredDialogSize(Screen.FromControl(this).WorkingArea.Size,DeviceDpi,1080,700),
             MinimumSize=PreferredDialogSize(Screen.FromControl(this).WorkingArea.Size,DeviceDpi,500,400)};
-        var layout=new TableLayoutPanel {Dock=DockStyle.Fill,Padding=new Padding(12),ColumnCount=1,RowCount=3};
+        var layout=new TableLayoutPanel {Dock=DockStyle.Fill,Padding=new Padding(12),ColumnCount=1,RowCount=4};
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         var header=new Label {Dock=DockStyle.Fill,AutoSize=true,
             Text="Host: "+endpoint.Host+" | "+chosen.Certificate.Target+" | "+chosen.Certificate.Mailbox+
                 Environment.NewLine+"Tenant: "+chosen.Tenant+" | App: "+chosen.Client+
-                Environment.NewLine+"Read-only observation. No configuration change or mail sent. Live AUTH not tested."};
+                Environment.NewLine+"Read-only observation. Live AUTH and delivery are separate tests."};
         var grid=new DataGridView {Dock=DockStyle.Fill,ReadOnly=true,AllowUserToAddRows=false,
             AllowUserToDeleteRows=false,AllowUserToOrderColumns=false,RowHeadersVisible=false,
             AutoSizeColumnsMode=DataGridViewAutoSizeColumnsMode.Fill,AutoSizeRowsMode=DataGridViewAutoSizeRowsMode.AllCells};
         grid.DefaultCellStyle.WrapMode=DataGridViewTriState.True;
-        foreach(var column in new[]{("Check",23),("State",15),("Observation",30),("Recommended next step",32)})
+        foreach(var column in new[]{("Check",20),("State",13),("Since prior read",13),("Observation",27),("Recommended next step",27)})
         {
             int i=grid.Columns.Add(column.Item1,column.Item1);
             grid.Columns[i].FillWeight=column.Item2;
+            grid.Columns[i].SortMode=DataGridViewColumnSortMode.NotSortable;
         }
-        foreach(var row in rows)
-        {
-            int index=grid.Rows.Add(row.Check,row.State,row.Detail,row.NextStep);
-            if(!SystemInformation.HighContrast)
-                grid.Rows[index].Cells[1].Style.ForeColor=row.State switch {
-                    "Observed"=>Color.DarkGreen,"Review"=>Color.DarkOrange,
-                    _=>SystemColors.ControlText};
-        }
+        var status=new Label {Dock=DockStyle.Fill,AutoSize=true,Text="Reading exact installed identity and cloud configuration..."};
+        var refresh=new Button {Text="Refresh diagnosis",AutoSize=true};
         var repair=new Button {Text="Configuration Repair Plan...",AutoSize=true};
         var copy=new Button {Text="Copy diagnostic report",AutoSize=true};
         var close=new Button {Text="Close",AutoSize=true,DialogResult=DialogResult.Cancel};
         var buttons=new FlowLayoutPanel {Dock=DockStyle.Fill,AutoSize=true,WrapContents=true};
-        buttons.Controls.AddRange([repair,copy,close]);
-        repair.Click+=(_,_)=>{
+        buttons.Controls.AddRange([refresh,repair,copy,close]);
+        DoctorSnapshot? snapshot=null,lastSuccessful=null;
+        bool busy=false;
+        void Update()
+        {
+            refresh.Enabled=close.Enabled=!busy;
+            repair.Enabled=copy.Enabled=!busy && snapshot is not null;
+        }
+        void Invalidate()
+        {
+            snapshot=null;
+            grid.Rows.Clear();
+            ClearExistingOAuthReviewEvidence();cloudSnapshotSelection=null;
+            Update();
+        }
+        async Task<(string Raw,ConfiguredOAuthIdentity Identity)> ReadLinux()
+        {
+            Guard();
+            string script=EmbeddedAssets.BuildActiveOAuthCertificateBundle(chosen.Certificate.Target);
+            var result=endpoint.Username=="root"
+                ? await SshRemote.ExecuteAsync(endpoint,"bash -s",script,TimeSpan.FromSeconds(150))
+                : await SshRemote.RunRootScriptAsync(endpoint,script,TimeSpan.FromSeconds(150));
+            Guard();
+            if(result.ExitCode!=0)throw new InvalidDataException("Installed OAuth identity unavailable.");
+            var fresh=ActiveOAuthCertificateAudit.Discover(result.StdOut,chosen.Certificate.Target,DateTimeOffset.UtcNow);
+            if(fresh.Tenant!=chosen.Tenant || fresh.Client!=chosen.Client ||
+                fresh.Certificate.Target!=chosen.Certificate.Target ||
+                fresh.Certificate.Mailbox!=chosen.Certificate.Mailbox ||
+                fresh.Certificate.Sha256!=chosen.Certificate.Sha256)
+                throw new InvalidDataException("Installed OAuth identity changed.");
+            return (result.StdOut,fresh);
+        }
+        void AcceptFreshIdentity(ConfiguredOAuthIdentity fresh)
+        {
+            Guard();
+            // Only ReadLinux can supply this exact re-observed identity.
+            // Renew the observation clock, never change selected fields.
+            chosenConfiguredOAuth=fresh;chosen=fresh;
+            Guard();
+        }
+        async Task RefreshSnapshotAsync(bool afterRepair)
+        {
+            if(busy)return;
+            busy=true;
+            // Never keep a prior result actionable while reading or after a
+            // failed refresh. No write or retry of a repair is performed here.
+            Invalidate();
+            status.ForeColor=SystemColors.ControlText;
+            status.Text=afterRepair?"Repair closed. Re-reading Linux, Entra and Exchange; no write will be retried.":
+                "Reading exact Linux, Entra and Exchange configuration...";
             try
             {
+                var first=await ReadLinux();
+                AcceptFreshIdentity(first.Identity);
+                WriteLine("Configuration Doctor: fresh Microsoft 365 read-only inventory; admin sign-in may be required.");
+                var inventory=await QueryCloudObjectsAsync(chosen.Tenant,chosen.Client,inspectSmtpGrant:true,signInOwner:modal);
                 Guard();
-                if(OpenConfigurationRepairPlan(modal,chosen,inventory,comparison,now,Guard))
+                if(inventory.Tenant!=chosen.Tenant || inventory.Client!=chosen.Client)
+                    throw new InvalidDataException("Configuration Doctor tenant or application mismatch.");
+                var second=await ReadLinux();
+                var now=DateTimeOffset.UtcNow;
+                var observed=ActiveOAuthCertificateAudit.Parse(second.Raw,chosen.Certificate.Target,
+                    chosen.Tenant,chosen.Client,chosen.Certificate.Mailbox,inventory.Certificates,now);
+                if(observed.Sha256!=chosen.Certificate.Sha256 || first.Identity.Certificate.Route!=observed.Route)
+                    throw new InvalidDataException("Installed certificate or observed route changed.");
+                var rows=ConfigurationDoctor.Build(chosen,inventory,observed,now);
+                AcceptFreshIdentity(second.Identity);
+                var current=new DoctorSnapshot(inventory,observed,now,rows);
+                var prior=lastSuccessful;
+                int changed=0;
+                foreach(var row in rows)
                 {
-                    // A write was attempted, or the certificate handoff may lead
-                    // to an external change. Do not display the old snapshot.
-                    ClearExistingOAuthReviewEvidence();cloudSnapshotSelection=null;
-                    modal.Close();
+                    var previous=prior?.Rows.SingleOrDefault(x=>x.Check==row.Check);
+                    bool differs=previous is not null && previous!=row;
+                    if(differs)changed++;
+                    string change=previous is null?"—":!differs?"Unchanged":
+                        previous!.State!=row.State?previous.State+" → "+row.State:"Details changed";
+                    int index=grid.Rows.Add(row.Check,row.State,change,row.Detail,row.NextStep);
+                    if(!SystemInformation.HighContrast)
+                        grid.Rows[index].Cells[1].Style.ForeColor=row.State switch {
+                            "Observed"=>Color.DarkGreen,"Review"=>Color.DarkOrange,_=>SystemColors.ControlText};
                 }
+                Guard();
+                snapshot=lastSuccessful=current;
+                int review=rows.Count(x=>x.State=="Review"),unknown=rows.Count(x=>x.State=="Unverified");
+                status.Text="Read at "+now.ToString("u")+" | Review: "+review+" | Unverified: "+unknown+
+                    (prior is null?"":" | Changed findings: "+changed+" (since "+prior.ObservedAt.ToString("u")+")")+
+                    ". Configuration observations only; live AUTH and delivery not tested.";
+                status.ForeColor=review+unknown>0?Color.DarkOrange:SystemColors.ControlText;
             }
             catch(Exception)
             {
-                MessageBox.Show(modal,"Repair plan unavailable or selection expired. Refresh Configuration Doctor.",
-                    "Configuration Doctor",MessageBoxButtons.OK,MessageBoxIcon.Warning);
+                Invalidate();
+                status.ForeColor=Color.DarkOrange;
+                status.Text="Fresh diagnosis unavailable or selection expired. Previous findings cleared. "+
+                    "Refresh diagnosis, or close and re-read the installed Linux identity. "+
+                    "No configuration change or automatic write retry was requested by refresh.";
+                WriteLine("Configuration Doctor: fresh exact inventory unavailable; no prior findings retained as current.");
+            }
+            finally{busy=false;Update();}
+        }
+        DoctorSnapshot RequireSnapshot()
+        {
+            Guard();
+            var current=snapshot??throw new InvalidOperationException("Fresh diagnosis required.");
+            var now=DateTimeOffset.UtcNow;
+            if(now<current.ObservedAt || now-current.ObservedAt>TimeSpan.FromMinutes(5))
+                throw new InvalidOperationException("Diagnostic snapshot expired.");
+            return current;
+        }
+        repair.Click+=async (_,_)=>{
+            if(!repair.Enabled)return;
+            try
+            {
+                var current=RequireSnapshot();
+                bool needsRefresh=OpenConfigurationRepairPlan(modal,chosen,current.Inventory,current.Comparison,current.ObservedAt,Guard);
+                if(needsRefresh)
+                    await RefreshSnapshotAsync(afterRepair:true);
+            }
+            catch(Exception)
+            {
+                Invalidate();
+                status.ForeColor=Color.DarkOrange;
+                status.Text="Repair review unavailable or expired. Refresh diagnosis before continuing.";
             }
         };
+        refresh.Click+=async (_,_)=>await RefreshSnapshotAsync(afterRepair:false);
         copy.Click+=(_,_)=>{
             try
             {
-                Guard();
+                var current=RequireSnapshot();
                 var report=new StringBuilder("Microsoft 365 Configuration Doctor | read-only | ")
-                    .AppendLine(now.ToString("u")).AppendLine(header.Text);
-                foreach(var row in rows)report.AppendLine().AppendLine(row.Check+" | "+row.State)
+                    .AppendLine(current.ObservedAt.ToString("u")).AppendLine(header.Text);
+                foreach(var row in current.Rows)report.AppendLine().AppendLine(row.Check+" | "+row.State)
                     .AppendLine(row.Detail).AppendLine(row.NextStep);
                 Clipboard.SetText(report.ToString());
             }
             catch(Exception)
             {
-                MessageBox.Show(modal,"Clipboard unavailable or selection expired. Refresh the diagnostic.",
-                    "Configuration Doctor",MessageBoxButtons.OK,MessageBoxIcon.Warning);
+                status.ForeColor=Color.DarkOrange;
+                status.Text="Clipboard unavailable or observation expired. Refresh diagnosis if required.";
             }
         };
-        void Wrap()=>header.MaximumSize=new Size(Math.Max(200,modal.ClientSize.Width-36),0);
+        modal.FormClosing+=(_,e)=>{if(busy)e.Cancel=true;};
+        modal.Shown+=async (_,_)=>await RefreshSnapshotAsync(afterRepair:false);
+        void Wrap()
+        {
+            var size=new Size(Math.Max(200,modal.ClientSize.Width-36),0);
+            header.MaximumSize=size;status.MaximumSize=size;
+        }
         modal.ClientSizeChanged+=(_,_)=>Wrap();Wrap();
-        layout.Controls.Add(header,0,0);layout.Controls.Add(grid,0,1);layout.Controls.Add(buttons,0,2);
-        modal.Controls.Add(layout);modal.CancelButton=close;
+        layout.Controls.Add(header,0,0);layout.Controls.Add(grid,0,1);
+        layout.Controls.Add(status,0,2);layout.Controls.Add(buttons,0,3);
+        modal.Controls.Add(layout);modal.CancelButton=close;Update();
+        // Keep the main action's Task pending throughout the modal lifecycle.
+        // All refreshes are serialized by the local busy guard.
+        await Task.CompletedTask;
         modal.ShowDialog(this);
     }
 }

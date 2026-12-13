@@ -42,7 +42,8 @@ class CloudObjectsIdentityContracts(unittest.TestCase):
         program=(src/"Program.cs").read_text(encoding="utf-8")
         self.assertIn("OpenConfigurationRepairPlan",doctor)
         self.assertIn("ClearExistingOAuthReviewEvidence();cloudSnapshotSelection=null;",doctor)
-        self.assertIn("modal.Close()",doctor)
+        self.assertIn("await RefreshSnapshotAsync(afterRepair:true)",doctor)
+        self.assertIn("return attempted || invalid;",ui)
         self.assertIn("ConfigurationRepairPlan.SelfTest",program)
         for marker in ("ConfigurationRepairPlan.Build", "TimeSpan.FromMinutes(5)",
                        "RunPrimaryCloudMailboxAsync(chosen.Tenant,chosen.Certificate.Mailbox,displayName,\"Inspect\")",
@@ -87,6 +88,28 @@ class CloudObjectsIdentityContracts(unittest.TestCase):
         self.assertIn("preview.ScopeName==req.ScopeName(preview.MailboxGuid)",model)
         self.assertIn("preview.MailboxPolicy==MailboxPolicy",model)
         self.assertIn("No automatic retry",block)
+
+    def test_doctor_refresh_clears_stale_findings_and_never_retries_writes(self):
+        src=FORM.parent
+        ui=(src/"MainForm.ConfigurationDoctor.cs").read_text(encoding="utf-8")
+        repair=(src/"MainForm.ConfigurationRepairPlan.cs").read_text(encoding="utf-8")
+        refresh=ui.split("async Task RefreshSnapshotAsync(bool afterRepair)",1)[1].split("DoctorSnapshot RequireSnapshot()",1)[0]
+        self.assertLess(refresh.index("Invalidate();"),refresh.index("await ReadLinux()"))
+        self.assertLess(refresh.index("await ReadLinux()"),refresh.index("QueryCloudObjectsAsync("))
+        self.assertEqual(refresh.count("await ReadLinux()"),2)
+        self.assertIn("signInOwner:modal",refresh)
+        self.assertIn("first.Identity.Certificate.Route!=observed.Route",refresh)
+        self.assertIn("snapshot=lastSuccessful=current",refresh)
+        self.assertIn("catch(Exception)\n            {\n                Invalidate();",refresh)
+        for forbidden in ("RunPrimaryCloudMailboxAsync", "RunMailboxSmtpScopeAsync", "OpenConfigurationRepairPlan",
+                          "BuildLinuxBundle", "SendTestAsync", "ConfirmDestructive"):
+            self.assertNotIn(forbidden,refresh)
+        self.assertIn("repair.Enabled=copy.Enabled=!busy && snapshot is not null",ui)
+        self.assertIn("now-current.ObservedAt>TimeSpan.FromMinutes(5)",ui)
+        self.assertIn("if(needsRefresh)\n                    await RefreshSnapshotAsync(afterRepair:true)",ui)
+        self.assertIn("return attempted || invalid;",repair)
+        self.assertIn("chosenConfiguredOAuth=fresh;chosen=fresh;",ui)
+        self.assertIn("fresh.Certificate.Sha256!=chosen.Certificate.Sha256",ui)
 
     def test_certificate_recovery_exports_only_verified_public_der(self):
         src=FORM.parent
