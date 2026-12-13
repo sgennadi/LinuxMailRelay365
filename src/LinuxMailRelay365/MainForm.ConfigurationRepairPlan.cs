@@ -46,23 +46,25 @@ internal sealed partial class MainForm
         foreach(var item in plan.Items)
         {
             int i=grid.Rows.Add(item.Priority,item.Check,item.Action,item.Mode);
-            if(!SystemInformation.HighContrast && item.Mode is ("Reviewed mailbox change" or "Reviewed scoped RBAC change"))
+            if(!SystemInformation.HighContrast && item.Mode is ("Reviewed mailbox change" or "Reviewed scoped RBAC change" or "Guided certificate recovery"))
                 grid.Rows[i].Cells[3].Style.ForeColor=Color.DarkOrange;
         }
         var status=new Label {AutoSize=true,Dock=DockStyle.Fill,
-            Text=plan.CanReviewMailboxSmtp || plan.CanReviewScopedRbac?"A targeted repair can be reviewed. No change has been approved.":
+            Text=plan.CanReviewMailboxSmtp || plan.CanReviewScopedRbac || plan.CanRecoverCertificate?"A targeted repair can be reviewed. No change has been approved.":
                 "No supported automatic repair is established by this observation."};
         var repair=new Button {Text="Review mailbox SMTP change...",AutoSize=true,Enabled=plan.CanReviewMailboxSmtp};
         var scope=new Button {Text="Review scoped Exchange RBAC...",AutoSize=true,Enabled=plan.CanReviewScopedRbac};
+        var recover=new Button {Text="Recover certificate registration...",AutoSize=true,Enabled=plan.CanRecoverCertificate};
         var copy=new Button {Text="Copy plan",AutoSize=true};
         var close=new Button {Text="Close",AutoSize=true,DialogResult=DialogResult.Cancel};
         var buttons=new FlowLayoutPanel {Dock=DockStyle.Fill,AutoSize=true,WrapContents=true};
-        buttons.Controls.AddRange([repair,scope,copy,close]);
+        buttons.Controls.AddRange([repair,scope,recover,copy,close]);
         bool running=false,attempted=false,invalid=false;
         void Update()
         {
             repair.Enabled=!running && !attempted && !invalid && plan.CanReviewMailboxSmtp;
             scope.Enabled=!running && !attempted && !invalid && plan.CanReviewScopedRbac;
+            recover.Enabled=!running && !attempted && !invalid && plan.CanRecoverCertificate;
             copy.Enabled=!running && !attempted && !invalid;close.Enabled=!running;
         }
         dialog.FormClosing+=(_,e)=>{if(running)e.Cancel=true;};
@@ -125,6 +127,22 @@ internal sealed partial class MainForm
                 invalid=true;
                 status.Text=attempted?"Write outcome unverified. No automatic retry. Close and inspect the actual mailbox policy before another change.":
                     "Fresh preview not verified or expired. No write requested. Close and refresh Doctor.";
+                status.ForeColor=Color.DarkOrange;
+            }
+            finally{running=false;Update();}
+        };
+        recover.Click+=async (_,_)=>{
+            if(!recover.Enabled || plan.CertificateAppObject is not Guid appObject)return;
+            running=true;Update();
+            try
+            {
+                Guard();
+                attempted=await OpenCertificateRegistrationRecoveryAsync(dialog,chosen,appObject,Guard);
+                if(attempted)status.Text="Certificate handoff or changed cloud observation. Close and refresh Doctor before another repair.";
+            }
+            catch(Exception)
+            {
+                invalid=true;status.Text="Certificate recovery unavailable or expired. No application write requested by this tool. Refresh Doctor.";
                 status.ForeColor=Color.DarkOrange;
             }
             finally{running=false;Update();}

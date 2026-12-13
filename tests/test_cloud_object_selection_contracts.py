@@ -88,6 +88,26 @@ class CloudObjectsIdentityContracts(unittest.TestCase):
         self.assertIn("preview.MailboxPolicy==MailboxPolicy",model)
         self.assertIn("No automatic retry",block)
 
+    def test_certificate_recovery_exports_only_verified_public_der(self):
+        src=FORM.parent
+        ui=(src/"MainForm.CertificateRegistrationRecovery.cs").read_text(encoding="utf-8")
+        model=(src/"EntraCertificateRecovery.cs").read_text(encoding="utf-8")
+        repair=(src/"MainForm.ConfigurationRepairPlan.cs").read_text(encoding="utf-8")
+        self.assertIn("OpenCertificateRegistrationRecoveryAsync",repair)
+        self.assertIn("EntraCertificateRecovery.SelfTest",(src/"Program.cs").read_text(encoding="utf-8"))
+        for marker in ("BuildActiveOAuthCertificateBundle", "EntraCertificateRecovery.ReadPublicDer",
+                       "EntraGraphInventoryClient.InspectAsync", "GraphState", "PreservesPriorKeys",
+                       "FileMode.CreateNew", "https://entra.microsoft.com/", "RequireSameArchiveConnection(endpoint)",
+                       "await ReadLinux()", "await ReadGraph()"):
+            self.assertIn(marker,ui)
+        for forbidden in ("AcquireGraphWriteTokenAsync", "AddAsync(", "HttpMethod.Patch", "SetupM365Async(",
+                          "PrepareAsync(", "BuildLinuxBundle(", "SendTestAsync(", "ExportPkcs12"):
+            self.assertNotIn(forbidden,ui)
+        for marker in ("ActiveOAuthCertificateAudit.Discover", "cert.HasPrivateKey", "SequenceEqual(cert.RawData)",
+                       'Status:"not_found"', "graph.AppObjectId!=appObject", "CertificateSha256",
+                       "current.Certificate.Sha256!=selected.Certificate.Sha256"):
+            self.assertIn(marker,model)
+
     def test_ssh_and_m365_identity_do_not_cross_tenants_or_apps(self):
         source = FORM.read_text(encoding="utf-8")
         self.assertIn("string requestedClientField = existingAppId.Text.Trim();", source)

@@ -462,6 +462,7 @@ internal static class Program
             ("Microsoft 365 read-only inventory parser", CloudObjectsInventory.SelfTest),
             ("Microsoft 365 configuration doctor evidence", ConfigurationDoctor.SelfTest),
             ("Microsoft 365 configuration repair plan", ConfigurationRepairPlan.SelfTest),
+            ("Existing public certificate registration recovery", EntraCertificateRecovery.SelfTest),
             ("Multi-mailbox source/runtime identity inventory", MultiMailboxIdentityInventory.SelfTest),
             ("Multi-mailbox guided setup evidence and navigation", MultiMailboxWizardProgress.SelfTest),
             ("Selected multi-mailbox cloud observation identity binding", MultiMailboxCloudObservation.SelfTest),

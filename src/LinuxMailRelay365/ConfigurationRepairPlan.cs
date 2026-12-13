@@ -6,9 +6,10 @@ internal sealed record ConfigurationRepairItem(string Priority,string Check,stri
 internal sealed record ConfigurationRepairPlan(Guid Tenant,Guid Client,string Mailbox,
     string OrganizationPolicy,string MailboxPolicy,bool CanReviewMailboxSmtp,
     IReadOnlyList<ConfigurationRepairItem> Items,Guid? ScopeEnterprise,Guid? ScopeAppObject,
-    string ExchangePrincipal,string SmtpRbac,string CertificateSha)
+    string ExchangePrincipal,string SmtpRbac,string CertificateSha,Guid? CertificateAppObject)
 {
     internal bool CanReviewScopedRbac=>ScopeEnterprise.HasValue && ScopeAppObject.HasValue;
+    internal bool CanRecoverCertificate=>CertificateAppObject.HasValue;
     internal static ConfigurationRepairPlan Build(ConfiguredOAuthIdentity selected,
         CloudObjectsInventory inventory,ActiveOAuthCertificateAudit? certificate,DateTimeOffset now)
     {
@@ -34,15 +35,18 @@ internal sealed record ConfigurationRepairPlan(Guid Tenant,Guid Client,string Ma
             audit.EffectivePolicy==CloudSmtpMailboxAudit.Effective(audit.OrganizationPolicy,audit.MailboxPolicy) &&
             ((audit.ExchangePrincipal=="unverified" && audit.SmtpRbac=="unverified") ||
              (audit.ExchangePrincipal=="verified" && audit.SmtpRbac is ("no_smtp_role" or "out_of_scope")));
+        bool certificateCandidate=EntraCertificateRecovery.CanOffer(selected,inventory,certificate,now);
         var items=new List<ConfigurationRepairItem>();
         foreach(var row in findings.Where(x=>x.State=="Unverified"))
             items.Add(new("1 - Investigate",row.Check,row.NextStep,"Read-only / manual"));
         foreach(var row in findings.Where(x=>x.State=="Review"))
         {
             bool mailbox=row.Check=="Effective SMTP AUTH policy" && candidate;
+            bool recover=row.Check=="Linux / Entra certificate" && certificateCandidate;
             items.Add(new("2 - Review",row.Check,mailbox?
-                "Fresh exact mailbox inspection, then review the mailbox-only SMTP AUTH override.":row.NextStep,
-                mailbox?"Reviewed mailbox change":"Manual review"));
+                "Fresh exact mailbox inspection, then review the mailbox-only SMTP AUTH override.":recover?
+                "Recover the registration of the current Linux public certificate; preserve the existing key. Upload only the verified .cer in Entra, then check Graph.":row.NextStep,
+                mailbox?"Reviewed mailbox change":recover?"Guided certificate recovery":"Manual review"));
         }
         if(scopeCandidate)
             items.Add(new("2 - Review","Exchange scoped SMTP authorization",
@@ -55,7 +59,8 @@ internal sealed record ConfigurationRepairPlan(Guid Tenant,Guid Client,string Ma
         return new(selected.Tenant,selected.Client,selected.Certificate.Mailbox,
             audit?.OrganizationPolicy??"unverified",audit?.MailboxPolicy??"unverified",candidate,items,
             scopeCandidate?inventory.ServicePrincipalObjectId:null,scopeCandidate?inventory.ApplicationObjectId:null,
-            audit?.ExchangePrincipal??"unverified",audit?.SmtpRbac??"unverified",selected.Certificate.Sha256);
+            audit?.ExchangePrincipal??"unverified",audit?.SmtpRbac??"unverified",selected.Certificate.Sha256,
+            certificateCandidate?inventory.ApplicationObjectId:null);
     }
 
     internal bool AcceptsPreview(PrimaryCloudMailboxReceipt preview)=>CanReviewMailboxSmtp &&
@@ -112,6 +117,9 @@ internal sealed record ConfigurationRepairPlan(Guid Tenant,Guid Client,string Ma
             cloud with {MailboxAudit=audit with {MailboxPolicy="enabled",EffectivePolicy="enabled"}},
             cloud with {MailboxAudit=audit with {OrganizationPolicy="unverified"}}})
             if(Build(chosen,other,cert,now).CanReviewMailboxSmtp)return false;
+        var missing=Build(chosen,cloud,cert with {Status="not_found"},now);
+        if(!missing.CanRecoverCertificate || missing.CanReviewScopedRbac ||
+            missing.Items.Count(x=>x.Mode=="Guided certificate recovery")!=1 || plan.CanRecoverCertificate)return false;
         var unknown=Build(chosen,cloud,null,now);
         if(unknown.Items.First().Priority!="1 - Investigate")return false;
         var scopedCloud=cloud with {SmtpAppGrant="not_granted",MailboxAudit=audit with {

@@ -91,8 +91,8 @@ internal sealed partial class MainForm
                 Guard();
                 if(OpenConfigurationRepairPlan(modal,chosen,inventory,comparison,now,Guard))
                 {
-                    // A write was attempted, even if its final state is unknown.
-                    // Do not keep displaying the preceding Doctor snapshot.
+                    // A write was attempted, or the certificate handoff may lead
+                    // to an external change. Do not display the old snapshot.
                     ClearExistingOAuthReviewEvidence();cloudSnapshotSelection=null;
                     modal.Close();
                 }
