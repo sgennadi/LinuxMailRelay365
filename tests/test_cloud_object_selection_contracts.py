@@ -111,6 +111,25 @@ class CloudObjectsIdentityContracts(unittest.TestCase):
         self.assertIn("chosenConfiguredOAuth=fresh;chosen=fresh;",ui)
         self.assertIn("fresh.Certificate.Sha256!=chosen.Certificate.Sha256",ui)
 
+    def test_doctor_auth_is_separate_explicit_and_invalidated_on_refresh(self):
+        src=FORM.parent
+        ui=(src/"MainForm.ConfigurationDoctor.cs").read_text(encoding="utf-8")
+        flow=(src/"MainForm.MailFlow.cs").read_text(encoding="utf-8")
+        auth=ui.split("async Task TestAuthAsync()",1)[1].split("authButton.Click+=",1)[0]
+        for marker in ("RequireSnapshot()", "TestChosenPrimaryOAuthAsync(showResult:false,owner:modal)",
+                       "TestChosenSidecarOAuthAsync(showResult:false,owner:modal)", "ReferenceEquals(evidence.Selection,chosen)",
+                       "await ReadLinux()", "after.Identity.Certificate.Route!=current.Comparison.Route",
+                       "authObservation=evidence", "Invalidate();", "No automatic retry"):
+            self.assertIn(marker,auth)
+        self.assertLess(auth.index("await ReadLinux()"),auth.index("authObservation=evidence"))
+        self.assertIn("snapshot=null;authObservation=null;",ui)
+        self.assertIn("existingOAuthAuthReview=null",auth)
+        self.assertIn("PrimaryMailboxOfflineClient.AuthOnly,owner",flow)
+        self.assertIn("PrimaryMailboxOfflineClient.SidecarAuthOnly,owner",flow)
+        self.assertIn("Postfix pipe and inbox delivery not tested",ui)
+        for forbidden in ("RunMailboxSmtpScopeAsync", "RunPrimaryCloudMailboxAsync", "SendTestAsync", "BuildLinuxBundle"):
+            self.assertNotIn(forbidden,auth)
+
     def test_certificate_recovery_exports_only_verified_public_der(self):
         src=FORM.parent
         ui=(src/"MainForm.CertificateRegistrationRecovery.cs").read_text(encoding="utf-8")

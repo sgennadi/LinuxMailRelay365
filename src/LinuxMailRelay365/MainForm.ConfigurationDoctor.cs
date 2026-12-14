@@ -26,10 +26,11 @@ internal sealed partial class MainForm
             AutoScaleMode=AutoScaleMode.Dpi,
             ClientSize=PreferredDialogSize(Screen.FromControl(this).WorkingArea.Size,DeviceDpi,1080,700),
             MinimumSize=PreferredDialogSize(Screen.FromControl(this).WorkingArea.Size,DeviceDpi,500,400)};
-        var layout=new TableLayoutPanel {Dock=DockStyle.Fill,Padding=new Padding(12),ColumnCount=1,RowCount=4};
+        var layout=new TableLayoutPanel {Dock=DockStyle.Fill,Padding=new Padding(12),ColumnCount=1,RowCount=5};
         layout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent,100));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.Percent,100));
+        layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
         var header=new Label {Dock=DockStyle.Fill,AutoSize=true,
@@ -47,22 +48,28 @@ internal sealed partial class MainForm
             grid.Columns[i].SortMode=DataGridViewColumnSortMode.NotSortable;
         }
         var status=new Label {Dock=DockStyle.Fill,AutoSize=true,Text="Reading exact installed identity and cloud configuration..."};
+        var authStatus=new Label {Dock=DockStyle.Fill,AutoSize=true,Text="Session live SMTP AUTH: not tested. Inbox delivery not tested."};
         var refresh=new Button {Text="Refresh diagnosis",AutoSize=true};
+        var authButton=new Button {Text="Test Microsoft 365 AUTH (no mail)...",AutoSize=true};
         var repair=new Button {Text="Configuration Repair Plan...",AutoSize=true};
         var copy=new Button {Text="Copy diagnostic report",AutoSize=true};
         var close=new Button {Text="Close",AutoSize=true,DialogResult=DialogResult.Cancel};
         var buttons=new FlowLayoutPanel {Dock=DockStyle.Fill,AutoSize=true,WrapContents=true};
-        buttons.Controls.AddRange([refresh,repair,copy,close]);
+        buttons.Controls.AddRange([refresh,repair,authButton,copy,close]);
         DoctorSnapshot? snapshot=null,lastSuccessful=null;
+        ExistingOAuthAuthReview? authObservation=null;
         bool busy=false;
         void Update()
         {
             refresh.Enabled=close.Enabled=!busy;
             repair.Enabled=copy.Enabled=!busy && snapshot is not null;
+            authButton.Enabled=repair.Enabled;
         }
         void Invalidate()
         {
-            snapshot=null;
+            snapshot=null;authObservation=null;
+            authStatus.Text="Session live SMTP AUTH: not tested. Inbox delivery not tested.";
+            authStatus.ForeColor=SystemColors.ControlText;
             grid.Rows.Clear();
             ClearExistingOAuthReviewEvidence();cloudSnapshotSelection=null;
             Update();
@@ -178,6 +185,53 @@ internal sealed partial class MainForm
                 status.Text="Repair review unavailable or expired. Refresh diagnosis before continuing.";
             }
         };
+        async Task TestAuthAsync()
+        {
+            if(busy || !authButton.Enabled)return;
+            busy=true;Update();
+            authObservation=null;existingOAuthAuthReview=null;
+            authStatus.ForeColor=SystemColors.ControlText;
+            authStatus.Text="Session live SMTP AUTH: testing with explicit approval; no mail.";
+            try
+            {
+                var current=RequireSnapshot();
+                // Reuse the existing target-specific guarded diagnostic, not a
+                // second independent implementation or implicit approval.
+                if(chosen.Certificate.Target=="primary")
+                    await TestChosenPrimaryOAuthAsync(showResult:false,owner:modal);
+                else if(chosen.Certificate.Target=="sidecar")
+                    await TestChosenSidecarOAuthAsync(showResult:false,owner:modal);
+                else throw new InvalidOperationException("Unsupported OAuth target.");
+                Guard();
+                if(existingOAuthAuthReview is not { } evidence ||
+                    !ReferenceEquals(evidence.Selection,chosen) ||
+                    !PrimaryMailboxOfflineClient.IsSha(evidence.RuntimeSha))
+                    throw new InvalidDataException("No exact SMTP AUTH evidence.");
+                // An independent public identity sample after AUTH catches a
+                // changed selection or route. This is not live pipe evidence.
+                var after=await ReadLinux();
+                if(after.Identity.Certificate.Route!=current.Comparison.Route ||
+                    !ReferenceEquals(RequireSnapshot(),current))
+                    throw new InvalidDataException("Diagnostic context changed during AUTH.");
+                authObservation=evidence;
+                authStatus.ForeColor=SystemInformation.HighContrast?SystemColors.ControlText:Color.SeaGreen;
+                authStatus.Text="Session live SMTP AUTH: observed at "+evidence.ObservedAt.ToString("u")+
+                    ". Postfix pipe and inbox delivery not tested.";
+            }
+            catch(OperationCanceledException)
+            {
+                existingOAuthAuthReview=null;
+                authStatus.Text="Session live SMTP AUTH: cancelled or unverified. No automatic retry.";
+            }
+            catch(Exception)
+            {
+                Invalidate();
+                authStatus.ForeColor=Color.DarkOrange;
+                authStatus.Text="Session live SMTP AUTH: unverified. Refresh diagnosis before another test. No automatic retry.";
+            }
+            finally{busy=false;Update();}
+        }
+        authButton.Click+=async (_,_)=>await TestAuthAsync();
         refresh.Click+=async (_,_)=>await RefreshSnapshotAsync(afterRepair:false);
         copy.Click+=(_,_)=>{
             try
@@ -187,6 +241,12 @@ internal sealed partial class MainForm
                     .AppendLine(current.ObservedAt.ToString("u")).AppendLine(header.Text);
                 foreach(var row in current.Rows)report.AppendLine().AppendLine(row.Check+" | "+row.State)
                     .AppendLine(row.Detail).AppendLine(row.NextStep);
+                if(authObservation is { } auth && ReferenceEquals(auth.Selection,chosen) &&
+                    DateTimeOffset.UtcNow>=auth.ObservedAt &&
+                    DateTimeOffset.UtcNow-auth.ObservedAt<=TimeSpan.FromMinutes(5))
+                    report.AppendLine().AppendLine("Separate session AUTH observation: "+auth.ObservedAt.ToString("u"))
+                        .AppendLine("Runtime SHA-256: "+auth.RuntimeSha)
+                        .AppendLine("No mail submitted. Postfix pipe and inbox delivery not tested.");
                 Clipboard.SetText(report.ToString());
             }
             catch(Exception)
@@ -200,11 +260,11 @@ internal sealed partial class MainForm
         void Wrap()
         {
             var size=new Size(Math.Max(200,modal.ClientSize.Width-36),0);
-            header.MaximumSize=size;status.MaximumSize=size;
+            header.MaximumSize=size;status.MaximumSize=size;authStatus.MaximumSize=size;
         }
         modal.ClientSizeChanged+=(_,_)=>Wrap();Wrap();
         layout.Controls.Add(header,0,0);layout.Controls.Add(grid,0,1);
-        layout.Controls.Add(status,0,2);layout.Controls.Add(buttons,0,3);
+        layout.Controls.Add(status,0,2);layout.Controls.Add(authStatus,0,3);layout.Controls.Add(buttons,0,4);
         modal.Controls.Add(layout);modal.CancelButton=close;Update();
         // Keep the main action's Task pending throughout the modal lifecycle.
         // All refreshes are serialized by the local busy guard.

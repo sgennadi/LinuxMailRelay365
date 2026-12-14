@@ -505,7 +505,7 @@ internal sealed partial class MainForm
         await TestChosenPrimaryOAuthAsync(showResult: true);
     }
 
-    private async Task TestChosenPrimaryOAuthAsync(bool showResult)
+    private async Task TestChosenPrimaryOAuthAsync(bool showResult,Form? owner=null)
     {
         var chosen = CurrentChosenConfiguredOAuth();
         if (chosen is null || chosen.Certificate.Target != "primary" ||
@@ -525,7 +525,7 @@ internal sealed partial class MainForm
             "Application: " + chosen.Client + Environment.NewLine +
             "Mailbox: " + chosen.Certificate.Mailbox + Environment.NewLine +
             "Authenticate as m365mailer with the installed primary identity. No message, route, service or queue changes. Do not rotate credentials concurrently.",
-            PrimaryMailboxOfflineClient.AuthOnly))
+            PrimaryMailboxOfflineClient.AuthOnly,owner))
             throw new OperationCanceledException("SMTP AUTH was not approved.");
         Guard();
         existingOAuthAuthReview = null;
@@ -556,7 +556,7 @@ internal sealed partial class MainForm
         existingOAuthAuthReview = new(chosen, DateTimeOffset.UtcNow, runtime);
         WriteLine("Primary no-mail SMTP AUTH verified. No route or service change requested.");
         if (showResult)
-            MessageBox.Show(this, "SMTP AUTH observed; no mail submitted." + Environment.NewLine +
+            MessageBox.Show(owner??this, "SMTP AUTH observed; no mail submitted." + Environment.NewLine +
             "Runtime SHA-256: " + runtime + Environment.NewLine +
             "Not a Postfix pipe or recipient delivery test, or an Apply approval.",
             "LinuxMailRelay365 | SMTP AUTH", MessageBoxButtons.OK, MessageBoxIcon.Information);
@@ -567,7 +567,7 @@ internal sealed partial class MainForm
         await TestChosenSidecarOAuthAsync(showResult: true);
     }
 
-    private async Task TestChosenSidecarOAuthAsync(bool showResult)
+    private async Task TestChosenSidecarOAuthAsync(bool showResult,Form? owner=null)
     {
         var chosen = CurrentChosenConfiguredOAuth();
         if (chosen is null || chosen.Certificate.Target != "sidecar" ||
@@ -587,7 +587,7 @@ internal sealed partial class MainForm
             "Tenant: " + chosen.Tenant + Environment.NewLine +
             "Application: " + chosen.Client + Environment.NewLine +
             "Authenticate as m365mailer using the exact installed Sidecar PEM or managed persistent TPM2 identity. Other hardware providers are not supported by this diagnostic. No mail, route, service or queue changes. Do not rotate credentials concurrently.",
-            PrimaryMailboxOfflineClient.SidecarAuthOnly))
+            PrimaryMailboxOfflineClient.SidecarAuthOnly,owner))
             throw new OperationCanceledException("Sidecar SMTP AUTH was not approved.");
         Guard();
         existingOAuthAuthReview = null;
@@ -604,7 +604,7 @@ internal sealed partial class MainForm
         existingOAuthAuthReview = new(chosen, DateTimeOffset.UtcNow, runtime);
         WriteLine("Sidecar no-mail SMTP AUTH verified. No route or service change requested.");
         if (showResult)
-            MessageBox.Show(this, "Sidecar SMTP AUTH observed; no mail submitted." + Environment.NewLine +
+            MessageBox.Show(owner??this, "Sidecar SMTP AUTH observed; no mail submitted." + Environment.NewLine +
             "Runtime SHA-256: " + runtime + Environment.NewLine +
             "Not a Postfix pipe or inbox delivery test.",
             "LinuxMailRelay365 | SMTP AUTH", MessageBoxButtons.OK, MessageBoxIcon.Information);
