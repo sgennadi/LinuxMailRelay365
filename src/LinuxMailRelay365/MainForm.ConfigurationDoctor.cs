@@ -51,19 +51,21 @@ internal sealed partial class MainForm
         var authStatus=new Label {Dock=DockStyle.Fill,AutoSize=true,Text="Session live SMTP AUTH: not tested. Inbox delivery not tested."};
         var refresh=new Button {Text="Refresh diagnosis",AutoSize=true};
         var authButton=new Button {Text="Test Microsoft 365 AUTH (no mail)...",AutoSize=true};
+        var deliveryButton=new Button {Text="Open delivery test...",AutoSize=true};
         var repair=new Button {Text="Configuration Repair Plan...",AutoSize=true};
         var copy=new Button {Text="Copy diagnostic report",AutoSize=true};
         var close=new Button {Text="Close",AutoSize=true,DialogResult=DialogResult.Cancel};
         var buttons=new FlowLayoutPanel {Dock=DockStyle.Fill,AutoSize=true,WrapContents=true};
-        buttons.Controls.AddRange([refresh,repair,authButton,copy,close]);
+        buttons.Controls.AddRange([refresh,repair,authButton,deliveryButton,copy,close]);
         DoctorSnapshot? snapshot=null,lastSuccessful=null;
         ExistingOAuthAuthReview? authObservation=null;
+        string? deliveryTarget=null;
         bool busy=false;
         void Update()
         {
             refresh.Enabled=close.Enabled=!busy;
             repair.Enabled=copy.Enabled=!busy && snapshot is not null;
-            authButton.Enabled=repair.Enabled;
+            authButton.Enabled=deliveryButton.Enabled=repair.Enabled;
         }
         void Invalidate()
         {
@@ -146,7 +148,7 @@ internal sealed partial class MainForm
                 int review=rows.Count(x=>x.State=="Review"),unknown=rows.Count(x=>x.State=="Unverified");
                 status.Text="Read at "+now.ToString("u")+" | Review: "+review+" | Unverified: "+unknown+
                     (prior is null?"":" | Changed findings: "+changed+" (since "+prior.ObservedAt.ToString("u")+")")+
-                    ". Configuration observations only; live AUTH and delivery not tested.";
+                    ". Configuration observations only; live AUTH and delivery require separate evidence.";
                 status.ForeColor=review+unknown>0?Color.DarkOrange:SystemColors.ControlText;
             }
             catch(Exception)
@@ -231,6 +233,35 @@ internal sealed partial class MainForm
             }
             finally{busy=false;Update();}
         }
+        async Task OpenDeliveryReviewAsync()
+        {
+            if(busy || !deliveryButton.Enabled)return;
+            busy=true;Update();
+            try
+            {
+                var current=RequireSnapshot();
+                status.Text="Rechecking the installed identity before opening the independent delivery wizard...";
+                var fresh=await ReadLinux();
+                if(fresh.Identity.Certificate.Route!=current.Comparison.Route ||
+                    !ReferenceEquals(RequireSnapshot(),current) ||
+                    fresh.Identity.Certificate.Target is not ("primary" or "sidecar"))
+                    throw new InvalidDataException("Delivery context changed.");
+                // Refresh only the already selected identity. This is a
+                // navigation handoff, not a submission or an Apply approval.
+                AcceptFreshIdentity(fresh.Identity);
+                deliveryTarget=chosen.Certificate.Target;
+                Invalidate();
+            }
+            catch(Exception)
+            {
+                deliveryTarget=null;Invalidate();
+                status.ForeColor=Color.DarkOrange;
+                status.Text="Delivery context unverified or expired. Refresh diagnosis before opening the delivery wizard.";
+            }
+            finally{busy=false;Update();}
+            if(deliveryTarget is not null)modal.Close();
+        }
+        deliveryButton.Click+=async (_,_)=>await OpenDeliveryReviewAsync();
         authButton.Click+=async (_,_)=>await TestAuthAsync();
         refresh.Click+=async (_,_)=>await RefreshSnapshotAsync(afterRepair:false);
         copy.Click+=(_,_)=>{
@@ -270,5 +301,14 @@ internal sealed partial class MainForm
         // All refreshes are serialized by the local busy guard.
         await Task.CompletedTask;
         modal.ShowDialog(this);
+        if(deliveryTarget is not null)
+        {
+            Guard();
+            if(chosen.Certificate.Target!=deliveryTarget)
+                throw new InvalidOperationException("Delivery target changed.");
+            if(deliveryTarget=="primary")await OpenPrimaryMailboxDeliveryAsync();
+            else if(deliveryTarget=="sidecar")await OpenSidecarMailboxDeliveryAsync();
+            else throw new InvalidOperationException("Unsupported delivery target.");
+        }
     }
 }

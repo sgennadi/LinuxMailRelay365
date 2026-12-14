@@ -130,6 +130,26 @@ class CloudObjectsIdentityContracts(unittest.TestCase):
         for forbidden in ("RunMailboxSmtpScopeAsync", "RunPrimaryCloudMailboxAsync", "SendTestAsync", "BuildLinuxBundle"):
             self.assertNotIn(forbidden,auth)
 
+    def test_doctor_delivery_handoff_only_opens_existing_review(self):
+        src=FORM.parent
+        ui=(src/"MainForm.ConfigurationDoctor.cs").read_text(encoding="utf-8")
+        block=ui.split("async Task OpenDeliveryReviewAsync()",1)[1].split("deliveryButton.Click+=",1)[0]
+        for marker in ("RequireSnapshot()", "await ReadLinux()", "fresh.Identity.Certificate.Route!=current.Comparison.Route",
+                       "AcceptFreshIdentity(fresh.Identity)", "deliveryTarget=chosen.Certificate.Target", "Invalidate();",
+                       "if(deliveryTarget is not null)modal.Close()"):
+            self.assertIn(marker,block)
+        self.assertLess(block.index("await ReadLinux()"),block.index("deliveryTarget=chosen.Certificate.Target"))
+        self.assertLess(block.index("finally{busy=false;Update();}"),block.index("modal.Close()"))
+        handoff=ui.split("modal.ShowDialog(this);",1)[1]
+        for marker in ("Guard();", "chosen.Certificate.Target!=deliveryTarget",
+                       'deliveryTarget=="primary")await OpenPrimaryMailboxDeliveryAsync()',
+                       'deliveryTarget=="sidecar")await OpenSidecarMailboxDeliveryAsync()'):
+            self.assertIn(marker,handoff)
+        for forbidden in ("SendTestAsync", "BuildPrimaryMailboxDeliveryProbe", "BuildSidecarMailboxDeliveryProbe",
+                          "ConfirmDestructive", "Remote(\"submit\"", "RunPrimaryCloudMailboxAsync", "RunMailboxSmtpScopeAsync"):
+            self.assertNotIn(forbidden,block+handoff)
+        self.assertIn("authButton.Enabled=deliveryButton.Enabled=repair.Enabled",ui)
+
     def test_certificate_recovery_exports_only_verified_public_der(self):
         src=FORM.parent
         ui=(src/"MainForm.CertificateRegistrationRecovery.cs").read_text(encoding="utf-8")
