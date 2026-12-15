@@ -302,6 +302,18 @@ internal sealed partial class MainForm
 
     private ConfiguredOAuthIdentity? CurrentChosenConfiguredOAuth()
     {
+        var chosen = SelectedConfiguredOAuthIdentity();
+        if (chosen is null) return null;
+        var now = DateTimeOffset.UtcNow;
+        return now >= chosen.Certificate.ObservedAt && now - chosen.Certificate.ObservedAt <= TimeSpan.FromMinutes(10)
+            ? chosen : null;
+    }
+
+    // Exact UI/SSH binding only. A stale selection is NOT current AUTH or
+    // Apply evidence. Doctor may use it only to initiate a new read-only
+    // Linux observation, then renew CurrentChosenConfiguredOAuth on success.
+    private ConfiguredOAuthIdentity? SelectedConfiguredOAuthIdentity()
+    {
         var chosen = chosenConfiguredOAuth;
         if (chosen is null || ConfiguredOAuthTarget() != chosen.Certificate.Target ||
             chosenConfiguredOAuthLinux is null || chosenConfiguredOAuthLinux != TryCurrentIdentity() ||
@@ -313,9 +325,7 @@ internal sealed partial class MainForm
             (tenantSelector.SelectedItem is TenantOption selected && selected.Id != chosen.Tenant) ||
             (discoveredTenants.Count > 0 && tenantSelector.SelectedItem is not TenantOption))
             return null;
-        var now = DateTimeOffset.UtcNow;
-        return now >= chosen.Certificate.ObservedAt && now - chosen.Certificate.ObservedAt <= TimeSpan.FromMinutes(10)
-            ? chosen : null;
+        return chosen;
     }
 
     private bool ExistingOAuthReuseRequested() =>

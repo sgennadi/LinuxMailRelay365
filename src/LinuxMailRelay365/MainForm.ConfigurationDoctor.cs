@@ -14,11 +14,17 @@ internal sealed partial class MainForm
         var chosen=CurrentChosenConfiguredOAuth() ??
             throw new InvalidOperationException("Select the exact installed OAuth identity first.");
         var endpoint=Endpoint();
-        void Guard()
+        void GuardSelection()
         {
             RequireSameArchiveConnection(endpoint);
-            if(!ReferenceEquals(CurrentChosenConfiguredOAuth(),chosen) || mailTransport.SelectedIndex!=0)
-                throw new InvalidOperationException("OAuth selection changed or expired. Refresh Linux discovery.");
+            if(!ReferenceEquals(SelectedConfiguredOAuthIdentity(),chosen) || mailTransport.SelectedIndex!=0)
+                throw new InvalidOperationException("OAuth selection changed. Refresh Linux discovery.");
+        }
+        void Guard()
+        {
+            GuardSelection();
+            if(!ReferenceEquals(CurrentChosenConfiguredOAuth(),chosen))
+                throw new InvalidOperationException("OAuth observation expired. Refresh diagnosis.");
         }
         Guard();
         using var modal=new Form {
@@ -76,14 +82,15 @@ internal sealed partial class MainForm
             ClearExistingOAuthReviewEvidence();cloudSnapshotSelection=null;
             Update();
         }
-        async Task<(string Raw,ConfiguredOAuthIdentity Identity)> ReadLinux()
+        async Task<(string Raw,ConfiguredOAuthIdentity Identity)> ReadLinux(bool refreshOnly=false)
         {
-            Guard();
+            void Check(){if(refreshOnly)GuardSelection();else Guard();}
+            Check();
             string script=EmbeddedAssets.BuildActiveOAuthCertificateBundle(chosen.Certificate.Target);
             var result=endpoint.Username=="root"
                 ? await SshRemote.ExecuteAsync(endpoint,"bash -s",script,TimeSpan.FromSeconds(150))
                 : await SshRemote.RunRootScriptAsync(endpoint,script,TimeSpan.FromSeconds(150));
-            Guard();
+            Check();
             if(result.ExitCode!=0)throw new InvalidDataException("Installed OAuth identity unavailable.");
             var fresh=ActiveOAuthCertificateAudit.Discover(result.StdOut,chosen.Certificate.Target,DateTimeOffset.UtcNow);
             if(fresh.Tenant!=chosen.Tenant || fresh.Client!=chosen.Client ||
@@ -93,11 +100,17 @@ internal sealed partial class MainForm
                 throw new InvalidDataException("Installed OAuth identity changed.");
             return (result.StdOut,fresh);
         }
-        void AcceptFreshIdentity(ConfiguredOAuthIdentity fresh)
+        void AcceptFreshIdentity(ConfiguredOAuthIdentity fresh,bool refreshOnly=false)
         {
-            Guard();
-            // Only ReadLinux can supply this exact re-observed identity.
-            // Renew the observation clock, never change selected fields.
+            if(refreshOnly)GuardSelection();else Guard();
+            // Only an exact fresh Linux observation can renew the clock.
+            // The selection-only guard never authorizes a write or AUTH.
+            if(fresh.Tenant!=chosen.Tenant || fresh.Client!=chosen.Client ||
+                fresh.Certificate.Target!=chosen.Certificate.Target ||
+                fresh.Certificate.Mailbox!=chosen.Certificate.Mailbox ||
+                fresh.Certificate.Sha256!=chosen.Certificate.Sha256 ||
+                !ConfigurationDoctor.IsCurrent(fresh.Certificate.ObservedAt,DateTimeOffset.UtcNow))
+                throw new InvalidDataException("Fresh installed identity not verified.");
             chosenConfiguredOAuth=fresh;chosen=fresh;
             Guard();
         }
@@ -113,21 +126,21 @@ internal sealed partial class MainForm
                 "Reading exact Linux, Entra and Exchange configuration...";
             try
             {
-                var first=await ReadLinux();
-                AcceptFreshIdentity(first.Identity);
+                var first=await ReadLinux(refreshOnly:true);
+                AcceptFreshIdentity(first.Identity,refreshOnly:true);
                 WriteLine("Configuration Doctor: fresh Microsoft 365 read-only inventory; admin sign-in may be required.");
                 var inventory=await QueryCloudObjectsAsync(chosen.Tenant,chosen.Client,inspectSmtpGrant:true,signInOwner:modal);
-                Guard();
+                GuardSelection();
                 if(inventory.Tenant!=chosen.Tenant || inventory.Client!=chosen.Client)
                     throw new InvalidDataException("Configuration Doctor tenant or application mismatch.");
-                var second=await ReadLinux();
+                var second=await ReadLinux(refreshOnly:true);
                 var now=DateTimeOffset.UtcNow;
                 var observed=ActiveOAuthCertificateAudit.Parse(second.Raw,chosen.Certificate.Target,
                     chosen.Tenant,chosen.Client,chosen.Certificate.Mailbox,inventory.Certificates,now);
                 if(observed.Sha256!=chosen.Certificate.Sha256 || first.Identity.Certificate.Route!=observed.Route)
                     throw new InvalidDataException("Installed certificate or observed route changed.");
                 var rows=ConfigurationDoctor.Build(chosen,inventory,observed,now);
-                AcceptFreshIdentity(second.Identity);
+                AcceptFreshIdentity(second.Identity,refreshOnly:true);
                 var current=new DoctorSnapshot(inventory,observed,now,rows);
                 var prior=lastSuccessful;
                 int changed=0;
@@ -167,7 +180,7 @@ internal sealed partial class MainForm
             Guard();
             var current=snapshot??throw new InvalidOperationException("Fresh diagnosis required.");
             var now=DateTimeOffset.UtcNow;
-            if(now<current.ObservedAt || now-current.ObservedAt>TimeSpan.FromMinutes(5))
+            if(!ConfigurationDoctor.IsCurrent(current.ObservedAt,now))
                 throw new InvalidOperationException("Diagnostic snapshot expired.");
             return current;
         }
@@ -176,7 +189,13 @@ internal sealed partial class MainForm
             try
             {
                 var current=RequireSnapshot();
-                bool needsRefresh=OpenConfigurationRepairPlan(modal,chosen,current.Inventory,current.Comparison,current.ObservedAt,Guard);
+                bool needsRefresh;
+                busy=true;Update();
+                try
+                {
+                    needsRefresh=OpenConfigurationRepairPlan(modal,chosen,current.Inventory,current.Comparison,current.ObservedAt,Guard);
+                }
+                finally{busy=false;Update();}
                 if(needsRefresh)
                     await RefreshSnapshotAsync(afterRepair:true);
             }
@@ -286,8 +305,24 @@ internal sealed partial class MainForm
                 status.Text="Clipboard unavailable or observation expired. Refresh diagnosis if required.";
             }
         };
+        // Do not leave expired findings looking actionable. This timer
+        // performs no network calls; Refresh remains a deliberate read.
+        using var expiryTimer=new System.Windows.Forms.Timer {Interval=1000};
+        expiryTimer.Tick+=(_,_)=>{
+            if(busy || snapshot is null)return;
+            bool current=ConfigurationDoctor.IsCurrent(snapshot.ObservedAt,DateTimeOffset.UtcNow);
+            try{Guard();}catch(Exception){current=false;}
+            if(!current)
+            {
+                Invalidate();status.ForeColor=Color.DarkOrange;
+                status.Text="Diagnosis expired or selection changed. Refresh diagnosis for a new read; no automatic write or AUTH.";
+            }
+        };
         modal.FormClosing+=(_,e)=>{if(busy)e.Cancel=true;};
-        modal.Shown+=async (_,_)=>await RefreshSnapshotAsync(afterRepair:false);
+        modal.Shown+=async (_,_)=>{
+            expiryTimer.Start();
+            await RefreshSnapshotAsync(afterRepair:false);
+        };
         void Wrap()
         {
             var size=new Size(Math.Max(200,modal.ClientSize.Width-36),0);
@@ -301,6 +336,7 @@ internal sealed partial class MainForm
         // All refreshes are serialized by the local busy guard.
         await Task.CompletedTask;
         modal.ShowDialog(this);
+        expiryTimer.Stop();
         if(deliveryTarget is not null)
         {
             Guard();

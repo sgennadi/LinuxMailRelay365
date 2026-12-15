@@ -45,7 +45,7 @@ class CloudObjectsIdentityContracts(unittest.TestCase):
         self.assertIn("await RefreshSnapshotAsync(afterRepair:true)",doctor)
         self.assertIn("return attempted || invalid;",ui)
         self.assertIn("ConfigurationRepairPlan.SelfTest",program)
-        for marker in ("ConfigurationRepairPlan.Build", "TimeSpan.FromMinutes(5)",
+        for marker in ("ConfigurationRepairPlan.Build", "ConfigurationDoctor.IsCurrent(observedAt,now)",
                        "RunPrimaryCloudMailboxAsync(chosen.Tenant,chosen.Certificate.Mailbox,displayName,\"Inspect\")",
                        "plan.AcceptsPreview(preview)", "ConfirmDestructive(", "attempted=true",
                        '"EnableSmtp",preview', "No automatic retry", "Guard();"):
@@ -94,9 +94,9 @@ class CloudObjectsIdentityContracts(unittest.TestCase):
         ui=(src/"MainForm.ConfigurationDoctor.cs").read_text(encoding="utf-8")
         repair=(src/"MainForm.ConfigurationRepairPlan.cs").read_text(encoding="utf-8")
         refresh=ui.split("async Task RefreshSnapshotAsync(bool afterRepair)",1)[1].split("DoctorSnapshot RequireSnapshot()",1)[0]
-        self.assertLess(refresh.index("Invalidate();"),refresh.index("await ReadLinux()"))
-        self.assertLess(refresh.index("await ReadLinux()"),refresh.index("QueryCloudObjectsAsync("))
-        self.assertEqual(refresh.count("await ReadLinux()"),2)
+        self.assertLess(refresh.index("Invalidate();"),refresh.index("await ReadLinux(refreshOnly:true)"))
+        self.assertLess(refresh.index("await ReadLinux(refreshOnly:true)"),refresh.index("QueryCloudObjectsAsync("))
+        self.assertEqual(refresh.count("await ReadLinux(refreshOnly:true)"),2)
         self.assertIn("signInOwner:modal",refresh)
         self.assertIn("first.Identity.Certificate.Route!=observed.Route",refresh)
         self.assertIn("snapshot=lastSuccessful=current",refresh)
@@ -105,11 +105,43 @@ class CloudObjectsIdentityContracts(unittest.TestCase):
                           "BuildLinuxBundle", "SendTestAsync", "ConfirmDestructive"):
             self.assertNotIn(forbidden,refresh)
         self.assertIn("repair.Enabled=copy.Enabled=!busy && snapshot is not null",ui)
-        self.assertIn("now-current.ObservedAt>TimeSpan.FromMinutes(5)",ui)
+        self.assertIn("ConfigurationDoctor.IsCurrent(current.ObservedAt,now)",ui)
         self.assertIn("if(needsRefresh)\n                    await RefreshSnapshotAsync(afterRepair:true)",ui)
         self.assertIn("return attempted || invalid;",repair)
         self.assertIn("chosenConfiguredOAuth=fresh;chosen=fresh;",ui)
         self.assertIn("fresh.Certificate.Sha256!=chosen.Certificate.Sha256",ui)
+
+    def test_doctor_expiration_allows_only_fresh_read_recovery(self):
+        src=FORM.parent
+        flow=(src/"MainForm.MailFlow.cs").read_text(encoding="utf-8")
+        ui=(src/"MainForm.ConfigurationDoctor.cs").read_text(encoding="utf-8")
+        repair=(src/"MainForm.ConfigurationRepairPlan.cs").read_text(encoding="utf-8")
+        model=(src/"ConfigurationDoctor.cs").read_text(encoding="utf-8")
+        strict=flow.split("private ConfiguredOAuthIdentity? CurrentChosenConfiguredOAuth()",1)[1].split("private ConfiguredOAuthIdentity? SelectedConfiguredOAuthIdentity()",1)[0]
+        self.assertIn("SelectedConfiguredOAuthIdentity()",strict)
+        self.assertIn("TimeSpan.FromMinutes(10)",strict)
+        self.assertIn("? chosen : null",strict)
+        selection=flow.split("private ConfiguredOAuthIdentity? SelectedConfiguredOAuthIdentity()",1)[1].split("private bool ExistingOAuthReuseRequested()",1)[0]
+        for marker in ("ConfiguredOAuthTarget()", "TryCurrentIdentity()", "Endpoint().HostKeySha256",
+                       "t != chosen.Tenant", "c != chosen.Client", "chosen.Certificate.Mailbox", "tenantSelector.SelectedItem"):
+            self.assertIn(marker,selection)
+        self.assertEqual(ui.count("ReadLinux(refreshOnly:true)"),2)
+        self.assertEqual(ui.count("Identity,refreshOnly:true)"),2)
+        read=ui.split("async Task<(string Raw,ConfiguredOAuthIdentity Identity)> ReadLinux(",1)[1].split("async Task RefreshSnapshotAsync",1)[0]
+        self.assertIn("if(refreshOnly)GuardSelection();else Guard();",read)
+        self.assertIn("ConfigurationDoctor.IsCurrent(fresh.Certificate.ObservedAt,DateTimeOffset.UtcNow)",read)
+        self.assertLess(read.index("fresh.Certificate.Sha256!=chosen.Certificate.Sha256"),
+                        read.index("chosenConfiguredOAuth=fresh;chosen=fresh;"))
+        self.assertIn("TimeSpan.FromMinutes(5)",model)
+        for source in (ui,repair):
+            timer=source.split("expiryTimer.Tick+=",1)[1].split("FormClosing+=",1)[0]
+            self.assertIn("Color.DarkOrange",timer)
+            for forbidden in ("await ", "RunPrimaryCloudMailboxAsync", "RunMailboxSmtpScopeAsync", "TestChosen", "RefreshSnapshotAsync"):
+                self.assertNotIn(forbidden,timer)
+            self.assertIn("expiryTimer.Stop()",source)
+        self.assertIn("if(busy || snapshot is null)return",ui)
+        self.assertIn("if(running || attempted || invalid)return",repair)
+        self.assertIn("busy=true;Update();\n                try\n                {\n                    needsRefresh=",ui)
 
     def test_doctor_auth_is_separate_explicit_and_invalidated_on_refresh(self):
         src=FORM.parent

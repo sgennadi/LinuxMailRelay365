@@ -18,7 +18,7 @@ internal sealed partial class MainForm
         {
             guard();
             var now=DateTimeOffset.UtcNow;
-            if(now<observedAt || now-observedAt>TimeSpan.FromMinutes(5))
+            if(!ConfigurationDoctor.IsCurrent(observedAt,now))
                 throw new InvalidOperationException("Repair plan expired; refresh Doctor.");
         }
         Guard();
@@ -67,7 +67,20 @@ internal sealed partial class MainForm
             recover.Enabled=!running && !attempted && !invalid && plan.CanRecoverCertificate;
             copy.Enabled=!running && !attempted && !invalid;close.Enabled=!running;
         }
+        using var expiryTimer=new System.Windows.Forms.Timer {Interval=1000};
+        expiryTimer.Tick+=(_,_)=>{
+            if(running || attempted || invalid)return;
+            try{Guard();}
+            catch(Exception)
+            {
+                invalid=true;
+                status.ForeColor=Color.DarkOrange;
+                status.Text="Repair plan expired or selection changed. Close to refresh Doctor. No write requested.";
+                Update();
+            }
+        };
         dialog.FormClosing+=(_,e)=>{if(running)e.Cancel=true;};
+        dialog.Shown+=(_,_)=>expiryTimer.Start();
         copy.Click+=(_,_)=>{
             try
             {
@@ -231,6 +244,7 @@ internal sealed partial class MainForm
         dialog.ClientSizeChanged+=(_,_)=>Wrap();Wrap();
         layout.Controls.Add(header,0,0);layout.Controls.Add(grid,0,1);layout.Controls.Add(status,0,2);layout.Controls.Add(buttons,0,3);
         dialog.Controls.Add(layout);dialog.CancelButton=close;Update();dialog.ShowDialog(owner);
+        expiryTimer.Stop();
         return attempted || invalid;
     }
 }

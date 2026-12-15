@@ -4,6 +4,10 @@ internal sealed record ConfigurationDoctorFinding(string Check,string State,stri
 
 internal static class ConfigurationDoctor
 {
+    // A backward clock step is not grounds to extend a review.
+    internal static bool IsCurrent(DateTimeOffset observedAt,DateTimeOffset now)=>
+        now>=observedAt && now-observedAt<=TimeSpan.FromMinutes(5);
+
     internal static IReadOnlyList<ConfigurationDoctorFinding> Build(ConfiguredOAuthIdentity selected,
         CloudObjectsInventory cloud,ActiveOAuthCertificateAudit? certificate,DateTimeOffset now)
     {
@@ -81,6 +85,9 @@ internal static class ConfigurationDoctor
     internal static bool SelfTest()
     {
         var now=DateTimeOffset.UtcNow;
+        if(!IsCurrent(now,now) || !IsCurrent(now,now.AddMinutes(5)) ||
+            IsCurrent(now,now.AddMinutes(5).AddTicks(1)) || IsCurrent(now,now.AddTicks(-1)))
+            return false;
         Guid tenant=Guid.NewGuid(),client=Guid.NewGuid(),enterprise=Guid.NewGuid();
         var certificate=new ActiveOAuthCertificateAudit("primary","relay@example.org",new string('a',64),
             now.AddDays(-1),now.AddDays(1),"match_current",now,new("expected","expected","absent","expected","absent","expected"));
