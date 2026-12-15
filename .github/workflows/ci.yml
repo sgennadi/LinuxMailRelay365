@@ -657,6 +657,15 @@ jobs:
               }
               throw 'Updater rehearsal has PowerShell parser errors.'
           }
+          $file = (Resolve-Path ./scripts/Test-LinuxMailRelay365UpdaterHelper.ps1).Path
+          $null = [System.Management.Automation.Language.Parser]::ParseFile($file, [ref]$tokens, [ref]$errors)
+          if ($null -ne $errors -and $errors.Length -gt 0) {
+              foreach ($parseError in $errors) {
+                  Write-Host ("Native helper parser error at line {0}, column {1}: {2}" -f
+                      $parseError.Extent.StartLineNumber, $parseError.Extent.StartColumnNumber, $parseError.Message)
+              }
+              throw 'Native helper rehearsal has PowerShell parser errors.'
+          }
           Write-Output 'UPDATER_REHEARSAL_POWERSHELL_PARSE=PASS'
       - name: Build portable single EXE x64
         shell: pwsh
@@ -691,19 +700,24 @@ jobs:
           ./scripts/Test-LinuxMailRelay365PreviewUpgrade.ps1 -CandidateExe $binary -ExpectedCandidateVersion '0.1.1-rc.21' -SourceTag 'v0.1.1-rc.18'
       - name: Verify pinned RC20 to RC21 replacement and rollback
         shell: pwsh
-        timeout-minutes: 8
+        timeout-minutes: 18
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           $ErrorActionPreference = 'Stop'
           $binary = (Resolve-Path ./out/win-x64/LinuxMailRelay365.exe).Path
           $before = (Get-FileHash -Algorithm SHA256 -LiteralPath $binary).Hash.ToLowerInvariant()
-          $report = @(./scripts/Test-LinuxMailRelay365PreviewUpgrade.ps1 -CandidateExe $binary -ExpectedCandidateVersion '0.1.1-rc.21' -SourceTag 'v0.1.1-rc.20')
+          $report = @(./scripts/Test-LinuxMailRelay365PreviewUpgrade.ps1 -CandidateExe $binary -ExpectedCandidateVersion '0.1.1-rc.21' -SourceTag 'v0.1.1-rc.20' -NativeHelperTest)
           $report | Write-Output
           foreach ($marker in @('PUBLISHED_SOURCE_TAG=v0.1.1-rc.20',
               'UPDATE_VERSION_TRANSITION=0.1.1-rc.20->0.1.1-rc.21',
               'PUBLISHED_PREVIEW_TO_CANDIDATE_DISPOSABLE_REPLACEMENT=PASS',
               'CANDIDATE_TO_PUBLISHED_PREVIEW_DISPOSABLE_ROLLBACK=PASS',
+              'NATIVE_HELPER_STANDARD_USER=PASS',
+              'NATIVE_HELPER_REFUSAL_AND_LOCK=PASS',
+              'NATIVE_HELPER_RC20_TO_RC21=PASS',
+              'NATIVE_HELPER_FAILED_HEALTH_ROLLBACK=PASS',
+              'NATIVE_HELPER_MANUAL_HOLD=PASS',
               'REAL_GUI_AND_HELPER_ACCEPTANCE=NOT_TESTED')) {
               if (@($report | Where-Object { $_ -ceq $marker }).Count -ne 1) {
                   throw "Required exact updater receipt missing or duplicated: $marker"
@@ -713,7 +727,7 @@ jobs:
               throw 'Candidate changed during updater rehearsal.'
           }
           [ordered]@{
-              schema = 1
+              schema = 2
               commit = $env:GITHUB_SHA
               run_id = [long]$env:GITHUB_RUN_ID
               run_attempt = [int]$env:GITHUB_RUN_ATTEMPT
@@ -724,6 +738,11 @@ jobs:
               transition = '0.1.1-rc.20->0.1.1-rc.21'
               replacement = 'PASS'
               rollback = 'PASS'
+              native_helper_standard_user = 'PASS'
+              native_helper_refusal_and_lock = 'PASS'
+              native_helper_replacement = 'PASS'
+              native_helper_failed_health_rollback = 'PASS'
+              native_helper_manual_hold = 'PASS'
               interactive_helper = 'NOT_TESTED'
           } | ConvertTo-Json -Compress | Set-Content -LiteralPath ./out/rc21-upgrade-receipt.json -Encoding utf8
       - name: Upload pinned RC21 updater evidence

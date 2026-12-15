@@ -39,12 +39,15 @@ def build(root):
 def upgrade(root):
     proof = root / "rc21-upgrade-receipt.json"
     proof.write_text(json.dumps({
-        "schema": 1, "commit": SHA, "run_id": 10, "run_attempt": 1,
+        "schema": 2, "commit": SHA, "run_id": 10, "run_attempt": 1,
         "candidate_version": L.CANDIDATE_VERSION,
         "candidate_sha256": hashlib.sha256((root / "win-x64/LinuxMailRelay365.exe").read_bytes()).hexdigest(),
         "source_tag": "v0.1.1-rc.20", "source_zip_sha256": L.RC21_SOURCE_SHA,
         "transition": "0.1.1-rc.20->0.1.1-rc.21",
-        "replacement": "PASS", "rollback": "PASS", "interactive_helper": "NOT_TESTED",
+        "replacement": "PASS", "rollback": "PASS",
+        "native_helper_standard_user": "PASS", "native_helper_refusal_and_lock": "PASS",
+        "native_helper_replacement": "PASS", "native_helper_failed_health_rollback": "PASS",
+        "native_helper_manual_hold": "PASS", "interactive_helper": "NOT_TESTED",
     }))
     return proof
 
@@ -109,6 +112,11 @@ class LabArtifactTests(unittest.TestCase):
                                ("candidate_version", "0.1.1-rc.20"),
                                ("transition", "equal_version_file_replacement_rehearsal_only"),
                                ("rollback", "FAIL"), ("interactive_helper", "PASS"),
+                               ("native_helper_standard_user", "SKIPPED"),
+                               ("native_helper_refusal_and_lock", "FAIL"),
+                               ("native_helper_replacement", "NOT_TESTED"),
+                               ("native_helper_failed_health_rollback", "FAIL"),
+                               ("native_helper_manual_hold", "FAIL"),
                                ("commit", "d"*40), ("schema", True)):
                 proof.write_text(json.dumps(dict(good, **{key:value})))
                 with self.subTest(key=key), self.assertRaises(ValueError):

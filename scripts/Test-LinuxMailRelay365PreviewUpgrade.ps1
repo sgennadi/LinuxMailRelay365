@@ -11,10 +11,14 @@ param(
     [ValidatePattern('^(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:preview|rc)\.(?:0|[1-9][0-9]*))?$')]
     [string]$ExpectedCandidateVersion = '0.1.1-rc.3',
     [ValidateSet('v0.1.0-preview.24', 'v0.1.1-rc.18', 'v0.1.1-rc.19', 'v0.1.1-rc.20')]
-    [string]$SourceTag = 'v0.1.0-preview.24'
+    [string]$SourceTag = 'v0.1.0-preview.24',
+    [switch]$NativeHelperTest
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+if ($NativeHelperTest -and ($SourceTag -cne 'v0.1.1-rc.20' -or $ExpectedCandidateVersion -cne '0.1.1-rc.21')) {
+    throw 'Native helper rehearsal requires the pinned RC20 to RC21 transition.'
+}
 if ($env:GITHUB_ACTIONS -ne 'true' -or -not $env:RUNNER_TEMP -or -not [IO.Path]::IsPathFullyQualified($env:RUNNER_TEMP)) {
     throw 'Preview migration smoke is restricted to GitHub Actions.'
 }
@@ -158,6 +162,10 @@ try {
     } else {
         Write-Output "UPDATE_VERSION_TRANSITION=$sourceVersion->$ExpectedCandidateVersion"
     }
+    if ($NativeHelperTest) {
+        & (Join-Path $PSScriptRoot 'Test-LinuxMailRelay365UpdaterHelper.ps1') -OldExe $oldExe -CandidateExe $CandidateExe -Sandbox (Join-Path $root 'native-helper')
+    }
+    # The actual process test does not exercise user GUI approval/download.
     Write-Output 'REAL_GUI_AND_HELPER_ACCEPTANCE=NOT_TESTED'
 }
 finally {

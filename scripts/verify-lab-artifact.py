@@ -110,12 +110,15 @@ def verify_upgrade_receipt(path, sha, run_id, attempt, payload):
          "invalid RC21 upgrade receipt")
     row = json.loads(path.read_text(encoding="utf-8-sig"), object_pairs_hook=unique_fields)
     expected = {
-        "schema": 1, "commit": sha, "run_id": run_id, "run_attempt": attempt,
+        "schema": 2, "commit": sha, "run_id": run_id, "run_attempt": attempt,
         "candidate_version": CANDIDATE_VERSION,
         "candidate_sha256": payload["LinuxMailRelay365-win-x64.zip"]["exe_sha256"],
         "source_tag": "v0.1.1-rc.20", "source_zip_sha256": RC21_SOURCE_SHA,
         "transition": "0.1.1-rc.20->0.1.1-rc.21",
-        "replacement": "PASS", "rollback": "PASS", "interactive_helper": "NOT_TESTED",
+        "replacement": "PASS", "rollback": "PASS",
+        "native_helper_standard_user": "PASS", "native_helper_refusal_and_lock": "PASS",
+        "native_helper_replacement": "PASS", "native_helper_failed_health_rollback": "PASS",
+        "native_helper_manual_hold": "PASS", "interactive_helper": "NOT_TESTED",
     }
     need(type(row) is dict and set(row) == set(expected) and
          all(type(row[key]) is type(value) and row[key] == value
@@ -152,7 +155,9 @@ def assemble(root, output, pages, sha, run_id, attempt, repository, upgrade_rece
         "Commit: " + sha + "\nCI: " + url + " (attempt " + str(attempt) + ")\n"
         "Extract the ZIP for your architecture into a separate test directory.\n"
         "RC21: disposable x64 RC20 replacement and rollback verified.\n"
-        "Interactive updater helper is not tested; this is not a published release.\n"
+        "Actual unsigned x64 RC20 helper process: standard-user replacement, refusal, lock,\n"
+        "failed-health rollback and manual hold verified in a disposable Windows account.\n"
+        "Interactive GUI/download and signed updater remain untested; not a published release.\n"
         "Use a disposable Linux lab with an independent backup. SELinux Enforcing\n"
         "primary offline transaction is experimental and PEM-only.\n"
         "No live tenant AUTH, Microsoft 365 delivery, physical TPM or hardware GUI\n"

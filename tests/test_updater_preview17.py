@@ -71,6 +71,24 @@ class UpdaterPreview25Contracts(unittest.TestCase):
         self.assertIn("UPDATE_VERSION_TRANSITION=0.1.1-rc.20->0.1.1-rc.21", WORKFLOW)
         self.assertIn("rc21-upgrade-receipt.json", WORKFLOW)
 
+    def test_real_rc20_helper_rehearsal_is_not_a_production_bypass(self):
+        native = (ROOT / "scripts/Test-LinuxMailRelay365UpdaterHelper.ps1").read_text(encoding="utf-8")
+        smoke = (ROOT / "scripts/Test-LinuxMailRelay365PreviewUpgrade.ps1").read_text(encoding="utf-8")
+        for marker in ("RUNNER_ENVIRONMENT", "github-hosted", "New-LocalUser",
+                       "WindowsBuiltInRole]::Administrator", "LoadUserProfile = $true",
+                       "User.Value -ceq $ExpectedSid", "SpecialFolder]::LocalApplicationData",
+                       "--apply-preview-update", "LinuxMailRelay365-UpdateHelper.exe",
+                       "UNSIGNED_PREVIEW_UPDATE_INSTALLED", "UNSIGNED_PREVIEW_UPDATE_ROLLED_BACK",
+                       "manual-review.hold", "Remove-LocalUser", "FileShare]::None",
+                       "FixtureHealthFailure", "return 73;", "NATIVE_HELPER_MANUAL_HOLD=PASS"):
+            self.assertIn(marker, native)
+        self.assertIn("if ($NativeHelperTest)", smoke)
+        self.assertIn("-NativeHelperTest)", WORKFLOW)
+        self.assertIn("native_helper_failed_health_rollback = 'PASS'", WORKFLOW)
+        self.assertIn("interactive_helper = 'NOT_TESTED'", WORKFLOW)
+        self.assertNotIn("GITHUB_ACTIONS", UPDATER)
+        self.assertNotIn("FixtureHealthFailure", UPDATER)
+
     def test_transaction_owns_lock_and_rollback_evidence(self):
         helper = UPDATER.split("internal static int ApplyFromHelper(", 1)[1].split(
             "private static bool TransactionOwnershipSelfTest()", 1)[0]
