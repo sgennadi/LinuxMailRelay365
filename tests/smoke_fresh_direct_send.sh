@@ -2,6 +2,8 @@
 # Disposable GitHub Actions VM, no Entra app or real M365 mail.
 # RCPT restrictions are checked first; one synthetic DATA message is sent to 127.0.0.1.
 set -Eeuo pipefail
+source tests/ci_ubuntu_apt.sh
+ci_ubuntu_apt_options
 export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 PORT=46500
 UNIT=linuxmailrelay365-sidecar.service
@@ -39,12 +41,11 @@ apt_step() {
 installed=no
 for attempt in 1 2 3; do
   echo "CI_APT_ATTEMPT=$attempt"
-  if apt_step "update-$attempt" sudo apt-get update -qq \
-       -o Acquire::Retries=2 -o APT::Update::Error-Mode=any \
+  if apt_step "update-$attempt" sudo apt-get update -qq "${ci_apt_opts[@]}" \
        -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 &&
-     apt-cache show postfix >/dev/null 2>&1 &&
+     apt-cache "${ci_apt_opts[@]}" show postfix >/dev/null 2>&1 &&
      apt_step "install-$attempt" sudo env DEBIAN_FRONTEND=noninteractive \
-       apt-get install -y -qq -o Acquire::Retries=2 \
+       apt-get install -y "${ci_apt_opts[@]}" -qq \
        -o DPkg::Lock::Timeout=30 \
        -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30 \
        postfix iproute2 openssl; then

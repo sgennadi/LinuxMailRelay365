@@ -2,6 +2,8 @@
 # Disposable GitHub Actions VM, NO Entra app or real M365 mail.
 # After RCPT-only checks, one synthetic DATA message is delivered to a loopback SMTP sink.
 set -Eeuo pipefail
+source tests/ci_ubuntu_apt.sh
+ci_ubuntu_apt_options
 export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 PORT=46500
 UNIT=linuxmailrelay365-sidecar.service
@@ -25,11 +27,10 @@ fi
 # Fail after 3 bounded attempts; never continue with a missing Postfix binary.
 installed=no
 for attempt in 1 2 3; do
-  if sudo apt-get update -qq -o Acquire::Retries=2 \
-         -o APT::Update::Error-Mode=any &&
-     apt-cache show postfix >/dev/null 2>&1 &&
-     sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-       -o Acquire::Retries=2 postfix iproute2 openssl; then
+  if sudo apt-get update -qq "${ci_apt_opts[@]}" &&
+     apt-cache "${ci_apt_opts[@]}" show postfix >/dev/null 2>&1 &&
+     sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y "${ci_apt_opts[@]}" -qq \
+       postfix iproute2 openssl; then
     installed=yes
     break
   fi

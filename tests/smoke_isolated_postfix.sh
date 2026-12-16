@@ -1,6 +1,8 @@
 #!/usr/bin/env bash
 # Ephemeral GitHub Actions VM only: real Postfix smoke test, no M365 mail sent.
 set -Eeuo pipefail
+source tests/ci_ubuntu_apt.sh
+ci_ubuntu_apt_options
 export LC_ALL=C DEBIAN_FRONTEND=noninteractive
 PORT=2529
 UNIT=linuxmailrelay365-sidecar.service
@@ -31,9 +33,9 @@ fi
 # Fail after 3 bounded attempts; never continue with a missing Postfix binary.
 installed=no
 for attempt in 1 2 3; do
-  if sudo apt-get update -qq -o Acquire::Retries=2 &&
-     sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq \
-       -o Acquire::Retries=2 postfix iproute2 openssl dovecot-core; then
+  if sudo apt-get update -qq "${ci_apt_opts[@]}" &&
+     sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y "${ci_apt_opts[@]}" -qq \
+       postfix iproute2 openssl dovecot-core; then
     installed=yes
     break
   fi

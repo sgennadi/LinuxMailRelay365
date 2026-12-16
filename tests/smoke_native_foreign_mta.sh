@@ -2,6 +2,8 @@
 # Real native Exim/Sendmail binary acceptance on a disposable Ubuntu 24.04 CI runner.
 # No Microsoft tenant, SMTP recipient, queue submission, or daemon startup.
 set -Eeuo pipefail
+source tests/ci_ubuntu_apt.sh
+ci_ubuntu_apt_options
 
 mta="$1"
 case "$mta" in
@@ -33,15 +35,15 @@ if test "$mta" = sendmail && test "${GITHUB_ACTIONS:-}" = true; then
   echo 'NATIVE_SENDMAIL_CI_FQDN_READY=yes'
 fi
 export DEBIAN_FRONTEND=noninteractive
-sudo apt-get update -qq
+sudo apt-get update -qq "${ci_apt_opts[@]}"
 if test "$mta" = exim; then
-  sudo apt-get install -y -qq exim4-daemon-light
+  sudo apt-get install -y "${ci_apt_opts[@]}" -qq exim4-daemon-light
   ! systemctl is-active --quiet exim4.service
   ! systemctl is-active --quiet exim.service
   ! pgrep -x exim4
   ! pgrep -x exim
 else
-  sudo apt-get install -y -qq sendmail
+  sudo apt-get install -y "${ci_apt_opts[@]}" -qq sendmail
   ! systemctl is-active --quiet sendmail.service
   ! pgrep -x sendmail
 fi

@@ -3,10 +3,12 @@
 # under KVM with isolated disk and SSH key.
 # No Microsoft 365 login, SMTP DATA, persisted credentials or production host.
 set -Eeuo pipefail
+source tests/ci_ubuntu_apt.sh
+ci_ubuntu_apt_options
 bash tests/rocky_vm_kvm_probe.sh
 export DEBIAN_FRONTEND=noninteractive
-sudo apt-get update -qq
-sudo apt-get install -y -qq qemu-system-x86 qemu-utils cloud-image-utils openssh-client curl ca-certificates >/dev/null
+sudo apt-get update -qq "${ci_apt_opts[@]}"
+sudo apt-get install -y "${ci_apt_opts[@]}" -qq qemu-system-x86 qemu-utils cloud-image-utils openssh-client curl ca-certificates >/dev/null
 work="$(mktemp -d)"
 cleanup() {
   result=$?
@@ -112,7 +114,7 @@ qemu-img create -q -f qcow2 -F qcow2 -b "$work/$image" "$work/overlay.qcow2" 16G
 tpm_args=()
 if test "${LMR365_KVM_VTPM_ACCEPTANCE:-false}" = "true"; then
   # New, private simulator state; never attach the runner's physical TPM.
-  sudo apt-get install -y -qq swtpm >/dev/null
+  sudo apt-get install -y "${ci_apt_opts[@]}" -qq swtpm >/dev/null
   install -d -m 0700 "$work/tpm-state"
   swtpm socket --tpm2 --tpmstate dir="$work/tpm-state" \
     --ctrl type=unixio,path="$work/tpm.sock" --pid file="$work/tpm.pid" --daemon
